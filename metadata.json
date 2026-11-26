@@ -1,0 +1,6 @@
+{
+  "name": "Sankalp Prep — Indian Government Exam Prep",
+  "description": "Mobile-first preparation workspace for UPSC, SSC CGL, RRB NTPC, and APPSC Group 2 with adaptive study plans, bilingual Telugu-English notes, timed mock tests, and progress tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
