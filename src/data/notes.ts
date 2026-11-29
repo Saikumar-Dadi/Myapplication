@@ -1,7 +1,7 @@
 import {
-  DeepStudyNote,
   DeepStudyNoteSections,
   ExamId,
+  NoteLanguage,
   StudyNoteTopic,
 } from '../types';
 
@@ -2188,7 +2188,7 @@ export function normalizeDeepStudySections(
   raw: Partial<DeepStudyNoteSections> | undefined,
   fallbackTitle: string,
   fallbackRefBook: string,
-  lang: 'en' | 'te_en' = 'en'
+  lang: NoteLanguage = 'en'
 ): DeepStudyNoteSections {
   const summary = String(raw?.summary || '').trim();
   const legacyCore = Array.isArray(raw?.coreConcepts) ? raw!.coreConcepts : [];
@@ -2207,6 +2207,8 @@ export function normalizeDeepStudySections(
       summary ||
       (lang === 'te_en'
         ? `${fallbackTitle} — ${fallbackRefBook} ఆధారంగా సమగ్ర వివరణ.`
+        : lang === 'hi'
+        ? `${fallbackTitle} — ${fallbackRefBook} पर आधारित संपूर्ण अवधारणात्मक आधार।`
         : `${fallbackTitle} — full conceptual foundation based on ${fallbackRefBook}.`),
     evolutionAndArticles:
       Array.isArray(sf?.evolutionAndArticles) &&
@@ -2282,84 +2284,3 @@ export function normalizeDeepStudySections(
   };
 }
 
-/**
- * Generates a full, multi-section built-in textbook note from a topic's curated material
- * so offline/fallback rendering is always rich, structured, and free of placeholder banners.
- */
-export function buildBuiltinDeepStudyNote(
-  topic: StudyNoteTopic,
-  examLabel: string
-): DeepStudyNote {
-  const buildLang = (lang: 'en' | 'te_en'): DeepStudyNoteSections => {
-    const base = topic[lang];
-    const isTe = lang === 'te_en';
-    return {
-      summary: base.summary,
-      staticFoundation: {
-        overview: isTe
-          ? `${topic.title} (${topic.referenceBook}) — ${examLabel} పరీక్షకు అత్యంత కీలకమైన పూర్తి అధ్యాయం.\n\n${base.summary}`
-          : `${topic.title} (${topic.referenceBook}) — Complete foundational module tailored for ${examLabel}.\n\n${base.summary}`,
-        evolutionAndArticles: base.bulletPoints,
-        mechanismsAndPowers: base.bulletPoints.map((pt, idx) =>
-          isTe
-            ? `విశ్లేషణ ${idx + 1}: ${pt}`
-            : `Core Mechanism & Exam Application ${idx + 1}: ${pt}`
-        ),
-      },
-      dynamicCurrentLinkage: [
-        isTe
-          ? `${topic.title} అంశానికి సంబంధించిన 2025–2026 విధానపరమైన మార్పులు, తాజా బడ్జెట్ కేటాయింపులు మరియు ${examLabel} దృక్కోణం.`
-          : `2025–2026 Policy & Current Affairs Linkage for ${topic.title}: Connect core principles with recent legislative updates, budget priorities, and institutional reforms relevant to ${examLabel}.`,
-      ],
-      prelimsEdge: {
-        highYieldFacts: base.bulletPoints,
-        examinerTraps: [
-          isTe
-            ? `ప్రిలిమ్స్ ట్రాప్: "${topic.title}" లోని రాజ్యాంగ vs చట్టబద్ధ (Constitutional vs Statutory) సంస్థలు, ఆర్టికల్ సంఖ్యలు మరియు "Only / All" వంటి పదాలను జాగ్రత్తగా పరిశీలించండి.`
-            : `Statement Trap: Watch carefully for absolute qualifiers ("Only", "All"), swapped Constitutional vs Statutory authorities, and numerical thresholds in ${topic.title}.`,
-        ],
-      },
-      mainsBlueprint: {
-        gsPaper: `${examLabel} · ${topic.subject}`,
-        significance: base.bulletPoints.slice(0, 3),
-        challenges: [
-          isTe
-            ? `అమలు లోపాలు, సంస్థాగత సమన్వయం మరియు వనరుల వినియోగ సవాళ్లు.`
-            : `Implementation bottlenecks, institutional coordination gaps, and fiscal/administrative capacity constraints.`,
-        ],
-        wayForward: [
-          isTe
-            ? `పారదర్శక డిజిటల్ పాలన, కమిటీ సిఫార్సుల అమలు మరియు సామర్థ్య పెంపుదల.`
-            : `Committee-backed structural reforms, transparent digital governance, and outcome-oriented monitoring.`,
-        ],
-        introAndConclusion: base.summary,
-        practiceQuestion: isTe
-          ? `"${topic.title}" యొక్క ప్రధాన అంశాలు, ప్రస్తుత సవాళ్లు మరియు సంస్కరణలను ${examLabel} దృక్కోణంలో విశ్లేషించండి.`
-          : `Examine the core provisions, institutional mechanisms, and reform priorities of "${topic.title}" in the context of ${examLabel}.`,
-        modelAnswerFramework: [
-          isTe
-            ? `పరిచయం (Intro): ${topic.referenceBook} ఆధారంగా నిర్వచనం మరియు ప్రాముఖ్యత`
-            : `Introduction: Concise definition and constitutional/institutional context from ${topic.referenceBook}`,
-          isTe
-            ? `ప్రధాన భాగం (Body): ముఖ్య నిబంధనలు, ప్రస్తుత 2025–26 లింకేజీ మరియు సవాళ్లు`
-            : `Main Body: Key provisions, 2025–26 policy developments, and structural challenges`,
-          isTe
-            ? `ముగింపు (Conclusion): సమతుల్యమైన, భవిష్యత్తుకు దారితీసే సంస్కరణల సూచన`
-            : `Conclusion: Balanced, reform-oriented forward outlook`,
-        ],
-      },
-      quickRevisionSummary: base.bulletPoints,
-      memoryMnemonics: base.memoryTricks,
-    };
-  };
-
-  return {
-    topicId: topic.id,
-    subject: topic.subject,
-    title: topic.title,
-    referenceBook: topic.referenceBook,
-    en: buildLang('en'),
-    te_en: buildLang('te_en'),
-    sources: [],
-  };
-}

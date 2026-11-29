@@ -2,9 +2,64 @@ import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 export const PRIMARY_MODEL = "gemini-4-hydrogen";
 export const FALLBACK_LITE_MODEL = "gemini-3.1-flash-lite";
-export const MAX_OUTPUT_TOKENS = 8192;
+export const MAX_OUTPUT_TOKENS = 24576;
 
 const inFlightMap = new Map<string, Promise<unknown>>();
+const modelCooldownUntil = new Map<string, number>();
+
+const MAX_SERVER_CONCURRENT = 3;
+let serverActiveCount = 0;
+const serverWaitQueue: Array<() => void> = [];
+
+async function acquireServerSlot(): Promise<void> {
+  if (serverActiveCount < MAX_SERVER_CONCURRENT) {
+    serverActiveCount += 1;
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    serverWaitQueue.push(() => {
+      serverActiveCount += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseServerSlot(): void {
+  serverActiveCount = Math.max(0, serverActiveCount - 1);
+  const next = serverWaitQueue.shift();
+  if (next) next();
+}
+
+function detectQuota429(err: unknown): { isQuota: boolean; isDaily: boolean } {
+  const status = (err as { status?: number })?.status;
+  const msg = err instanceof Error ? err.message : String(err || "");
+  const isQuota =
+    status === 429 ||
+    msg.includes("429") ||
+    msg.includes("RESOURCE_EXHAUSTED");
+  const isDaily =
+    msg.includes("PerDay") ||
+    msg.includes("GenerateRequestsPerDay") ||
+    msg.includes("per day limit");
+  return { isQuota, isDaily };
+}
+
+function markModelCooldown(model: string, err: unknown): boolean {
+  const { isQuota, isDaily } = detectQuota429(err);
+  if (!isQuota) return false;
+  const durationMs = isDaily ? 15 * 60 * 1000 : 60 * 1000;
+  modelCooldownUntil.set(model, Date.now() + durationMs);
+  return true;
+}
+
+function isModelInCooldown(model: string): boolean {
+  const until = modelCooldownUntil.get(model) ?? 0;
+  if (until <= Date.now()) {
+    modelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
 
 export function getServerAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -147,6 +202,7 @@ export interface ReliableAIOptions<T> {
   responseSchema?: unknown;
   expectJson?: boolean;
   timeoutMs?: number;
+  maxOutputTokens?: number;
   parseJson: (rawText: string) => T | null;
   parseMarkdown?: (rawMarkdown: string) => T | null;
 }
@@ -178,13 +234,15 @@ export async function generateReliableAI<T>(
       stepTimeoutMs: number
     ): Promise<string> => {
       const config: Record<string, unknown> = {
-        maxOutputTokens: MAX_OUTPUT_TOKENS,
+        maxOutputTokens: options.maxOutputTokens ?? MAX_OUTPUT_TOKENS,
       };
       if (options.systemInstruction) {
         config.systemInstruction = options.systemInstruction;
       }
       if (model === PRIMARY_MODEL) {
         config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      } else if (model === FALLBACK_LITE_MODEL) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
       }
       if (useJsonMode) {
         config.responseMimeType = "application/json";
@@ -193,22 +251,28 @@ export async function generateReliableAI<T>(
         }
       }
 
-      const resp = await withTimeout(
-        ai.models.generateContent({
-          model,
-          contents: promptText,
-          config,
-        }),
-        stepTimeoutMs,
-        `${model} (${useJsonMode ? "JSON" : "Markdown"})`
-      );
-      return (resp.text ?? "").trim();
+      await acquireServerSlot();
+      try {
+        const resp = await withTimeout(
+          ai.models.generateContent({
+            model,
+            contents: promptText,
+            config,
+          }),
+          stepTimeoutMs,
+          `${model} (${useJsonMode ? "JSON" : "Markdown"})`
+        );
+        return (resp.text ?? "").trim();
+      } finally {
+        releaseServerSlot();
+      }
     };
 
     const errors: unknown[] = [];
+    const liteTimeoutMs = Math.max(45000, totalTimeout);
 
-    // Step 1: Primary Flash JSON
-    if (expectJson) {
+    // Step 1: Primary Flash JSON (skip automatically if Primary is in 429 quota cooldown)
+    if (expectJson && !isModelInCooldown(PRIMARY_MODEL)) {
       try {
         const text = await callModel(
           PRIMARY_MODEL,
@@ -223,17 +287,19 @@ export async function generateReliableAI<T>(
         errors.push(new Error("Step 1 JSON parse returned null"));
       } catch (err) {
         errors.push(err);
-        console.warn("[geminiService Step 1 failed]:", err);
+        markModelCooldown(PRIMARY_MODEL, err);
       }
+    }
 
-      // Step 2: Immediate 0.3s fallback -> Lite JSON
-      await sleep(300);
+    // Step 2: Lite JSON (immediate fallback, generous timeout + ThinkingLevel.MINIMAL)
+    if (expectJson && !isModelInCooldown(FALLBACK_LITE_MODEL)) {
+      if (errors.length > 0) await sleep(200);
       try {
         const text = await callModel(
           FALLBACK_LITE_MODEL,
           options.prompt,
           true,
-          Math.min(15000, totalTimeout)
+          liteTimeoutMs
         );
         const parsed = options.parseJson(text);
         if (parsed !== null) {
@@ -246,54 +312,58 @@ export async function generateReliableAI<T>(
         errors.push(new Error("Step 2 JSON parse returned null"));
       } catch (err) {
         errors.push(err);
-        console.warn("[geminiService Step 2 failed]:", err);
+        markModelCooldown(FALLBACK_LITE_MODEL, err);
       }
     }
 
-    // Step 3: Primary Flash Lenient (accepts either valid JSON or formatted Markdown)
-    await sleep(250);
-    try {
-      const text = await callModel(
-        PRIMARY_MODEL,
-        mdPrompt,
-        false,
-        Math.min(24000, totalTimeout)
-      );
-      const parsed =
-        options.parseJson(text) ??
-        (options.parseMarkdown ? options.parseMarkdown(text) : null);
-      if (parsed !== null) {
-        return { data: parsed, modelUsed: PRIMARY_MODEL, mode: "markdown" };
+    // Step 3: Primary Flash Lenient (skip if Primary is in 429 quota cooldown)
+    if (!isModelInCooldown(PRIMARY_MODEL)) {
+      await sleep(200);
+      try {
+        const text = await callModel(
+          PRIMARY_MODEL,
+          mdPrompt,
+          false,
+          Math.max(30000, totalTimeout)
+        );
+        const parsed =
+          options.parseJson(text) ??
+          (options.parseMarkdown ? options.parseMarkdown(text) : null);
+        if (parsed !== null) {
+          return { data: parsed, modelUsed: PRIMARY_MODEL, mode: "markdown" };
+        }
+        errors.push(new Error("Step 3 parse returned null"));
+      } catch (err) {
+        errors.push(err);
+        markModelCooldown(PRIMARY_MODEL, err);
       }
-      errors.push(new Error("Step 3 parse returned null"));
-    } catch (err) {
-      errors.push(err);
-      console.warn("[geminiService Step 3 failed]:", err);
     }
 
     // Step 4: Lite Lenient (accepts either valid JSON or formatted Markdown)
-    await sleep(200);
-    try {
-      const text = await callModel(
-        FALLBACK_LITE_MODEL,
-        mdPrompt,
-        false,
-        Math.min(15000, totalTimeout)
-      );
-      const parsed =
-        options.parseJson(text) ??
-        (options.parseMarkdown ? options.parseMarkdown(text) : null);
-      if (parsed !== null) {
-        return {
-          data: parsed,
-          modelUsed: FALLBACK_LITE_MODEL,
-          mode: "markdown",
-        };
+    if (!isModelInCooldown(FALLBACK_LITE_MODEL)) {
+      await sleep(200);
+      try {
+        const text = await callModel(
+          FALLBACK_LITE_MODEL,
+          mdPrompt,
+          false,
+          liteTimeoutMs
+        );
+        const parsed =
+          options.parseJson(text) ??
+          (options.parseMarkdown ? options.parseMarkdown(text) : null);
+        if (parsed !== null) {
+          return {
+            data: parsed,
+            modelUsed: FALLBACK_LITE_MODEL,
+            mode: "markdown",
+          };
+        }
+        errors.push(new Error("Step 4 parse returned null"));
+      } catch (err) {
+        errors.push(err);
+        markModelCooldown(FALLBACK_LITE_MODEL, err);
       }
-      errors.push(new Error("Step 4 parse returned null"));
-    } catch (err) {
-      errors.push(err);
-      console.warn("[geminiService Step 4 failed]:", err);
     }
 
     const lastErr = errors[errors.length - 1];
@@ -324,6 +394,7 @@ export interface GroundedRssSource {
   sourceLabel: string;
   pubDateReadable: string;
   summary?: string;
+  subjectHint?: string;
 }
 
 export interface GroundedDailyNewsOptions<T> {
@@ -332,6 +403,7 @@ export interface GroundedDailyNewsOptions<T> {
   prompt: string;
   markdownPrompt: string;
   timeoutMs?: number;
+  maxOutputTokens?: number;
   parseJson: (rawText: string) => T | null;
   parseMarkdown?: (rawMarkdown: string) => T | null;
   buildRssGroundedPrompt?: () => Promise<{
@@ -339,6 +411,27 @@ export interface GroundedDailyNewsOptions<T> {
     markdownPrompt: string;
     articles: GroundedRssSource[];
   } | null>;
+  buildDirectRssFallback?: (articles: GroundedRssSource[]) => T | null;
+}
+
+function getSourceDomainRank(uri: string, title: string): number {
+  const hay = `${uri} ${title}`.toLowerCase();
+  if (
+    hay.includes("pib.gov.in") ||
+    hay.includes("rbi.org.in") ||
+    hay.includes("thehindu.com") ||
+    hay.includes("indianexpress.com") ||
+    hay.includes("livemint.com")
+  ) {
+    return 0;
+  }
+  if (
+    hay.includes("news.google.com") ||
+    hay.includes("vertexaisearch.cloud.google.com")
+  ) {
+    return 2;
+  }
+  return 1;
 }
 
 function extractGroundingMetadata(resp: unknown): {
@@ -360,25 +453,31 @@ function extractGroundingMetadata(resp: unknown): {
   };
   const meta = r?.candidates?.[0]?.groundingMetadata;
   const chunks = Array.isArray(meta?.groundingChunks) ? meta.groundingChunks : [];
-  const rawIndexToSourceIndex = new Map<number, number>();
-  const seen = new Map<string, number>();
-  const sources: GroundedSourceLink[] = [];
+  const rawIndexToUri = new Map<number, string>();
+  const seen = new Map<string, GroundedSourceLink>();
 
   chunks.forEach((ch, rawIdx) => {
     const uri = typeof ch?.web?.uri === "string" ? ch.web.uri.trim() : "";
     if (!uri || !/^https?:\/\//i.test(uri)) return;
-    if (seen.has(uri)) {
-      rawIndexToSourceIndex.set(rawIdx, seen.get(uri)!);
-      return;
-    }
+    rawIndexToUri.set(rawIdx, uri);
+    if (seen.has(uri)) return;
     const title =
       typeof ch?.web?.title === "string" && ch.web.title.trim()
         ? ch.web.title.trim()
         : uri.replace(/^https?:\/\/(www\.)?/i, "").split("/")[0];
-    const outIdx = sources.length;
-    sources.push({ title, uri });
-    seen.set(uri, outIdx);
-    rawIndexToSourceIndex.set(rawIdx, outIdx);
+    seen.set(uri, { title, uri });
+  });
+
+  const sortedSources = Array.from(seen.values())
+    .sort(
+      (a, b) =>
+        getSourceDomainRank(a.uri, a.title) - getSourceDomainRank(b.uri, b.title)
+    )
+    .slice(0, 16);
+
+  const uriToSortedIndex = new Map<string, number>();
+  sortedSources.forEach((src, idx) => {
+    uriToSortedIndex.set(src.uri, idx);
   });
 
   const rawSupports = Array.isArray(meta?.groundingSupports)
@@ -389,7 +488,10 @@ function extractGroundingMetadata(resp: unknown): {
     const text = typeof sup?.segment?.text === "string" ? sup.segment.text : "";
     const mapped = Array.isArray(sup?.groundingChunkIndices)
       ? sup.groundingChunkIndices
-          .map((idx) => rawIndexToSourceIndex.get(idx))
+          .map((idx) => {
+            const uri = rawIndexToUri.get(idx);
+            return uri ? uriToSortedIndex.get(uri) : undefined;
+          })
           .filter((idx): idx is number => typeof idx === "number")
       : [];
     if (text && mapped.length > 0) {
@@ -397,7 +499,7 @@ function extractGroundingMetadata(resp: unknown): {
     }
   }
 
-  return { sources: sources.slice(0, 12), supports };
+  return { sources: sortedSources, supports };
 }
 
 /**
@@ -424,80 +526,120 @@ export async function generateGroundedDailyNews<T>(
     const stepTimeout = options.timeoutMs ?? 28000;
     const errors: unknown[] = [];
 
-    const attemptSearch = async (model: string, promptBody: string) => {
-      const fullPrompt = `${options.systemInstruction}\n\n${promptBody}`;
-      const resp = await withTimeout(
-        ai.models.generateContent({
-          model,
-          contents: fullPrompt,
-          config: {
-            tools: [{ googleSearch: {} }],
-            maxOutputTokens: 4096,
-          },
-        }),
-        stepTimeout,
-        `${model} (googleSearch)`
-      );
-      const text = (resp.text ?? "").trim();
-      const parsed =
-        options.parseJson(text) ??
-        (options.parseMarkdown ? options.parseMarkdown(text) : null);
-      if (parsed === null) {
-        throw new Error(`${model} grounded response could not be parsed`);
-      }
-      const { sources, supports } = extractGroundingMetadata(resp);
-      return {
-        data: parsed,
-        sources,
-        supports,
-        rssArticles: [] as GroundedRssSource[],
-        modelUsed: model,
-        grounded: true as const,
-      };
-    };
+    const outputBudget = options.maxOutputTokens ?? 4096;
 
-    // Retry Gemini Flash WITH mandatory googleSearch (wait 2s on rate-limit before retry)
-    const searchAttempts: Array<{ model: string; prompt: string; delayBeforeMs: number }> = [
-      { model: PRIMARY_MODEL, prompt: options.prompt, delayBeforeMs: 0 },
-      { model: PRIMARY_MODEL, prompt: options.markdownPrompt, delayBeforeMs: 2000 },
+    // Retry Gemini Flash & Lite WITH mandatory googleSearch (respecting 429 cooldowns)
+    const searchAttempts: Array<{ model: string; prompt: string; delayBeforeMs: number; timeoutMs: number }> = [
+      { model: PRIMARY_MODEL, prompt: options.prompt, delayBeforeMs: 0, timeoutMs: Math.max(24000, stepTimeout) },
+      { model: FALLBACK_LITE_MODEL, prompt: options.markdownPrompt, delayBeforeMs: 250, timeoutMs: Math.max(25000, stepTimeout) },
     ];
 
     for (const step of searchAttempts) {
-      if (step.delayBeforeMs > 0) {
+      if (isModelInCooldown(step.model)) continue;
+      if (step.delayBeforeMs > 0 && errors.length > 0) {
         await sleep(step.delayBeforeMs);
       }
       try {
-        return await attemptSearch(step.model, step.prompt);
+        const fullPrompt = `${options.systemInstruction}\n\n${step.prompt}`;
+        const cfg: Record<string, unknown> = {
+          tools: [{ googleSearch: {} }],
+          maxOutputTokens: outputBudget,
+        };
+        // CRITICAL: Never combine responseMimeType or responseSchema with googleSearch tool
+        delete cfg.responseMimeType;
+        delete cfg.responseSchema;
+        if (step.model === FALLBACK_LITE_MODEL) {
+          cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+        }
+        await acquireServerSlot();
+        const resp = await (async () => {
+          try {
+            return await withTimeout(
+              ai.models.generateContent({
+                model: step.model,
+                contents: fullPrompt,
+                config: cfg,
+              }),
+              step.timeoutMs,
+              `${step.model} (googleSearch)`
+            );
+          } finally {
+            releaseServerSlot();
+          }
+        })();
+        const text = (resp.text ?? "").trim();
+        const parsed =
+          options.parseJson(text) ??
+          (options.parseMarkdown ? options.parseMarkdown(text) : null);
+        if (parsed === null) {
+          console.warn(
+            `[generateGroundedDailyNews ${step.model} unparsed snippet]:`,
+            text.slice(0, 300)
+          );
+          throw new Error(`${step.model} grounded response could not be parsed`);
+        }
+        const { sources, supports } = extractGroundingMetadata(resp);
+        return {
+          data: parsed,
+          sources,
+          supports,
+          rssArticles: [] as GroundedRssSource[],
+          modelUsed: step.model,
+          grounded: true as const,
+        };
       } catch (err) {
         errors.push(err);
-        console.warn(`[generateGroundedDailyNews ${step.model} googleSearch]:`, err);
+        markModelCooldown(step.model, err);
+        console.warn(
+          `[generateGroundedDailyNews ${step.model} googleSearch]:`,
+          err instanceof Error ? err.message.slice(0, 180) : String(err).slice(0, 180)
+        );
       }
     }
 
     // Verified Live RSS Web Grounding Backstop (only when built-in googleSearch quota hits 429/unavailable)
     if (options.buildRssGroundedPrompt) {
+      let rssArticlesCache: GroundedRssSource[] = [];
       try {
         const rssContext = await options.buildRssGroundedPrompt();
         if (rssContext && rssContext.articles.length > 0) {
-          const synth = await generateReliableAI<T>({
-            systemInstruction: `${options.systemInstruction} Strictly synthesize ONLY the verified live RSS articles provided below. NEVER invent events or dates outside those articles.`,
-            prompt: rssContext.prompt,
-            markdownPrompt: rssContext.markdownPrompt,
-            timeoutMs: 26000,
-            parseJson: options.parseJson,
-            parseMarkdown: options.parseMarkdown,
-          });
+          rssArticlesCache = rssContext.articles;
           const rssSources: GroundedSourceLink[] = rssContext.articles
-            .slice(0, 10)
+            .slice(0, 12)
             .map((a) => ({ title: `${a.sourceLabel} — ${a.title}`, uri: a.url }));
-          return {
-            data: synth.data,
-            sources: rssSources,
-            supports: [],
-            rssArticles: rssContext.articles,
-            modelUsed: `${synth.modelUsed} (live-rss-grounded)`,
-            grounded: true as const,
-          };
+          try {
+            const synth = await generateReliableAI<T>({
+              systemInstruction: `${options.systemInstruction} Strictly synthesize ONLY the verified live RSS articles provided below. NEVER invent events or dates outside those articles.`,
+              prompt: rssContext.prompt,
+              markdownPrompt: rssContext.markdownPrompt,
+              timeoutMs: 26000,
+              parseJson: options.parseJson,
+              parseMarkdown: options.parseMarkdown,
+            });
+            return {
+              data: synth.data,
+              sources: rssSources,
+              supports: [],
+              rssArticles: rssContext.articles,
+              modelUsed: `${synth.modelUsed} (live-rss-grounded)`,
+              grounded: true as const,
+            };
+          } catch (synthErr) {
+            errors.push(synthErr);
+            if (options.buildDirectRssFallback) {
+              const directData = options.buildDirectRssFallback(rssArticlesCache);
+              if (directData !== null) {
+                return {
+                  data: directData,
+                  sources: rssSources,
+                  supports: [],
+                  rssArticles: rssArticlesCache,
+                  modelUsed: "direct-live-rss-grounded",
+                  grounded: true as const,
+                };
+              }
+            }
+          }
         }
       } catch (rssErr) {
         errors.push(rssErr);

@@ -5,9 +5,11 @@ import {
 } from '../lib/supabase';
 import { getCached, setCached } from './cache';
 
-export const PROD_CACHE_VERSION = 'v8_all_exams_prod';
-export const DAILY_CA_CACHE_VERSION = 'v12_verified_grounded';
-export const TELUGU_CACHE_VERSION = 'te_v8';
+export const PROD_CACHE_VERSION = 'v16_prod_trilingual';
+export const LEARN_CACHE_VERSION = 'v25_full_textbook_mastery';
+export const DAILY_CA_CACHE_VERSION = 'v23_real_events_trilingual';
+export const TELUGU_CACHE_VERSION = 'v17_pure_telugu';
+export const TRILINGUAL_CACHE_VERSION = 'v16_prod_trilingual';
 
 const inFlightClientRequests = new Map<string, Promise<unknown>>();
 const MAX_CONCURRENT_REQUESTS = 2;
@@ -201,20 +203,39 @@ export function hasGenuineTeluguScript(text: string): boolean {
   return Boolean(teluguMatches && teluguMatches.length >= 6);
 }
 
+export function hasGenuineHindiScript(text: string): boolean {
+  if (!text) return false;
+  const hindiMatches = text.match(/[\u0900-\u097F]/g);
+  return Boolean(hindiMatches && hindiMatches.length >= 6);
+}
+
+export function hasTargetLanguageScript(
+  text: string,
+  lang: 'en' | 'te_en' | 'hi'
+): boolean {
+  if (lang === 'te_en') return hasGenuineTeluguScript(text);
+  if (lang === 'hi') return hasGenuineHindiScript(text);
+  return Boolean(text && text.trim().length > 0);
+}
+
 /**
  * Translates any structured section/chunk (accordion block, news array, test questions,
- * or study plan tasks) into natural Telugu Akademi standard Telugu with key
- * constitutional/technical terms preserved in brackets, cached under `_te_v8`.
+ * study plan tasks, or video notes) into Telugu Akademi Telugu ('te_en') or
+ * UPSC Drishti/Laxmikanth standard Hindi ('hi') cached under `_v16_prod_trilingual`.
  */
-export async function translateSectionToTelugu<T>(params: {
+export async function translateSectionToLanguage<T>(params: {
   cacheKey: string;
   sectionName: string;
   payload: T;
+  targetLanguage: 'te_en' | 'hi';
   accessToken?: string | null;
 }): Promise<T> {
-  const { cacheKey, sectionName, payload, accessToken } = params;
-  const fullLocalKey = `sankalp_te_chunk_${cacheKey}_${TELUGU_CACHE_VERSION}`;
-  const fullCloudKey = `te_chunk_${cacheKey}_${TELUGU_CACHE_VERSION}`;
+  const { cacheKey, sectionName, payload, targetLanguage, accessToken } = params;
+  const langTag = targetLanguage === 'hi' ? 'hi' : 'te';
+  const langVersion =
+    targetLanguage === 'te_en' ? TELUGU_CACHE_VERSION : TRILINGUAL_CACHE_VERSION;
+  const fullLocalKey = `sankalp_${langTag}_chunk_${cacheKey}_${langVersion}`;
+  const fullCloudKey = `${langTag}_chunk_${cacheKey}_${langVersion}`;
 
   const result = await generateReliableAI<{ translated: T }>({
     cacheKey: fullLocalKey,
@@ -224,6 +245,7 @@ export async function translateSectionToTelugu<T>(params: {
     body: {
       sectionName,
       cacheKey: fullCloudKey,
+      targetLanguage,
       payload,
     },
     accessToken,
@@ -233,7 +255,7 @@ export async function translateSectionToTelugu<T>(params: {
       const candidate = obj.translated ?? obj;
       if (candidate && typeof candidate === 'object') {
         const serialized = JSON.stringify(candidate);
-        if (hasGenuineTeluguScript(serialized)) {
+        if (hasTargetLanguageScript(serialized, targetLanguage)) {
           return { translated: candidate as T };
         }
       }
@@ -243,4 +265,16 @@ export async function translateSectionToTelugu<T>(params: {
   });
 
   return result.data.translated;
+}
+
+export async function translateSectionToTelugu<T>(params: {
+  cacheKey: string;
+  sectionName: string;
+  payload: T;
+  accessToken?: string | null;
+}): Promise<T> {
+  return translateSectionToLanguage<T>({
+    ...params,
+    targetLanguage: 'te_en',
+  });
 }

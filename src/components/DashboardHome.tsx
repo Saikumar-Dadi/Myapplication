@@ -14,7 +14,6 @@ import {
   Play,
   Square,
 } from 'lucide-react';
-import { FALLBACK_CA_BY_SUBJECT } from '../data/currentAffairsFallback';
 import { EXAM_CONFIGS, diffDaysISO } from '../data/exams';
 import {
   CurrentAffairsItem,
@@ -28,6 +27,7 @@ import {
   DAILY_CA_CACHE_VERSION,
   PROD_CACHE_VERSION,
 } from '../utils/geminiService';
+import { AudioWaveform } from './AudioWaveform';
 
 interface DashboardHomeProps {
   selectedExam: ExamId;
@@ -42,8 +42,18 @@ interface DashboardHomeProps {
   onOpenUpgradeModal: () => void;
 }
 
-function getGreeting(): string {
+function getGreeting(lang: NoteLanguage): string {
   const hr = new Date().getHours();
+  if (lang === 'te_en') {
+    if (hr < 12) return 'శుభోదయం';
+    if (hr < 17) return 'శుభ మధ్యాహ్నం';
+    return 'శుభ సాయంత్రం';
+  }
+  if (lang === 'hi') {
+    if (hr < 12) return 'सुप्रभात';
+    if (hr < 17) return 'शुभ दोपहर';
+    return 'शुभ संध्या';
+  }
   if (hr < 12) return 'Good morning';
   if (hr < 17) return 'Good afternoon';
   return 'Good evening';
@@ -75,7 +85,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
 }) => {
   const examConfig = EXAM_CONFIGS[selectedExam];
   const daysRemaining = diffDaysISO(todayISO, examDateISO);
-  const greeting = getGreeting();
+  const greeting = getGreeting(language);
   const displayName = getDisplayName(userEmail);
 
   const {
@@ -96,35 +106,64 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
       todayLocal.getMonth() + 1
     ).padStart(2, '0')}-${String(todayLocal.getDate()).padStart(2, '0')}`;
 
-    const cachedPolity =
+    const cachedDaily =
       getCached<{ items: CurrentAffairsItem[] }>(
-        `ca_${localISO}_Polity_${selectedExam}_${DAILY_CA_CACHE_VERSION}`
+        `ca_daily_${localISO}_${selectedExam}_${language}_${DAILY_CA_CACHE_VERSION}`
+      ) ||
+      getCached<{ items: CurrentAffairsItem[] }>(
+        `ca_daily_${localISO}_${selectedExam}_en_${DAILY_CA_CACHE_VERSION}`
+      ) ||
+      getCached<{ items: CurrentAffairsItem[] }>(
+        `ca_daily_${localISO}_Polity_${selectedExam}_${DAILY_CA_CACHE_VERSION}`
       ) ||
       getCached<{ items: CurrentAffairsItem[] }>(
         `ca_${localISO}_Polity_${selectedExam}_${PROD_CACHE_VERSION}`
-      ) ||
-      getCached<{ items: CurrentAffairsItem[] }>(
-        `ca_${localISO}_Polity_${selectedExam}`
       );
     const items =
-      cachedPolity?.data?.items && cachedPolity.data.items.length > 0
-        ? cachedPolity.data.items
-        : FALLBACK_CA_BY_SUBJECT['Polity & Governance'].items;
+      cachedDaily?.data?.items && cachedDaily.data.items.length > 0
+        ? cachedDaily.data.items
+        : [];
 
     return items.slice(0, 5).map((item, idx) => {
-      const events = language === 'te_en' ? item.coreEventTeEn : item.coreEventEn;
+      const events =
+        language === 'te_en'
+          ? item.coreEventTeEn
+          : language === 'hi' && Array.isArray(item.coreEventHi) && item.coreEventHi.length > 0
+          ? item.coreEventHi
+          : item.coreEventEn;
       const takeaway =
-        language === 'te_en' ? item.examTakeawayTeEn : item.examTakeawayEn;
+        language === 'te_en'
+          ? item.examTakeawayTeEn
+          : language === 'hi' && item.examTakeawayHi
+          ? item.examTakeawayHi
+          : item.examTakeawayEn;
+      const displayHeadline =
+        language === 'te_en'
+          ? item.headlineTeEn || item.headline
+          : language === 'hi'
+          ? item.headlineHi || item.headline
+          : item.headline;
+      const hasTeHeadline = /[\u0C00-\u0C7F]/.test(displayHeadline);
       return {
-        label: item.headline,
-        text: `News ${idx + 1}: ${item.headline}. ${events.join(' ')} ${takeaway}`,
+        label: displayHeadline,
+        text:
+          language === 'te_en'
+            ? `${hasTeHeadline ? `వార్త ${idx + 1}: ${displayHeadline}.` : `వార్త ${idx + 1}:`} ${events.join(' ')} ${takeaway}`
+            : `News ${idx + 1}: ${displayHeadline}. ${events.join(' ')} ${takeaway}`,
       };
     });
   }, [language, selectedExam]);
 
+  const idleListenLabel =
+    language === 'te_en'
+      ? 'నేటి వార్తలను వినండి'
+      : language === 'hi'
+      ? 'आज के मुख्य समाचार सुनें'
+      : "Listen to Today's News";
+
   const activeHeadline =
     audioStatus === 'idle'
-      ? "Listen to Today's News"
+      ? idleListenLabel
       : dailyNewsSegments[currentSegmentIndex]?.label || "Today's Exam Brief";
 
   const cards: Array<{
@@ -136,42 +175,77 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   }> = [
     {
       id: 'plan',
-      title: 'Study Plan',
+      title:
+        language === 'te_en'
+          ? 'స్టడీ ప్లాన్'
+          : language === 'hi'
+          ? 'अध्ययन योजना'
+          : 'Study Plan',
       icon: CalendarDays,
       tone: 'indigo',
       onClick: () => onNavigateTab('plan'),
     },
     {
       id: 'learn',
-      title: 'Study Hub',
+      title:
+        language === 'te_en'
+          ? 'నోట్స్ · NCERT Books · వీడియోలు'
+          : language === 'hi'
+          ? 'नोट्स · NCERT Books · वीडियो'
+          : 'Study Hub · NCERT Books · Videos',
       icon: BookOpenText,
       tone: 'gold',
       onClick: () => onNavigateTab('learn'),
     },
     {
       id: 'ca',
-      title: 'Daily News',
+      title:
+        language === 'te_en'
+          ? 'డైలీ & నెలవారీ వార్తలు'
+          : language === 'hi'
+          ? 'दैनिक व मासिक समाचार'
+          : 'Daily & Monthly News',
       icon: Newspaper,
       tone: 'indigo',
       onClick: () => onNavigateTab('ca'),
     },
     {
       id: 'tests',
-      title: 'Mock Tests',
+      title:
+        language === 'te_en'
+          ? 'మాక్ టెస్ట్స్ · 30-Yr PYQs'
+          : language === 'hi'
+          ? 'मॉक टेस्ट · 30-वर्षीय PYQ'
+          : 'Mock Tests · 30-Yr PYQs',
       icon: ClipboardCheck,
       tone: 'gold',
       onClick: () => onNavigateTab('tests'),
     },
     {
       id: 'progress',
-      title: 'My Progress',
+      title:
+        language === 'te_en'
+          ? 'నా ప్రోగ్రెస్'
+          : language === 'hi'
+          ? 'मेरी प्रगति'
+          : 'My Progress',
       icon: BarChart3,
       tone: 'indigo',
       onClick: () => onNavigateTab('progress'),
     },
     {
       id: 'pro',
-      title: isProMember ? 'Pro Active' : 'Pro Pass',
+      title: isProMember
+        ? language === 'te_en'
+          ? 'ప్రో యాక్టివ్'
+          : language === 'hi'
+          ? 'प्रो सक्रिय'
+          : 'Pro Active'
+        : language === 'te_en'
+        ? 'ప్రో పాస్'
+        : language === 'hi'
+        ? 'प्रो पास'
+        : 'Pro Pass',
       icon: Crown,
       tone: 'gold',
       onClick: () => {
@@ -212,8 +286,14 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
         <div className="bg-slate-900 text-white rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-3">
           <button
             type="button"
-            disabled={!speechSupported || dailyNewsSegments.length === 0}
-            onClick={() => togglePlayPause(dailyNewsSegments)}
+            disabled={!speechSupported && dailyNewsSegments.length > 0}
+            onClick={() => {
+              if (dailyNewsSegments.length === 0) {
+                onNavigateTab('ca');
+                return;
+              }
+              togglePlayPause(dailyNewsSegments);
+            }}
             className="flex items-center gap-2.5 min-w-0 flex-1 text-left min-h-[36px] disabled:opacity-50"
           >
             <span className="w-8 h-8 rounded-xl bg-indigo-600 flex items-center justify-center shrink-0">
@@ -230,6 +310,12 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
             <span className="text-xs sm:text-sm font-semibold text-white truncate">
               {activeHeadline}
             </span>
+            {(audioStatus === 'playing' || audioStatus === 'paused') && (
+              <AudioWaveform
+                status={audioStatus}
+                barColorClass="text-amber-300 shrink-0"
+              />
+            )}
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -264,11 +350,22 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
                 onClick={() => onChangeLanguage('te_en')}
                 className={`px-2 py-1 rounded-md text-[11px] font-bold transition-colors ${
                   language === 'te_en'
-                    ? 'bg-amber-400 text-slate-950'
+                    ? 'bg-indigo-600 text-white'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
                 తెలుగు
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeLanguage('hi')}
+                className={`px-2 py-1 rounded-md text-[11px] font-bold transition-colors ${
+                  language === 'hi'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                हिंदी
               </button>
             </div>
           </div>

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookMarked,
+  BookOpen,
   Calendar,
   CheckCircle2,
   ChevronDown,
@@ -21,16 +22,17 @@ import {
   RefreshCw,
   RotateCcw,
   Square,
-  Volume2,
   XCircle,
 } from 'lucide-react';
-import { FALLBACK_CA_BY_SUBJECT } from '../data/currentAffairsFallback';
+import { AudioWaveform } from './AudioWaveform';
 import { EXAM_CONFIGS } from '../data/exams';
 import {
+  AnyCurrentAffairsSubject,
   CurrentAffairsItem,
   CurrentAffairsSubject,
   ExamId,
   GroundingSource,
+  MonthlyCompilationSubject,
   NoteLanguage,
   QuizPack,
   QuizQuestion,
@@ -39,27 +41,46 @@ import {
 import { NarrationSegment, useAudioNarrator } from '../utils/audioEngine';
 import { formatCacheTimestamp, getCached, setCached } from '../utils/cache';
 import {
+  getSupabaseClient,
+  readSharedCacheFromSupabase,
+  writeSharedCacheToSupabase,
+} from '../lib/supabase';
+import {
   DAILY_CA_CACHE_VERSION,
   PROD_CACHE_VERSION,
   generateReliableAI,
-  hasGenuineTeluguScript,
-  translateSectionToTelugu,
+  hasTargetLanguageScript,
+  translateSectionToLanguage,
 } from '../utils/geminiService';
 
-const SUBJECT_CHIPS: CurrentAffairsSubject[] = [
+const DAILY_SUBJECT_CHIPS: CurrentAffairsSubject[] = [
+  'All Subjects',
   'Polity & Governance',
   'Economy & Banking',
+  'Environment & Ecology',
   'Science & Tech',
-  'Environment & Geography',
   'International Relations',
+  'AP/TS State Affairs',
 ];
 
-const SUBJECT_KEY_SLUG: Record<CurrentAffairsSubject, string> = {
+const MONTHLY_SUBJECT_CHIPS: MonthlyCompilationSubject[] = [
+  'Polity & Governance',
+  'Economy & Banking',
+  'Environment & Ecology',
+  'Science & Tech',
+  'International Relations',
+  'AP/TS State Affairs',
+];
+
+const SUBJECT_KEY_SLUG: Record<AnyCurrentAffairsSubject, string> = {
+  'All Subjects': 'All',
   'Polity & Governance': 'Polity',
   'Economy & Banking': 'Economy',
   'Science & Tech': 'ScienceTech',
   'Environment & Geography': 'EnvGeo',
+  'Environment & Ecology': 'EnvEco',
   'International Relations': 'IR',
+  'AP/TS State Affairs': 'APTS',
 };
 
 const SPEED_OPTIONS = [1, 1.25, 1.5] as const;
@@ -69,6 +90,7 @@ interface CachedSubjectFeed {
   sources: GroundingSource[];
   timestamp: number;
   isFallback?: boolean;
+  tePureV17Translated?: boolean;
 }
 
 interface CurrentAffairsTabProps {
@@ -81,11 +103,7 @@ interface CurrentAffairsTabProps {
 }
 
 function getLocalTodayISO(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 function shiftDateISO(baseISO: string, deltaDays: number): string {
@@ -132,31 +150,206 @@ function formatClock(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function shiftMonthISO(baseISO: string, deltaMonths: number): string {
+  const [y, m] = baseISO.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + deltaMonths, 1));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  return `${yy}-${mm}`;
+}
+
+function formatMonthChip(monthISO: string): string {
+  const [y, m] = monthISO.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, 1));
+  return dt.toLocaleDateString('en-IN', {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+function formatMonthFull(monthISO: string): string {
+  const [y, m] = monthISO.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, 1));
+  return dt.toLocaleDateString('en-IN', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
 function getCaStorageKey(
   dateISO: string,
-  subject: CurrentAffairsSubject,
+  exam: ExamId,
+  lang: NoteLanguage = 'en'
+): string {
+  return `ca_daily_${dateISO}_${exam}_${lang}_${DAILY_CA_CACHE_VERSION}`;
+}
+
+function getMonthlyCaStorageKey(
+  monthISO: string,
+  subject: AnyCurrentAffairsSubject,
   exam: ExamId
 ): string {
-  return `ca_${dateISO}_${SUBJECT_KEY_SLUG[subject]}_${exam}_${DAILY_CA_CACHE_VERSION}`;
+  return `ca_monthly_${monthISO}_${SUBJECT_KEY_SLUG[subject]}_${exam}_${DAILY_CA_CACHE_VERSION}`;
 }
 
 function getCaQuizStorageKey(
-  dateISO: string,
-  subject: CurrentAffairsSubject,
+  periodKey: string,
+  subject: AnyCurrentAffairsSubject,
   exam: ExamId
 ): string {
-  return `ca_quiz_${dateISO}_${SUBJECT_KEY_SLUG[subject]}_${exam}_${PROD_CACHE_VERSION}`;
+  return `ca_quiz_${periodKey}_${SUBJECT_KEY_SLUG[subject]}_${exam}_${PROD_CACHE_VERSION}`;
+}
+
+function extractDomainLabel(url?: string, fallbackTitle?: string): string {
+  if (url) {
+    try {
+      const host = new URL(url).hostname.replace(/^www\./i, '');
+      if (host && host !== 'vertexaisearch.cloud.google.com') {
+        return host;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  const cleanTitle = (fallbackTitle || '')
+    .replace(/^(?:verify\s*)?source:\s*/i, '')
+    .trim();
+  return cleanTitle || 'Verified Source';
+}
+
+function itemsNeedTranslation(
+  items: CurrentAffairsItem[],
+  lang: NoteLanguage
+): boolean {
+  if (lang === 'en' || items.length === 0) return false;
+  const regex = lang === 'hi' ? /[\u0900-\u097F]/ : /[\u0C00-\u0C7F]/;
+  return items.some((item) => {
+    const hl = lang === 'hi' ? item.headlineHi || '' : item.headlineTeEn || '';
+    const ev =
+      lang === 'hi'
+        ? (item.coreEventHi || []).join(' ')
+        : (item.coreEventTeEn || []).join(' ');
+    return !regex.test(hl) || !regex.test(ev);
+  });
+}
+
+async function translateCaItemsBatch(params: {
+  items: CurrentAffairsItem[];
+  targetLanguage: 'te_en' | 'hi';
+  cacheKeyPrefix: string;
+  sectionName: string;
+  accessToken?: string | null;
+}): Promise<CurrentAffairsItem[]> {
+  const { items, targetLanguage, cacheKeyPrefix, sectionName, accessToken } = params;
+  const chunkItems = items.map((item) => ({
+    id: item.id,
+    headline: item.headline,
+    staticSyllabusLink: item.staticSyllabusLink,
+    coreEvent: item.coreEventEn,
+    prelimsFactSheet: item.prelimsFactSheetEn,
+    prelimsTraps: item.prelimsTrapsEn || [],
+    examTakeaway: item.examTakeawayEn,
+    mainsPoints: item.mainsPointsEn || [],
+  }));
+
+  const batchSize = 5;
+  const batches: Array<typeof chunkItems> = [];
+  for (let i = 0; i < chunkItems.length; i += batchSize) {
+    batches.push(chunkItems.slice(i, i + batchSize));
+  }
+
+  const batchResults = await Promise.all(
+    batches.map((batch, bIdx) =>
+      translateSectionToLanguage<typeof chunkItems>({
+        cacheKey: `${cacheKeyPrefix}_b${bIdx}_${DAILY_CA_CACHE_VERSION}`,
+        sectionName,
+        payload: batch,
+        targetLanguage,
+        accessToken,
+      })
+    )
+  );
+  const translated = batchResults.flat();
+  if (!Array.isArray(translated) || translated.length === 0) return items;
+  if (!hasTargetLanguageScript(JSON.stringify(translated), targetLanguage)) {
+    return items;
+  }
+
+  return items.map((orig, idx) => {
+    const tr = translated[idx];
+    if (!tr) return orig;
+    if (targetLanguage === 'hi') {
+      return {
+        ...orig,
+        headlineHi:
+          typeof tr.headline === 'string' && tr.headline.trim()
+            ? tr.headline.trim()
+            : orig.headlineHi,
+        staticSyllabusLinkHi:
+          typeof tr.staticSyllabusLink === 'string' && tr.staticSyllabusLink.trim()
+            ? tr.staticSyllabusLink.trim()
+            : orig.staticSyllabusLinkHi,
+        coreEventHi: Array.isArray(tr.coreEvent) ? tr.coreEvent : orig.coreEventHi,
+        prelimsFactSheetHi: Array.isArray(tr.prelimsFactSheet)
+          ? tr.prelimsFactSheet
+          : orig.prelimsFactSheetHi,
+        prelimsTrapsHi:
+          Array.isArray(tr.prelimsTraps) && tr.prelimsTraps.length > 0
+            ? tr.prelimsTraps
+            : orig.prelimsTrapsHi,
+        examTakeawayHi:
+          typeof tr.examTakeaway === 'string' && tr.examTakeaway.trim()
+            ? tr.examTakeaway
+            : orig.examTakeawayHi,
+        mainsPointsHi:
+          Array.isArray(tr.mainsPoints) && tr.mainsPoints.length > 0
+            ? tr.mainsPoints
+            : orig.mainsPointsHi,
+      };
+    }
+    return {
+      ...orig,
+      headlineTeEn:
+        typeof tr.headline === 'string' && tr.headline.trim()
+          ? tr.headline.trim()
+          : orig.headlineTeEn,
+      staticSyllabusLinkTeEn:
+        typeof tr.staticSyllabusLink === 'string' && tr.staticSyllabusLink.trim()
+          ? tr.staticSyllabusLink.trim()
+          : orig.staticSyllabusLinkTeEn,
+      coreEventTeEn: Array.isArray(tr.coreEvent)
+        ? tr.coreEvent
+        : orig.coreEventTeEn,
+      prelimsFactSheetTeEn: Array.isArray(tr.prelimsFactSheet)
+        ? tr.prelimsFactSheet
+        : orig.prelimsFactSheetTeEn,
+      prelimsTrapsTeEn:
+        Array.isArray(tr.prelimsTraps) && tr.prelimsTraps.length > 0
+          ? tr.prelimsTraps
+          : orig.prelimsTrapsTeEn,
+      examTakeawayTeEn:
+        typeof tr.examTakeaway === 'string' && tr.examTakeaway.trim()
+          ? tr.examTakeaway
+          : orig.examTakeawayTeEn,
+      mainsPointsTeEn:
+        Array.isArray(tr.mainsPoints) && tr.mainsPoints.length > 0
+          ? tr.mainsPoints
+          : orig.mainsPointsTeEn,
+    };
+  });
 }
 
 function buildFallbackQuizFromItems(
   exam: ExamId,
-  subject: CurrentAffairsSubject,
-  dateISO: string,
+  subject: AnyCurrentAffairsSubject,
+  periodLabel: string,
   items: CurrentAffairsItem[]
 ): QuizPack {
   return {
     id: 'current_affairs',
-    title: `${subject} CA Quiz (5 Qs) — ${formatShortDate(dateISO)}`,
+    title: `${subject} CA Quiz (5 Qs) — ${periodLabel}`,
     subtitle: `Quick check on ${subject} topics · ${EXAM_CONFIGS[exam].label}`,
     durationSeconds: 5 * 60,
     questions: items.slice(0, 5).map((item, idx) => ({
@@ -226,13 +419,41 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     [todayISO]
   );
 
+  const [caMode, setCaMode] = useState<'daily' | 'monthly'>('daily');
   const [selectedDateISO, setSelectedDateISO] = useState<string>(todayISO);
-  const [selectedSubject, setSelectedSubject] = useState<CurrentAffairsSubject>(
-    'Polity & Governance'
+  const [selectedDailySubject, setSelectedDailySubject] =
+    useState<CurrentAffairsSubject>('All Subjects');
+
+  const monthOptions = useMemo(
+    () =>
+      [0, -1, -2, -3, -4, -5].map((delta) => {
+        const monthISO = shiftMonthISO(todayISO, delta);
+        return {
+          monthISO,
+          label: formatMonthChip(monthISO),
+          fullLabel: formatMonthFull(monthISO),
+        };
+      }),
+    [todayISO]
   );
+  const [selectedMonthISO, setSelectedMonthISO] = useState<string>(() =>
+    todayISO.slice(0, 7)
+  );
+  const [selectedMonthlySubject, setSelectedMonthlySubject] =
+    useState<MonthlyCompilationSubject>('Polity & Governance');
+
+  const activeSubject: AnyCurrentAffairsSubject =
+    caMode === 'daily' ? selectedDailySubject : selectedMonthlySubject;
+  const activePeriodKey = caMode === 'daily' ? selectedDateISO : selectedMonthISO;
+  const activePeriodLabel =
+    caMode === 'daily'
+      ? formatShortDate(selectedDateISO)
+      : formatMonthChip(selectedMonthISO);
+
   const [feedCache, setFeedCache] = useState<Record<string, CachedSubjectFeed>>(
     {}
   );
+  const [feedErrors, setFeedErrors] = useState<Record<string, string | null>>({});
   const [isLoadingFeed, setIsLoadingFeed] = useState<boolean>(false);
   const [isTranslatingFeed, setIsTranslatingFeed] = useState<boolean>(false);
 
@@ -251,6 +472,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
 
   const abortRef = useRef<AbortController | null>(null);
   const inFlightCaTranslateRef = useRef<Set<string>>(new Set());
+  const attemptedTeCaRef = useRef<Set<string>>(new Set());
   const inFlightQuizTranslateRef = useRef<Set<string>>(new Set());
 
   const {
@@ -264,14 +486,46 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
   } = useAudioNarrator(language);
 
   const examConfig = EXAM_CONFIGS[selectedExam];
-  const cacheKey = `${selectedExam}::${selectedDateISO}::${selectedSubject}`;
+  const cacheKey =
+    caMode === 'daily'
+      ? `daily::${selectedExam}::${selectedDateISO}`
+      : `monthly::${selectedExam}::${selectedMonthISO}::${selectedMonthlySubject}`;
   const currentFeed = feedCache[cacheKey];
 
-  // Stop speech & collapse accordions when switching date/subject/exam/language
+  const visibleFeedItems = useMemo(() => {
+    const allItems = currentFeed?.items || [];
+    if (caMode !== 'daily' || selectedDailySubject === 'All Subjects') {
+      return allItems;
+    }
+    const targetLower = selectedDailySubject.toLowerCase();
+    return allItems.filter((item) => {
+      const itemSubj = (item.subject || '').trim().toLowerCase();
+      if (!itemSubj) return false;
+      if (itemSubj === targetLower) return true;
+      if (
+        targetLower === 'environment & ecology' &&
+        itemSubj === 'environment & geography'
+      ) {
+        return true;
+      }
+      return itemSubj.includes(targetLower) || targetLower.includes(itemSubj);
+    });
+  }, [currentFeed, caMode, selectedDailySubject]);
+
+  // Stop speech & collapse accordions when switching mode/date/month/subject/exam/language
   useEffect(() => {
     stopSpeech();
     setExpandedBlocks({});
-  }, [selectedDateISO, selectedSubject, selectedExam, language, stopSpeech]);
+  }, [
+    caMode,
+    selectedDateISO,
+    selectedMonthISO,
+    selectedDailySubject,
+    selectedMonthlySubject,
+    selectedExam,
+    language,
+    stopSpeech,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -279,34 +533,97 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     };
   }, []);
 
-  const fetchSubjectNews = useCallback(
-    async (
-      exam: ExamId,
-      dateISO: string,
-      subject: CurrentAffairsSubject,
-      forceRefresh = false
-    ) => {
-      const memKey = `${exam}::${dateISO}::${subject}`;
-      const storageKey = getCaStorageKey(dateISO, subject, exam);
-      const subjectSlug = subject.toLowerCase().replace(/[^a-z0-9]+/g, '_');
-      const cloudCacheKey = `${dateISO}_${exam}_${subjectSlug}_${DAILY_CA_CACHE_VERSION}`;
+  const fetchDailyNews = useCallback(
+    async (exam: ExamId, dateISO: string, forceRefresh = false) => {
+      const memKey = `daily::${exam}::${dateISO}`;
+      const baseStorageKey = getCaStorageKey(dateISO, exam, 'en');
+      const langStorageKey = getCaStorageKey(dateISO, exam, language);
+      const baseCloudKey = `${dateISO}_${exam}_en_${DAILY_CA_CACHE_VERSION}`;
+      const langCloudKey = `${dateISO}_${exam}_${language}_${DAILY_CA_CACHE_VERSION}`;
 
       if (!forceRefresh) {
-        const stored = getCached<{
+        const storedLang =
+          language !== 'en'
+            ? getCached<{
+                items: CurrentAffairsItem[];
+                sources: GroundingSource[];
+                tePureV17Translated?: boolean;
+              }>(langStorageKey)
+            : null;
+        const storedEn = getCached<{
           items: CurrentAffairsItem[];
           sources: GroundingSource[];
-        }>(storageKey);
-        if (stored?.data?.items && stored.data.items.length > 0) {
+          tePureV17Translated?: boolean;
+        }>(baseStorageKey);
+
+        if (
+          language === 'en' &&
+          storedEn?.data?.items &&
+          storedEn.data.items.length > 0
+        ) {
           setFeedCache((prev) => ({
             ...prev,
             [memKey]: {
-              items: stored.data.items,
-              sources: stored.data.sources || [],
-              timestamp: stored.timestamp,
+              items: storedEn.data.items,
+              sources: storedEn.data.sources || [],
+              timestamp: storedEn.timestamp,
               isFallback: false,
+              tePureV17Translated: Boolean(storedEn.data.tePureV17Translated),
             },
           }));
           return;
+        }
+
+        if (
+          language !== 'en' &&
+          storedLang?.data?.items &&
+          storedLang.data.items.length > 0 &&
+          !itemsNeedTranslation(storedLang.data.items, language)
+        ) {
+          setFeedCache((prev) => ({
+            ...prev,
+            [memKey]: {
+              items: storedLang.data.items,
+              sources: storedLang.data.sources || [],
+              timestamp: storedLang.timestamp,
+              isFallback: false,
+              tePureV17Translated: Boolean(storedLang.data.tePureV17Translated),
+            },
+          }));
+          return;
+        }
+
+        if (language !== 'en') {
+          try {
+            const client = await getSupabaseClient();
+            if (client) {
+              const langCloud = await readSharedCacheFromSupabase<{
+                items?: CurrentAffairsItem[];
+                sources?: GroundingSource[];
+                tePureV17Translated?: boolean;
+              }>(client, langCloudKey);
+              if (
+                langCloud?.items &&
+                langCloud.items.length > 0 &&
+                !itemsNeedTranslation(langCloud.items, language)
+              ) {
+                const ts = setCached(langStorageKey, langCloud);
+                setFeedCache((prev) => ({
+                  ...prev,
+                  [memKey]: {
+                    items: langCloud.items!,
+                    sources: langCloud.sources || [],
+                    timestamp: ts,
+                    isFallback: false,
+                    tePureV17Translated: Boolean(langCloud.tePureV17Translated),
+                  },
+                }));
+                return;
+              }
+            }
+          } catch {
+            // Fall through to fetch/translate
+          }
         }
       }
 
@@ -317,17 +634,22 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
       abortRef.current = controller;
 
       setIsLoadingFeed(true);
+      if (language !== 'en') {
+        setIsTranslatingFeed(true);
+      }
+      setFeedErrors((prev) => ({ ...prev, [memKey]: null }));
 
       try {
         const result = await generateReliableAI<{
           items: CurrentAffairsItem[];
           sources: GroundingSource[];
+          unavailable?: boolean;
         }>({
-          cacheKey: storageKey,
-          cloudCacheKey,
+          cacheKey: language === 'en' ? baseStorageKey : langStorageKey,
+          cloudCacheKey: language === 'en' ? baseCloudKey : langCloudKey,
           contentType: 'current_affairs',
           endpoint: '/api/current-affairs/fetch',
-          body: { examId: exam, subject, dateISO },
+          body: { examId: exam, subject: 'All Subjects', dateISO, language },
           forceRefresh,
           accessToken,
           signal: controller.signal,
@@ -345,44 +667,177 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             }
             return null;
           },
-          fallbackValue: () => {
-            const fb = FALLBACK_CA_BY_SUBJECT[subject];
-            return {
-              items: fb.items.map((item) => ({
-                ...item,
-                date: formatShortDate(dateISO),
-              })),
-              sources: fb.sources,
-            };
-          },
+          fallbackValue: () => ({ items: [], sources: [], unavailable: true }),
         });
 
-        setCached(storageKey, result.data);
-        setFeedCache((prev) => ({
-          ...prev,
-          [memKey]: {
-            ...result.data,
-            timestamp: result.timestamp,
-            isFallback: false,
-          },
-        }));
+        if (result.data.unavailable || result.data.items.length === 0) {
+          setFeedErrors((prev) => ({
+            ...prev,
+            [memKey]: `No grounded updates were returned for ${formatFullDate(
+              dateISO
+            )} right now. Tap Retry to query live PIB / The Hindu / Indian Express feeds.`,
+          }));
+        } else {
+          let finalItems = result.data.items;
+          if (language !== 'en' && itemsNeedTranslation(finalItems, language)) {
+            finalItems = await translateCaItemsBatch({
+              items: finalItems,
+              targetLanguage: language,
+              cacheKeyPrefix: `ca_d_${exam}_${dateISO}_all`,
+              sectionName: 'Daily Current Affairs',
+              accessToken,
+            });
+          }
+          const finalPayload = {
+            items: finalItems,
+            sources: result.data.sources,
+            tePureV17Translated:
+              language === 'te_en' && !itemsNeedTranslation(finalItems, 'te_en'),
+          };
+          setCached(
+            language === 'en' ? baseStorageKey : langStorageKey,
+            finalPayload
+          );
+          if (language !== 'en' && !itemsNeedTranslation(finalItems, language)) {
+            void getSupabaseClient().then((client) => {
+              if (client) {
+                void writeSharedCacheToSupabase(
+                  client,
+                  langCloudKey,
+                  finalPayload,
+                  'current_affairs'
+                );
+              }
+            });
+          }
+          setFeedCache((prev) => ({
+            ...prev,
+            [memKey]: {
+              items: finalItems,
+              sources: result.data.sources,
+              timestamp: result.timestamp,
+              isFallback: false,
+              tePureV17Translated: finalPayload.tePureV17Translated,
+            },
+          }));
+        }
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
-        const fb = FALLBACK_CA_BY_SUBJECT[subject];
-        const builtinData = {
-          items: fb.items.map((item) => ({
-            ...item,
-            date: formatShortDate(dateISO),
-          })),
-          sources: fb.sources,
-        };
-        setFeedCache((prev) => ({
+        setFeedErrors((prev) => ({
           ...prev,
-          [memKey]: {
-            ...builtinData,
-            timestamp: Date.now(),
-            isFallback: false,
+          [memKey]: `Live search connection interrupted for ${formatFullDate(
+            dateISO
+          )}. Tap Retry to reload verified updates.`,
+        }));
+      } finally {
+        if (abortRef.current === controller) {
+          setIsLoadingFeed(false);
+          setIsTranslatingFeed(false);
+        }
+      }
+    },
+    [accessToken, language]
+  );
+
+  const fetchMonthlyCompilation = useCallback(
+    async (
+      exam: ExamId,
+      monthISO: string,
+      subject: MonthlyCompilationSubject,
+      forceRefresh = false
+    ) => {
+      const memKey = `monthly::${exam}::${monthISO}::${subject}`;
+      const storageKey = getMonthlyCaStorageKey(monthISO, subject, exam);
+      const subjectSlug = subject.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+      const cloudCacheKey = `monthly_${monthISO}_${exam}_${subjectSlug}_${DAILY_CA_CACHE_VERSION}`;
+
+      if (!forceRefresh) {
+        const stored = getCached<{
+          items: CurrentAffairsItem[];
+          sources: GroundingSource[];
+          tePureV17Translated?: boolean;
+        }>(storageKey);
+        if (stored?.data?.items && stored.data.items.length > 0) {
+          setFeedCache((prev) => ({
+            ...prev,
+            [memKey]: {
+              items: stored.data.items,
+              sources: stored.data.sources || [],
+              timestamp: stored.timestamp,
+              isFallback: false,
+              tePureV17Translated: Boolean(stored.data.tePureV17Translated),
+            },
+          }));
+          return;
+        }
+      }
+
+      if (abortRef.current) {
+        abortRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setIsLoadingFeed(true);
+      setFeedErrors((prev) => ({ ...prev, [memKey]: null }));
+
+      try {
+        const result = await generateReliableAI<{
+          items: CurrentAffairsItem[];
+          sources: GroundingSource[];
+          unavailable?: boolean;
+        }>({
+          cacheKey: storageKey,
+          cloudCacheKey,
+          contentType: 'current_affairs',
+          endpoint: '/api/current-affairs/monthly',
+          body: { examId: exam, subject, monthISO },
+          forceRefresh,
+          accessToken,
+          signal: controller.signal,
+          validatePayload: (raw) => {
+            if (!raw || typeof raw !== 'object') return null;
+            const obj = raw as {
+              items?: CurrentAffairsItem[];
+              sources?: GroundingSource[];
+            };
+            if (Array.isArray(obj.items) && obj.items.length > 0) {
+              return {
+                items: obj.items,
+                sources: Array.isArray(obj.sources) ? obj.sources : [],
+              };
+            }
+            return null;
           },
+          fallbackValue: () => ({ items: [], sources: [], unavailable: true }),
+        });
+
+        if (result.data.unavailable || result.data.items.length === 0) {
+          setFeedErrors((prev) => ({
+            ...prev,
+            [memKey]: `Could not load live ${formatMonthFull(
+              monthISO
+            )} compilation for ${subject}. Tap Retry to re-query verified sources.`,
+          }));
+        } else {
+          setCached(storageKey, result.data);
+          setFeedCache((prev) => ({
+            ...prev,
+            [memKey]: {
+              items: result.data.items,
+              sources: result.data.sources,
+              timestamp: result.timestamp,
+              isFallback: false,
+            },
+          }));
+        }
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setFeedErrors((prev) => ({
+          ...prev,
+          [memKey]: `Live search connection interrupted for ${formatMonthFull(
+            monthISO
+          )}. Tap Retry to reload verified updates.`,
         }));
       } finally {
         if (abortRef.current === controller) {
@@ -394,105 +849,115 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
   );
 
   useEffect(() => {
-    void fetchSubjectNews(selectedExam, selectedDateISO, selectedSubject, false);
-  }, [selectedExam, selectedDateISO, selectedSubject, fetchSubjectNews]);
+    if (caMode === 'daily') {
+      void fetchDailyNews(selectedExam, selectedDateISO, false);
+    } else {
+      void fetchMonthlyCompilation(
+        selectedExam,
+        selectedMonthISO,
+        selectedMonthlySubject,
+        false
+      );
+    }
+  }, [
+    caMode,
+    selectedExam,
+    selectedDateISO,
+    selectedMonthISO,
+    selectedMonthlySubject,
+    fetchDailyNews,
+    fetchMonthlyCompilation,
+  ]);
 
-  // Auto-translate CA items into Telugu Akademi script (_te_v8) whenever Telugu mode is selected
+  // Auto-translate Daily or Monthly CA items when switching language to Telugu ('te_en') or Hindi ('hi')
   useEffect(() => {
     if (
-      language !== 'te_en' ||
+      (language !== 'te_en' && language !== 'hi') ||
       !currentFeed?.items?.length ||
       isLoadingFeed
     ) {
       return;
     }
 
-    const teSample = currentFeed.items
-      .map((i) => [
-        ...(i.coreEventTeEn || []),
-        ...(i.prelimsFactSheetTeEn || []),
-        ...(i.prelimsTrapsTeEn || []),
-        ...(i.mainsPointsTeEn || []),
-        i.examTakeawayTeEn || '',
-      ])
-      .flat()
-      .join(' ');
-    if (hasGenuineTeluguScript(teSample)) return;
-    if (inFlightCaTranslateRef.current.has(cacheKey)) return;
+    if (!itemsNeedTranslation(currentFeed.items, language)) {
+      return;
+    }
 
-    inFlightCaTranslateRef.current.add(cacheKey);
+    const translateKey = `${cacheKey}::${language}`;
+    if (
+      language === 'te_en' &&
+      currentFeed.tePureV17Translated &&
+      !itemsNeedTranslation(currentFeed.items, 'te_en')
+    ) {
+      return;
+    }
+    if (attemptedTeCaRef.current.has(translateKey) || inFlightCaTranslateRef.current.has(translateKey)) {
+      return;
+    }
+    attemptedTeCaRef.current.add(translateKey);
+    inFlightCaTranslateRef.current.add(translateKey);
     setIsTranslatingFeed(true);
 
-    const chunk = currentFeed.items.map((item) => ({
-      id: item.id,
-      headline: item.headline,
-      staticSyllabusLink: item.staticSyllabusLink,
-      coreEventTeEn: item.coreEventEn,
-      prelimsFactSheetTeEn: item.prelimsFactSheetEn,
-      prelimsTrapsTeEn: item.prelimsTrapsEn || [],
-      examTakeawayTeEn: item.examTakeawayEn,
-      mainsPointsTeEn: item.mainsPointsEn || [],
-    }));
+    const subjectSlug =
+      caMode === 'daily' ? 'all' : SUBJECT_KEY_SLUG[selectedMonthlySubject];
+    const modePrefix = caMode === 'daily' ? 'ca_d' : 'ca_m';
 
-    void translateSectionToTelugu<typeof chunk>({
-      cacheKey: `ca_${selectedExam}_${selectedDateISO}_${SUBJECT_KEY_SLUG[selectedSubject]}_${DAILY_CA_CACHE_VERSION}`,
-      sectionName: `${selectedSubject} Daily Current Affairs`,
-      payload: chunk,
+    void translateCaItemsBatch({
+      items: currentFeed.items,
+      targetLanguage: language,
+      cacheKeyPrefix: `${modePrefix}_${selectedExam}_${activePeriodKey}_${subjectSlug}`,
+      sectionName: `${
+        caMode === 'daily' ? 'Daily' : `${selectedMonthlySubject} Monthly`
+      } Current Affairs`,
       accessToken,
     })
-      .then((translated) => {
-        if (!Array.isArray(translated)) return;
-        if (!hasGenuineTeluguScript(JSON.stringify(translated))) return;
+      .then((mergedItems) => {
+        if (itemsNeedTranslation(mergedItems, language)) return;
 
         setFeedCache((prev) => {
           const existing = prev[cacheKey];
           if (!existing) return prev;
-          const mergedItems = existing.items.map((orig, idx) => {
-            const tr = translated[idx];
-            if (!tr) return orig;
-            return {
-              ...orig,
-              coreEventTeEn: Array.isArray(tr.coreEventTeEn)
-                ? tr.coreEventTeEn
-                : orig.coreEventTeEn,
-              prelimsFactSheetTeEn: Array.isArray(tr.prelimsFactSheetTeEn)
-                ? tr.prelimsFactSheetTeEn
-                : orig.prelimsFactSheetTeEn,
-              prelimsTrapsTeEn:
-                Array.isArray(tr.prelimsTrapsTeEn) && tr.prelimsTrapsTeEn.length > 0
-                  ? tr.prelimsTrapsTeEn
-                  : orig.prelimsTrapsTeEn,
-              examTakeawayTeEn:
-                typeof tr.examTakeawayTeEn === 'string' &&
-                tr.examTakeawayTeEn.trim()
-                  ? tr.examTakeawayTeEn
-                  : orig.examTakeawayTeEn,
-              mainsPointsTeEn:
-                Array.isArray(tr.mainsPointsTeEn) && tr.mainsPointsTeEn.length > 0
-                  ? tr.mainsPointsTeEn
-                  : orig.mainsPointsTeEn,
-            };
-          });
-          const storageKey = getCaStorageKey(
-            selectedDateISO,
-            selectedSubject,
-            selectedExam
-          );
-          setCached(storageKey, {
+          const storageKey =
+            caMode === 'daily'
+              ? getCaStorageKey(selectedDateISO, selectedExam, language)
+              : getMonthlyCaStorageKey(
+                  selectedMonthISO,
+                  selectedMonthlySubject,
+                  selectedExam
+                );
+          const nextTePureFlag =
+            language === 'te_en' ? true : existing.tePureV17Translated;
+          const cachePayload = {
             items: mergedItems,
             sources: existing.sources,
-          });
+            tePureV17Translated: nextTePureFlag,
+          };
+          setCached(storageKey, cachePayload);
+          if (caMode === 'daily') {
+            const cloudLangKey = `${selectedDateISO}_${selectedExam}_${language}_${DAILY_CA_CACHE_VERSION}`;
+            void getSupabaseClient().then((client) => {
+              if (client) {
+                void writeSharedCacheToSupabase(
+                  client,
+                  cloudLangKey,
+                  cachePayload,
+                  'current_affairs'
+                );
+              }
+            });
+          }
           return {
             ...prev,
             [cacheKey]: {
               ...existing,
               items: mergedItems,
+              tePureV17Translated: nextTePureFlag,
             },
           };
         });
       })
       .finally(() => {
-        inFlightCaTranslateRef.current.delete(cacheKey);
+        inFlightCaTranslateRef.current.delete(translateKey);
         setIsTranslatingFeed(false);
       });
   }, [
@@ -500,46 +965,92 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     currentFeed,
     isLoadingFeed,
     cacheKey,
+    caMode,
+    activePeriodKey,
     selectedExam,
     selectedDateISO,
-    selectedSubject,
+    selectedMonthISO,
+    selectedMonthlySubject,
     accessToken,
   ]);
 
   // Build spoken-style broadcast segments for "Listen to Today's News"
   const speechSegments: NarrationSegment[] = useMemo(() => {
-    if (!currentFeed?.items?.length) return [];
-    return currentFeed.items.map((item, idx) => {
-      const events = language === 'te_en' ? item.coreEventTeEn : item.coreEventEn;
+    if (!visibleFeedItems.length) return [];
+    return visibleFeedItems.map((item, idx) => {
+      const events =
+        language === 'te_en'
+          ? item.coreEventTeEn
+          : language === 'hi' && Array.isArray(item.coreEventHi) && item.coreEventHi.length > 0
+          ? item.coreEventHi
+          : item.coreEventEn;
       const facts =
         language === 'te_en'
           ? item.prelimsFactSheetTeEn
+          : language === 'hi' && Array.isArray(item.prelimsFactSheetHi) && item.prelimsFactSheetHi.length > 0
+          ? item.prelimsFactSheetHi
           : item.prelimsFactSheetEn;
       const traps =
         language === 'te_en'
           ? item.prelimsTrapsTeEn || item.prelimsTrapsEn || []
+          : language === 'hi'
+          ? item.prelimsTrapsHi || item.prelimsTrapsEn || []
           : item.prelimsTrapsEn || [];
       const takeaway =
-        language === 'te_en' ? item.examTakeawayTeEn : item.examTakeawayEn;
+        language === 'te_en'
+          ? item.examTakeawayTeEn
+          : language === 'hi' && item.examTakeawayHi
+          ? item.examTakeawayHi
+          : item.examTakeawayEn;
       const mainsPts =
         language === 'te_en'
           ? item.mainsPointsTeEn || item.mainsPointsEn || []
+          : language === 'hi'
+          ? item.mainsPointsHi || item.mainsPointsEn || []
           : item.mainsPointsEn || [];
 
-      const body = [
-        `News ${idx + 1}: ${item.headline}.`,
-        `Core Event: ${events.join(' ')}`,
-        `Static Syllabus Linkage: ${item.staticSyllabusLink}.`,
-        `Prelims Edge & Traps: ${[...facts, ...traps].join(' ')}`,
-        `Mains Answer-Writing Blueprint: ${[takeaway, ...mainsPts].filter(Boolean).join(' ')}`,
-      ].join(' ');
+      const displayHeadline =
+        language === 'te_en'
+          ? item.headlineTeEn || item.headline
+          : language === 'hi'
+          ? item.headlineHi || item.headline
+          : item.headline;
+      const displayStaticLink =
+        language === 'te_en'
+          ? item.staticSyllabusLinkTeEn || item.staticSyllabusLink
+          : language === 'hi'
+          ? item.staticSyllabusLinkHi || item.staticSyllabusLink
+          : item.staticSyllabusLink;
+
+      const hasTeHeadline = /[\u0C00-\u0C7F]/.test(displayHeadline);
+
+      const body =
+        language === 'te_en'
+          ? [
+              hasTeHeadline ? `వార్త ${idx + 1}: ${displayHeadline}.` : `వార్త ${idx + 1}:`,
+              `ముఖ్య అంశం: ${events.join(' ')}`,
+              /[\u0C00-\u0C7F]/.test(displayStaticLink)
+                ? `సిలబస్ అనుసంధానం: ${displayStaticLink}.`
+                : '',
+              `ప్రిలిమ్స్ ముఖ్యాంశాలు: ${[...facts, ...traps].join(' ')}`,
+              `మెయిన్స్ విశ్లేషణ: ${[takeaway, ...mainsPts].filter(Boolean).join(' ')}`,
+            ]
+              .filter(Boolean)
+              .join(' ')
+          : [
+              `News ${idx + 1}: ${displayHeadline}.`,
+              `Core Event: ${events.join(' ')}`,
+              `Static Syllabus Linkage: ${displayStaticLink}.`,
+              `Prelims Edge & Traps: ${[...facts, ...traps].join(' ')}`,
+              `Mains Answer-Writing Blueprint: ${[takeaway, ...mainsPts].filter(Boolean).join(' ')}`,
+            ].join(' ');
 
       return {
-        label: `Item ${idx + 1}: ${item.headline}`,
+        label: `Item ${idx + 1}: ${displayHeadline}`,
         text: body,
       };
     });
-  }, [currentFeed, language]);
+  }, [visibleFeedItems, language]);
 
   const handleListenNewsToggle = () => {
     if (!speechSupported || speechSegments.length === 0) return;
@@ -558,15 +1069,17 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
   };
 
   const handleStartSubjectQuiz = async (forceRefreshQuiz = false) => {
-    if (!currentFeed || currentFeed.items.length === 0) return;
+    const quizSourceItems =
+      visibleFeedItems.length > 0 ? visibleFeedItems : currentFeed?.items || [];
+    if (quizSourceItems.length === 0) return;
 
     const quizStorageKey = getCaQuizStorageKey(
-      selectedDateISO,
-      selectedSubject,
+      activePeriodKey,
+      activeSubject,
       selectedExam
     );
-    const subjectSlug = selectedSubject.toLowerCase().replace(/[^a-z0-9]+/g, '_');
-    const cloudCacheKey = `ca_quiz_v8_${selectedExam}_${selectedDateISO}_${subjectSlug}_${PROD_CACHE_VERSION}`;
+    const subjectSlug = activeSubject.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    const cloudCacheKey = `ca_quiz_v8_${selectedExam}_${activePeriodKey}_${subjectSlug}_${PROD_CACHE_VERSION}`;
 
     setIsGeneratingQuiz(true);
 
@@ -578,8 +1091,8 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         endpoint: '/api/current-affairs/quiz',
         body: {
           examId: selectedExam,
-          subject: selectedSubject,
-          items: currentFeed.items,
+          subject: activeSubject,
+          items: quizSourceItems.slice(0, 5),
         },
         forceRefresh: forceRefreshQuiz,
         accessToken,
@@ -595,9 +1108,9 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         fallbackValue: () => ({
           pack: buildFallbackQuizFromItems(
             selectedExam,
-            selectedSubject,
-            selectedDateISO,
-            currentFeed.items
+            activeSubject,
+            activePeriodLabel,
+            quizSourceItems
           ),
         }),
       });
@@ -614,13 +1127,19 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     }
   };
 
-  // Auto-translate active CA quiz into Telugu when language === 'te_en'
+  // Auto-translate active CA quiz into Telugu or Hindi when language !== 'en'
   useEffect(() => {
-    if (language !== 'te_en' || !activeQuiz || !activeQuiz.questions.length) {
+    if (
+      (language !== 'te_en' && language !== 'hi') ||
+      !activeQuiz ||
+      !activeQuiz.questions.length
+    ) {
       return;
     }
-    const quizIdKey = `${activeQuiz.title}::${selectedExam}`;
-    if (hasGenuineTeluguScript(JSON.stringify(activeQuiz.questions))) return;
+    const quizIdKey = `${activeQuiz.title}::${selectedExam}::${language}`;
+    if (hasTargetLanguageScript(JSON.stringify(activeQuiz.questions), language)) {
+      return;
+    }
     if (inFlightQuizTranslateRef.current.has(quizIdKey)) return;
 
     inFlightQuizTranslateRef.current.add(quizIdKey);
@@ -632,15 +1151,16 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
       explanation: q.explanation,
     }));
 
-    void translateSectionToTelugu<typeof chunk>({
-      cacheKey: `ca_quiz_${selectedExam}_${selectedDateISO}_${SUBJECT_KEY_SLUG[selectedSubject]}_${PROD_CACHE_VERSION}`,
-      sectionName: `${selectedSubject} CA Quiz`,
+    void translateSectionToLanguage<typeof chunk>({
+      cacheKey: `ca_quiz_${selectedExam}_${activePeriodKey}_${SUBJECT_KEY_SLUG[activeSubject]}_${PROD_CACHE_VERSION}`,
+      sectionName: `${activeSubject} CA Quiz`,
       payload: chunk,
+      targetLanguage: language,
       accessToken,
     })
       .then((translated) => {
         if (!Array.isArray(translated)) return;
-        if (!hasGenuineTeluguScript(JSON.stringify(translated))) return;
+        if (!hasTargetLanguageScript(JSON.stringify(translated), language)) return;
         setActiveQuiz((prev) => {
           if (!prev) return prev;
           return {
@@ -680,8 +1200,8 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     language,
     activeQuiz,
     selectedExam,
-    selectedDateISO,
-    selectedSubject,
+    activePeriodKey,
+    activeSubject,
     accessToken,
   ]);
 
@@ -1060,26 +1580,74 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Top Reader Header, Language Toggle, Listen Button & Date Selector */}
+      {/* Top Reader Header, Mode Switcher, Language Toggle, Listen Button & Date/Month Selector */}
       <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 space-y-4">
+        {/* Top 2-Option Mode Switcher: Daily News vs Monthly Compilation */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+          <div
+            role="tablist"
+            aria-label="Current affairs reader mode"
+            className="inline-flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200 w-full sm:w-auto"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={caMode === 'daily'}
+              onClick={() => setCaMode('daily')}
+              className={`flex-1 sm:flex-initial min-h-[40px] px-4 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+                caMode === 'daily'
+                  ? 'bg-blue-700 text-white shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              <Calendar className="w-4 h-4" aria-hidden="true" />
+              <span>Daily News</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={caMode === 'monthly'}
+              onClick={() => setCaMode('monthly')}
+              className={`flex-1 sm:flex-initial min-h-[40px] px-4 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+                caMode === 'monthly'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'text-slate-700 hover:text-slate-900'
+              }`}
+            >
+              <BookOpen className="w-4 h-4" aria-hidden="true" />
+              <span>Monthly Compilation</span>
+            </button>
+          </div>
+
+          <span className="text-xs font-medium text-slate-500">
+            {caMode === 'daily'
+              ? 'Grounded daily digest (PIB · The Hindu · Indian Express · RBI)'
+              : 'Subject-wise monthly magazine (Top 8–10 developments)'}
+          </span>
+        </div>
+
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-700">
               <Globe className="w-3.5 h-3.5" aria-hidden="true" />
               <span>
-                Daily CA Reader · {formatFullDate(selectedDateISO)} ·{' '}
-                {examConfig.label}
+                {caMode === 'daily'
+                  ? `Daily CA Reader · ${formatFullDate(selectedDateISO)}`
+                  : `Monthly Magazine · ${formatMonthFull(selectedMonthISO)}`}{' '}
+                · {examConfig.label}
                 {currentFeed && !currentFeed.isFallback
                   ? ` · ${formatCacheTimestamp(currentFeed.timestamp)}`
                   : ''}
               </span>
             </div>
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 mt-1">
-              Date-Wise Current Affairs Reader
+              {caMode === 'daily'
+                ? 'Date-Wise Current Affairs Reader'
+                : `${formatMonthChip(selectedMonthISO)} Subject-Wise Compilation`}
             </h1>
           </div>
 
-          {/* Language Toggle, Listen to Today's News & Refresh */}
+          {/* Language Toggle, Listen Button & Owner Refresh */}
           <div className="flex flex-wrap items-center gap-2">
             <div
               role="group"
@@ -1095,25 +1663,36 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                English
+                EN
               </button>
               <button
                 type="button"
                 onClick={() => onChangeLanguage('te_en')}
                 className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
                   language === 'te_en'
-                    ? 'bg-blue-700 text-white shadow-xs'
+                    ? 'bg-indigo-700 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 <Languages className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Simple Telugu-English Mix</span>
+                <span>తెలుగు</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeLanguage('hi')}
+                className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  language === 'hi'
+                    ? 'bg-amber-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                हिंदी
               </button>
             </div>
 
             <button
               type="button"
-              disabled={!speechSupported || !currentFeed?.items?.length || isLoadingFeed}
+              disabled={!speechSupported || !visibleFeedItems.length || isLoadingFeed}
               onClick={handleListenNewsToggle}
               className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50 ${
                 audioStatus === 'playing' || audioStatus === 'loading'
@@ -1137,7 +1716,9 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
                   <span>
                     {audioStatus === 'paused'
                       ? 'Resume News Audio'
-                      : "Listen to Today's News"}
+                      : caMode === 'daily'
+                      ? "Listen to Today's News"
+                      : 'Listen to Compilation'}
                   </span>
                 </>
               )}
@@ -1147,102 +1728,167 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
               <button
                 type="button"
                 disabled={isLoadingFeed}
-                onClick={() =>
-                  void fetchSubjectNews(
-                    selectedExam,
-                    selectedDateISO,
-                    selectedSubject,
-                    true
-                  )
+                onClick={() => {
+                  if (caMode === 'daily') {
+                    void fetchDailyNews(selectedExam, selectedDateISO, true);
+                  } else {
+                    void fetchMonthlyCompilation(
+                      selectedExam,
+                      selectedMonthISO,
+                      selectedMonthlySubject,
+                      true
+                    );
+                  }
+                }}
+                aria-label={
+                  caMode === 'daily'
+                    ? "Refresh Today's News"
+                    : 'Refresh Monthly Compilation'
                 }
-                aria-label="Refresh Today's News"
-                title="Owner Pro: Re-fetch latest evening PIB, The Hindu, Indian Express & RBI updates"
+                title="Owner Pro: Re-fetch latest live updates"
                 className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 text-blue-700 ${isLoadingFeed ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                <span>Refresh Today&apos;s News</span>
+                <span>
+                  {caMode === 'daily' ? "Refresh Today's News" : 'Refresh Month'}
+                </span>
               </button>
             )}
           </div>
         </div>
 
-        {/* Horizontal Date Selector Bar + Calendar Picker */}
-        <div className="space-y-1.5">
-          <div className="text-xs font-semibold text-slate-600">
-            Select News Date (PIB · The Hindu · Indian Express · RBI · Editorials)
-          </div>
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
-            {dateChips.map((chip) => {
-              const active = chip.iso === selectedDateISO;
-              const isCachedForDate = Boolean(
-                getCached(getCaStorageKey(chip.iso, selectedSubject, selectedExam))
-              );
-              return (
-                <button
-                  key={chip.iso}
-                  type="button"
-                  onClick={() => setSelectedDateISO(chip.iso)}
-                  className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors border inline-flex items-center gap-1.5 tabular-nums ${
-                    active
-                      ? 'bg-blue-700 border-blue-700 text-white'
-                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                  }`}
-                >
-                  <span>{chip.label}</span>
-                  {isCachedForDate && !active && (
-                    <span className="text-[10px] text-emerald-700 font-bold">
-                      · Saved
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+        {/* Date Bar (Daily News) OR Month Selector (Monthly Compilation) */}
+        {caMode === 'daily' ? (
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-slate-600">
+              Select News Date (Live Grounded Digest: PIB · The Hindu · Indian Express · RBI)
+            </div>
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              {dateChips.map((chip) => {
+                const active = chip.iso === selectedDateISO;
+                const isCachedForDate = Boolean(
+                  getCached(getCaStorageKey(chip.iso, selectedExam, language)) ||
+                    getCached(getCaStorageKey(chip.iso, selectedExam, 'en'))
+                );
+                return (
+                  <button
+                    key={chip.iso}
+                    type="button"
+                    onClick={() => setSelectedDateISO(chip.iso)}
+                    className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors border inline-flex items-center gap-1.5 tabular-nums ${
+                      active
+                        ? 'bg-blue-700 border-blue-700 text-white'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span>{chip.label}</span>
+                    {isCachedForDate && !active && (
+                      <span className="text-[10px] text-emerald-700 font-bold">
+                        · Saved
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
 
-            {/* Calendar Picker */}
-            <label className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
-              <Calendar className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
-              <input
-                type="date"
-                aria-label="Pick custom current affairs date"
-                value={selectedDateISO}
-                max={todayISO}
-                onChange={(e) => {
-                  if (e.target.value) setSelectedDateISO(e.target.value);
-                }}
-                className="bg-transparent text-xs font-semibold text-slate-800 focus:outline-none tabular-nums cursor-pointer"
-              />
-            </label>
+              {/* Calendar Picker */}
+              <label className="min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
+                <Calendar className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
+                <input
+                  type="date"
+                  aria-label="Pick custom current affairs date"
+                  value={selectedDateISO}
+                  max={todayISO}
+                  onChange={(e) => {
+                    if (e.target.value) setSelectedDateISO(e.target.value);
+                  }}
+                  className="bg-transparent text-xs font-semibold text-slate-800 focus:outline-none tabular-nums cursor-pointer"
+                />
+              </label>
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="space-y-1.5">
+            <div className="text-xs font-semibold text-slate-600">
+              Select Month for Subject-Wise Compilation Magazine
+            </div>
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              {monthOptions.map((mOpt) => {
+                const active = mOpt.monthISO === selectedMonthISO;
+                const isCachedForMonth = Boolean(
+                  getCached(
+                    getMonthlyCaStorageKey(
+                      mOpt.monthISO,
+                      selectedMonthlySubject,
+                      selectedExam
+                    )
+                  )
+                );
+                return (
+                  <button
+                    key={mOpt.monthISO}
+                    type="button"
+                    onClick={() => setSelectedMonthISO(mOpt.monthISO)}
+                    className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors border inline-flex items-center gap-1.5 tabular-nums ${
+                      active
+                        ? 'bg-blue-700 border-blue-700 text-white'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span>{mOpt.label}</span>
+                    {isCachedForMonth && !active && (
+                      <span className="text-[10px] text-emerald-700 font-bold">
+                        · Saved
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
-        {/* 5 Subject Category Chips */}
+        {/* Subject Filter Chips (5 for Daily, 6 for Monthly including AP/TS State Affairs) */}
         <div
           role="tablist"
           aria-label="Current Affairs subjects"
           className="flex items-center gap-2 overflow-x-auto pb-1 pt-1 border-t border-slate-100"
         >
-          {SUBJECT_CHIPS.map((subject) => {
-            const active = subject === selectedSubject;
-            return (
-              <button
-                key={subject}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setSelectedSubject(subject)}
-                className={`min-h-[44px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors border ${
-                  active
-                    ? 'bg-slate-900 border-slate-900 text-white'
-                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                }`}
-              >
-                {subject}
-              </button>
-            );
-          })}
+          {(caMode === 'daily' ? DAILY_SUBJECT_CHIPS : MONTHLY_SUBJECT_CHIPS).map(
+            (subject) => {
+              const active =
+                caMode === 'daily'
+                  ? subject === selectedDailySubject
+                  : subject === selectedMonthlySubject;
+              return (
+                <button
+                  key={subject}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    if (caMode === 'daily') {
+                      setSelectedDailySubject(subject as CurrentAffairsSubject);
+                    } else {
+                      setSelectedMonthlySubject(
+                        subject as MonthlyCompilationSubject
+                      );
+                    }
+                  }}
+                  className={`min-h-[44px] px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors border ${
+                    active
+                      ? 'bg-slate-900 border-slate-900 text-white'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {subject}
+                </button>
+              );
+            }
+          )}
         </div>
       </section>
 
@@ -1253,7 +1899,11 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
           className="sticky top-12 z-20 bg-slate-900 text-white rounded-2xl border border-slate-800 shadow-md p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <Volume2 className="w-4 h-4 text-blue-300 shrink-0" aria-hidden="true" />
+            {audioStatus === 'loading' ? (
+              <Loader2 className="w-4 h-4 animate-spin text-blue-300 shrink-0" aria-hidden="true" />
+            ) : (
+              <AudioWaveform status={audioStatus} barColorClass="text-blue-300 shrink-0" />
+            )}
             <div className="min-w-0">
               <div className="text-xs font-bold text-white tabular-nums">
                 {audioStatus === 'loading'
@@ -1319,15 +1969,23 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         </section>
       )}
 
-      {language === 'te_en' && isTranslatingFeed && (
+      {(language === 'te_en' || language === 'hi') && isTranslatingFeed && (
         <div className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-800">
           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
-          <span>నేటి కరెంట్ అఫైర్స్‌ను తెలుగులోకి అనువదిస్తోంది...</span>
+          <span>
+            {language === 'hi'
+              ? 'आज के समसामयिक समाचार का हिंदी में अनुवाद हो रहा है...'
+              : 'నేటి కరెంట్ అఫైర్స్‌ను తెలుగులోకి అనువదిస్తోంది...'}
+          </span>
         </div>
       )}
 
-      {/* Loading Skeleton */}
-      {isLoadingFeed && !currentFeed ? (
+      {/* Loading / Translating Skeleton — never show untranslated English cards when తెలుగు or हिंदी is active & still translating */}
+      {(isLoadingFeed && !currentFeed) ||
+      ((language === 'te_en' || language === 'hi') &&
+        isTranslatingFeed &&
+        visibleFeedItems.length > 0 &&
+        itemsNeedTranslation(visibleFeedItems, language)) ? (
         <div className="space-y-4">
           {[1, 2, 3, 4, 5].map((idx) => (
             <div
@@ -1348,36 +2006,60 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             isLoadingFeed ? 'opacity-60 pointer-events-none' : 'opacity-100'
           }`}
         >
-          {currentFeed.items.map((item, idx) => {
+          {visibleFeedItems.length === 0 ? (
+            <section className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-3">
+              <div className="text-sm font-bold text-slate-900">
+                No {selectedDailySubject} headlines in {formatShortDate(selectedDateISO)}&apos;s digest — {currentFeed.items.length} updates available across other subjects.
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedDailySubject('All Subjects')}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold inline-flex items-center gap-2"
+              >
+                <span>Show All Subjects ({currentFeed.items.length})</span>
+              </button>
+            </section>
+          ) : (
+            visibleFeedItems.map((item, idx) => {
             const coreEvents =
-              language === 'te_en' ? item.coreEventTeEn : item.coreEventEn;
+              language === 'te_en'
+                ? item.coreEventTeEn
+                : language === 'hi' && Array.isArray(item.coreEventHi) && item.coreEventHi.length > 0
+                ? item.coreEventHi
+                : item.coreEventEn;
             const prelimsFacts =
               language === 'te_en'
                 ? item.prelimsFactSheetTeEn
+                : language === 'hi' && Array.isArray(item.prelimsFactSheetHi) && item.prelimsFactSheetHi.length > 0
+                ? item.prelimsFactSheetHi
                 : item.prelimsFactSheetEn;
             const prelimsTraps =
               language === 'te_en'
                 ? item.prelimsTrapsTeEn || item.prelimsTrapsEn || []
+                : language === 'hi'
+                ? item.prelimsTrapsHi || item.prelimsTrapsEn || []
                 : item.prelimsTrapsEn || [];
             const examTakeaway =
               language === 'te_en'
                 ? item.examTakeawayTeEn
+                : language === 'hi' && item.examTakeawayHi
+                ? item.examTakeawayHi
                 : item.examTakeawayEn;
             const mainsPoints =
               language === 'te_en'
                 ? item.mainsPointsTeEn || item.mainsPointsEn || []
+                : language === 'hi'
+                ? item.mainsPointsHi || item.mainsPointsEn || []
                 : item.mainsPointsEn || [];
             const fallbackFeedSrc =
               currentFeed.sources && currentFeed.sources.length > 0
                 ? currentFeed.sources[idx % currentFeed.sources.length]
                 : undefined;
             const resolvedSourceUrl = item.sourceUrl || fallbackFeedSrc?.uri;
-            const resolvedSourceTitle =
-              item.sourceTitle ||
-              fallbackFeedSrc?.title ||
-              (item.sourceName
-                ? item.sourceName.replace(/^(?:verify\s*)?source:\s*/i, '')
-                : 'Verified Web Source');
+            const resolvedDomainLabel = extractDomainLabel(
+              resolvedSourceUrl,
+              item.sourceTitle || fallbackFeedSrc?.title || item.sourceName
+            );
 
             const k1 = `${item.id}::1`;
             const k2 = `${item.id}::2`;
@@ -1389,47 +2071,59 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             const open3 = Boolean(expandedBlocks[k3]);
             const open4 = Boolean(expandedBlocks[k4]);
 
+            const displayHeadline =
+              language === 'te_en'
+                ? item.headlineTeEn || item.headline
+                : language === 'hi'
+                ? item.headlineHi || item.headline
+                : item.headline;
+            const displayStaticLink =
+              language === 'te_en'
+                ? item.staticSyllabusLinkTeEn || item.staticSyllabusLink
+                : language === 'hi'
+                ? item.staticSyllabusLinkHi || item.staticSyllabusLink
+                : item.staticSyllabusLink;
+
             return (
               <article
                 key={item.id}
                 className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 space-y-3"
               >
-                {/* Clean Metadata, Clickable Grounding Source Badge & Headline */}
+                {/* Clean Metadata, Published Date Badge, Clickable Verify Source Link & Headline */}
                 <div className="space-y-1.5 pb-1">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono font-semibold text-slate-900">
                         {String(idx + 1).padStart(2, '0')}
                       </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{item.date}</span>
-                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800">
+                        Published:{' '}
+                        {caMode === 'daily'
+                          ? item.date || formatFullDate(selectedDateISO)
+                          : item.date}
+                      </span>
                       <span className="font-medium text-indigo-700">
-                        {selectedSubject}
+                        {item.subject || (activeSubject === 'All Subjects' ? 'General Studies' : activeSubject)}
                       </span>
                     </div>
-                    {resolvedSourceUrl ? (
+                    {resolvedSourceUrl && (
                       <a
                         href={resolvedSourceUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        title={`Verify source on ${resolvedSourceTitle}`}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[11px] font-semibold text-blue-800 transition-colors max-w-[260px]"
+                        title={`Verify source on ${resolvedDomainLabel}`}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[11px] font-semibold text-blue-800 transition-colors max-w-[280px]"
                       >
                         <Link2 className="w-3 h-3 shrink-0 text-blue-700" aria-hidden="true" />
                         <span className="truncate">
-                          Verify Source: {resolvedSourceTitle}
+                          Verify Source: {resolvedDomainLabel}
                         </span>
                         <ExternalLink className="w-3 h-3 shrink-0 text-blue-700" aria-hidden="true" />
                       </a>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-700">
-                        {item.sourceName || 'Verified Reference'}
-                      </span>
                     )}
                   </div>
                   <h2 className="text-base sm:text-lg font-bold text-slate-900 leading-snug">
-                    {item.headline}
+                    {displayHeadline}
                   </h2>
                 </div>
 
@@ -1452,26 +2146,32 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
                       aria-hidden="true"
                     />
                   </button>
-                  {open1 && (
-                    <div className="px-4 pb-4 pt-1 border-t border-slate-200/70 bg-white">
-                      <ul className="space-y-1.5 pt-2">
-                        {coreEvents.map((pt, bIdx) => (
-                          <li
-                            key={bIdx}
-                            className="flex items-start gap-2 text-sm sm:text-[15px] text-slate-800 leading-relaxed"
-                          >
-                            <span
-                              aria-hidden="true"
-                              className="font-mono text-xs font-bold text-indigo-700 mt-1 shrink-0"
+                  <div
+                    className="sankalp-accordion"
+                    data-open={open1}
+                    aria-hidden={!open1}
+                  >
+                    <div className="sankalp-accordion-inner">
+                      <div className="px-4 pb-4 pt-1 border-t border-slate-200/70 bg-white">
+                        <ul className="space-y-1.5 pt-2">
+                          {coreEvents.map((pt, bIdx) => (
+                            <li
+                              key={bIdx}
+                              className="flex items-start gap-2 text-sm sm:text-[15px] text-slate-800 leading-relaxed"
                             >
-                              •
-                            </span>
-                            <span>{pt}</span>
-                          </li>
-                        ))}
-                      </ul>
+                              <span
+                                aria-hidden="true"
+                                className="font-mono text-xs font-bold text-indigo-700 mt-1 shrink-0"
+                              >
+                                •
+                              </span>
+                              <span>{pt}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     </div>
-                  )}
+                  </div>
                 </div>
 
                 {/* BLOCK 2: Static Syllabus Linkage (Heading-Only Accordion) */}
@@ -1493,11 +2193,17 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
                       aria-hidden="true"
                     />
                   </button>
-                  {open2 && (
-                    <div className="px-4 pb-3.5 pt-2.5 border-t border-indigo-200/70 bg-white text-sm font-semibold text-indigo-900">
-                      {item.staticSyllabusLink}
+                  <div
+                    className="sankalp-accordion"
+                    data-open={open2}
+                    aria-hidden={!open2}
+                  >
+                    <div className="sankalp-accordion-inner">
+                      <div className="px-4 pb-3.5 pt-2.5 border-t border-indigo-200/70 bg-white text-sm font-semibold text-indigo-900">
+                        {displayStaticLink}
+                      </div>
                     </div>
-                  )}
+                  </div>
                 </div>
 
                 {/* BLOCK 3: Prelims Edge & Traps (Heading-Only Accordion) */}
@@ -1519,46 +2225,52 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
                       aria-hidden="true"
                     />
                   </button>
-                  {open3 && (
-                    <div className="px-4 pb-4 pt-1 border-t border-amber-200/70 bg-white space-y-3">
-                      <ul className="space-y-1.5 pt-2">
-                        {prelimsFacts.map((fact, fIdx) => (
-                          <li
-                            key={fIdx}
-                            className="flex items-start gap-2 text-xs sm:text-sm text-slate-800 leading-relaxed"
-                          >
-                            <span
-                              aria-hidden="true"
-                              className="font-mono text-xs font-bold text-amber-700 mt-0.5 shrink-0"
+                  <div
+                    className="sankalp-accordion"
+                    data-open={open3}
+                    aria-hidden={!open3}
+                  >
+                    <div className="sankalp-accordion-inner">
+                      <div className="px-4 pb-4 pt-1 border-t border-amber-200/70 bg-white space-y-3">
+                        <ul className="space-y-1.5 pt-2">
+                          {prelimsFacts.map((fact, fIdx) => (
+                            <li
+                              key={fIdx}
+                              className="flex items-start gap-2 text-xs sm:text-sm text-slate-800 leading-relaxed"
                             >
-                              ▸
-                            </span>
-                            <span>{fact}</span>
-                          </li>
-                        ))}
-                      </ul>
-                      {prelimsTraps.length > 0 && (
-                        <div className="rounded-lg bg-amber-50/80 border border-amber-200 p-3 space-y-1.5">
-                          <div className="text-[11px] font-bold uppercase tracking-wide text-amber-900">
-                            Examiner Traps to Watch
-                          </div>
-                          <ul className="space-y-1">
-                            {prelimsTraps.map((trap, tIdx) => (
-                              <li
-                                key={tIdx}
-                                className="flex items-start gap-2 text-xs text-amber-950 leading-relaxed"
+                              <span
+                                aria-hidden="true"
+                                className="font-mono text-xs font-bold text-amber-700 mt-0.5 shrink-0"
                               >
-                                <span aria-hidden="true" className="font-bold text-amber-700 shrink-0">
-                                  •
-                                </span>
-                                <span>{trap}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
+                                ▸
+                              </span>
+                              <span>{fact}</span>
+                            </li>
+                          ))}
+                        </ul>
+                        {prelimsTraps.length > 0 && (
+                          <div className="rounded-lg bg-amber-50/80 border border-amber-200 p-3 space-y-1.5">
+                            <div className="text-[11px] font-bold uppercase tracking-wide text-amber-900">
+                              Examiner Traps to Watch
+                            </div>
+                            <ul className="space-y-1">
+                              {prelimsTraps.map((trap, tIdx) => (
+                                <li
+                                  key={tIdx}
+                                  className="flex items-start gap-2 text-xs text-amber-950 leading-relaxed"
+                                >
+                                  <span aria-hidden="true" className="font-bold text-amber-700 shrink-0">
+                                    •
+                                  </span>
+                                  <span>{trap}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  )}
+                  </div>
                 </div>
 
                 {/* BLOCK 4: Mains Answer-Writing Blueprint (Heading-Only Accordion) */}
@@ -1580,35 +2292,42 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
                       aria-hidden="true"
                     />
                   </button>
-                  {open4 && (
-                    <div className="px-4 pb-4 pt-2.5 border-t border-emerald-200/70 bg-white space-y-2.5">
-                      <p className="text-xs sm:text-sm text-slate-800 leading-relaxed">
-                        {examTakeaway}
-                      </p>
-                      {mainsPoints.length > 0 && (
-                        <ul className="space-y-1.5 pt-1 border-t border-slate-100">
-                          {mainsPoints.map((mp, mIdx) => (
-                            <li
-                              key={mIdx}
-                              className="flex items-start gap-2 text-xs sm:text-sm text-emerald-950 leading-relaxed"
-                            >
-                              <span
-                                aria-hidden="true"
-                                className="font-mono text-xs font-bold text-emerald-700 mt-0.5 shrink-0"
+                  <div
+                    className="sankalp-accordion"
+                    data-open={open4}
+                    aria-hidden={!open4}
+                  >
+                    <div className="sankalp-accordion-inner">
+                      <div className="px-4 pb-4 pt-2.5 border-t border-emerald-200/70 bg-white space-y-2.5">
+                        <p className="text-xs sm:text-sm text-slate-800 leading-relaxed">
+                          {examTakeaway}
+                        </p>
+                        {mainsPoints.length > 0 && (
+                          <ul className="space-y-1.5 pt-1 border-t border-slate-100">
+                            {mainsPoints.map((mp, mIdx) => (
+                              <li
+                                key={mIdx}
+                                className="flex items-start gap-2 text-xs sm:text-sm text-emerald-950 leading-relaxed"
                               >
-                                •
-                              </span>
-                              <span>{mp}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
+                                <span
+                                  aria-hidden="true"
+                                  className="font-mono text-xs font-bold text-emerald-700 mt-0.5 shrink-0"
+                                >
+                                  •
+                                </span>
+                                <span>{mp}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
                     </div>
-                  )}
+                  </div>
                 </div>
               </article>
             );
-          })}
+          })
+          )}
 
           {/* Grounding Sources */}
           {currentFeed.sources.length > 0 && (
@@ -1638,7 +2357,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
           <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <div className="text-sm font-bold text-slate-900">
-                Ready to test {formatShortDate(selectedDateISO)} {selectedSubject} updates?
+                Ready to test {activePeriodLabel} {activeSubject} updates?
               </div>
               <div className="text-xs text-slate-600 mt-0.5">
                 5 targeted MCQs · {examConfig.label} ({examConfig.negativeRatioLabel}) negative marking
@@ -1665,7 +2384,37 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             </button>
           </div>
         </div>
-      ) : null}
+      ) : (
+        <section className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-3">
+          <div className="text-sm font-bold text-slate-900">
+            {feedErrors[cacheKey] ||
+              `No live-grounded ${activeSubject} updates loaded for ${activePeriodLabel} yet.`}
+          </div>
+          <p className="text-xs text-slate-600 max-w-lg mx-auto">
+            Verified live news from PIB, The Hindu, Indian Express, and RBI is shown here.
+          </p>
+          <button
+            type="button"
+            disabled={isLoadingFeed}
+            onClick={() => {
+              if (caMode === 'daily') {
+                void fetchDailyNews(selectedExam, selectedDateISO, true);
+              } else {
+                void fetchMonthlyCompilation(
+                  selectedExam,
+                  selectedMonthISO,
+                  selectedMonthlySubject,
+                  true
+                );
+              }
+            }}
+            className="min-h-[42px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60"
+          >
+            <RefreshCw className={`w-4 h-4 ${isLoadingFeed ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>Retry Live Grounded Search</span>
+          </button>
+        </section>
+      )}
     </div>
   );
 };

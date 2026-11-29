@@ -23,6 +23,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { CurrentAffairsTab } from './components/CurrentAffairsTab';
 import { DashboardHome } from './components/DashboardHome';
 import { LearnTab } from './components/LearnTab';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ProUpgradeModal } from './components/ProUpgradeModal';
 import { ProgressTab } from './components/ProgressTab';
 import { StudyPlanTab } from './components/StudyPlanTab';
@@ -48,7 +49,9 @@ import {
   DailyActivity,
   ExamId,
   NoteLanguage,
+  PlanTopicNoteRequest,
   StudyDay,
+  StudyTask,
   TabId,
   TestAttemptResult,
 } from './types';
@@ -75,18 +78,34 @@ function detectRecoveryRedirect(): boolean {
   return `${hash}&${search}`.includes('type=recovery');
 }
 
-const TODAY_ISO = '2026-11-24';
-const DEFAULT_EXAM_DATE_ISO = '2027-01-15';
+function getTodayISTISO(): string {
+  return new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
 
-const INITIAL_WEEKLY_ACTIVITY: DailyActivity[] = [
-  { dateISO: '2026-11-18', label: 'Wed', active: true, minutesStudied: 240 },
-  { dateISO: '2026-11-19', label: 'Thu', active: true, minutesStudied: 300 },
-  { dateISO: '2026-11-20', label: 'Fri', active: true, minutesStudied: 210 },
-  { dateISO: '2026-11-21', label: 'Sat', active: true, minutesStudied: 360 },
-  { dateISO: '2026-11-22', label: 'Sun', active: true, minutesStudied: 270 },
-  { dateISO: '2026-11-23', label: 'Mon', active: true, minutesStudied: 320 },
-  { dateISO: TODAY_ISO, label: 'Tue', active: false, minutesStudied: 0 },
-];
+const TODAY_ISO = getTodayISTISO();
+const DEFAULT_EXAM_DATE_ISO = '2027-01-15';
+const LANG_STORAGE_KEY = 'sankalp_lang_v16';
+
+function buildInitialWeeklyActivity(todayISO: string): DailyActivity[] {
+  const [y, m, d] = todayISO.split('-').map(Number);
+  const sampleMins = [240, 300, 210, 360, 270, 320, 0];
+  return [-6, -5, -4, -3, -2, -1, 0].map((offset, idx) => {
+    const dt = new Date(Date.UTC(y, m - 1, d + offset));
+    const dateISO = dt.toISOString().slice(0, 10);
+    const label = dt.toLocaleDateString('en-IN', {
+      weekday: 'short',
+      timeZone: 'UTC',
+    });
+    return {
+      dateISO,
+      label,
+      active: offset < 0,
+      minutesStudied: sampleMins[idx],
+    };
+  });
+}
+
+const INITIAL_WEEKLY_ACTIVITY: DailyActivity[] = buildInitialWeeklyActivity(TODAY_ISO);
 
 const COMPLETED_NOTES_KEY = 'sankalp_progress_completed_notes_v1';
 const TEST_RESULTS_KEY = 'sankalp_progress_test_results_v1';
@@ -147,9 +166,25 @@ export default function App() {
   const dailyHoursRef = useRef<number>(dailyHours);
   dailyHoursRef.current = dailyHours;
 
-  // Learn & Current Affairs shared language preference
-  const [noteLanguage, setNoteLanguage] = useState<NoteLanguage>('en');
+  // Global trilingual preference (EN | తెలుగు | हिंदी) persisted in localStorage
+  const [noteLanguage, setNoteLanguage] = useState<NoteLanguage>(() => {
+    if (typeof window === 'undefined') return 'en';
+    const saved = window.localStorage.getItem(LANG_STORAGE_KEY);
+    return saved === 'te_en' || saved === 'hi' ? saved : 'en';
+  });
+
+  const handleChangeLanguage = useCallback((lang: NoteLanguage) => {
+    setNoteLanguage(lang);
+    try {
+      window.localStorage.setItem(LANG_STORAGE_KEY, lang);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [planTopicRequest, setPlanTopicRequest] =
+    useState<PlanTopicNoteRequest | null>(null);
   const [completedNoteIds, setCompletedNoteIds] = useState<string[]>(() => {
     const cached = getCached<string[]>(COMPLETED_NOTES_KEY);
     return cached?.data ?? ['polity-schedules', 'history-gandhi', 'current-affairs-2026'];
@@ -622,8 +657,15 @@ export default function App() {
     };
   };
 
-  const handleOpenNoteFromPlan = (noteId: string) => {
-    setActiveNoteId(noteId);
+  const handleOpenNoteFromPlan = (task: StudyTask) => {
+    setPlanTopicRequest({
+      requestId: Date.now(),
+      examId: selectedExam,
+      subject: task.subject,
+      title: task.topicTitle,
+      description: task.focusDetail,
+      noteId: task.noteId,
+    });
     setActiveTab('learn');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -696,24 +738,68 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col">
       {/* Compact Sticky Top App Bar (48px) */}
-      <header className="sticky top-0 z-30 h-12 bg-white/90 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
-          <a
-            href="#top"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveTab('home');
-            }}
-            className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
-          >
-            Sankalp Prep
-          </a>
-
-          <div className="text-xs font-medium text-slate-500 truncate">
-            {activeExamLabel}
+      <header className="sticky top-0 z-30 h-12 bg-white/95 backdrop-blur-md border-b border-slate-200">
+        <div className="max-w-6xl mx-auto h-full px-2.5 sm:px-6 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <a
+              href="#top"
+              onClick={(e) => {
+                e.preventDefault();
+                setActiveTab('home');
+              }}
+              className="text-sm sm:text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            >
+              Sankalp Prep
+            </a>
+            <span className="hidden lg:inline text-xs font-medium text-slate-500 truncate">
+              · {activeExamLabel}
+            </span>
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Global 3-Language Switcher: EN | తెలుగు | हिंदी */}
+            <div
+              role="group"
+              aria-label="Global app language"
+              className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200 shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => handleChangeLanguage('en')}
+                className={`px-1.5 sm:px-2 py-1 rounded-md text-[11px] font-bold whitespace-nowrap transition-colors ${
+                  noteLanguage === 'en'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeLanguage('te_en')}
+                className={`px-1.5 sm:px-2 py-1 rounded-md text-[11px] font-bold whitespace-nowrap transition-colors ${
+                  noteLanguage === 'te_en'
+                    ? 'bg-indigo-700 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                తెలుగు
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeLanguage('hi')}
+                className={`px-1.5 sm:px-2 py-1 rounded-md text-[11px] font-bold whitespace-nowrap transition-colors ${
+                  noteLanguage === 'hi'
+                    ? 'bg-amber-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                हिंदी
+              </button>
+            </div>
+
+            <PWAInstallButton />
+
             <button
               type="button"
               onClick={() => setActiveTab('progress')}
@@ -739,7 +825,7 @@ export default function App() {
                 ) : isProMember ? (
                   <span
                     title={userEmail || 'Signed in'}
-                    className="px-2 py-1 rounded-lg border bg-amber-50 border-amber-300 text-amber-900 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                    className="hidden sm:inline-flex px-2 py-1 rounded-lg border bg-amber-50 border-amber-300 text-amber-900 text-[11px] font-bold items-center gap-1 whitespace-nowrap"
                   >
                     <Crown className="w-3 h-3 text-amber-600" aria-hidden="true" />
                     <span>{isOwner ? 'Owner Pro' : 'Pro'}</span>
@@ -750,23 +836,23 @@ export default function App() {
                     onClick={() => setShowUpgradeModal(true)}
                     className="min-h-[30px] px-2 py-1 rounded-lg border bg-slate-100 border-slate-200 hover:bg-amber-50 hover:border-amber-200 text-slate-700 hover:text-amber-900 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
                   >
-                    <span>Free · Upgrade</span>
+                    <span>Pro</span>
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => void handleSignOut()}
                   aria-label="Sign out"
-                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                  className="min-h-[34px] px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
                 >
                   <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span className="hidden sm:inline">Sign Out</span>
+                  <span className="hidden md:inline">Sign Out</span>
                 </button>
               </div>
             ) : (
               <div className="flex items-center gap-1.5">
-                <span className="hidden md:inline-flex px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-900 whitespace-nowrap tabular-nums">
-                  Trial · {guestTrial.daysRemaining}d left
+                <span className="hidden lg:inline-flex px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-900 whitespace-nowrap tabular-nums">
+                  Trial · {guestTrial.daysRemaining}d
                 </span>
                 <button
                   type="button"
@@ -774,7 +860,7 @@ export default function App() {
                   className="min-h-[34px] px-2.5 py-1 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
                 >
                   <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Sign In</span>
+                  <span className="hidden sm:inline">Sign In</span>
                 </button>
               </div>
             )}
@@ -833,7 +919,7 @@ export default function App() {
             userEmail={userEmail}
             isProMember={isProMember}
             language={noteLanguage}
-            onChangeLanguage={setNoteLanguage}
+            onChangeLanguage={handleChangeLanguage}
             onNavigateTab={(tab) => {
               setActiveTab(tab);
               window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -856,7 +942,7 @@ export default function App() {
             isGenerating={isGeneratingPlan}
             hasPendingConfigChanges={hasPendingConfigChanges}
             language={noteLanguage}
-            onChangeLanguage={setNoteLanguage}
+            onChangeLanguage={handleChangeLanguage}
             accessToken={accessToken}
             onGeneratePlan={() =>
               void fetchAiStudyPlan(selectedExam, examDateISO, dailyHours, true)
@@ -875,11 +961,14 @@ export default function App() {
             onSelectExam={handleSelectExam}
             activeNoteId={activeNoteId}
             onSelectNote={setActiveNoteId}
+            planTopicRequest={planTopicRequest}
+            onClearPlanTopicRequest={() => setPlanTopicRequest(null)}
             language={noteLanguage}
-            onChangeLanguage={setNoteLanguage}
+            onChangeLanguage={handleChangeLanguage}
             completedNoteIds={completedNoteIds}
             onToggleCompleteNote={handleToggleCompleteNote}
             accessToken={accessToken}
+            isOwner={isOwner}
           />
         )}
 
@@ -887,7 +976,7 @@ export default function App() {
           <CurrentAffairsTab
             selectedExam={selectedExam}
             language={noteLanguage}
-            onChangeLanguage={setNoteLanguage}
+            onChangeLanguage={handleChangeLanguage}
             onSaveResult={handleSaveTestResult}
             accessToken={accessToken}
             isOwner={isOwner}
@@ -901,8 +990,9 @@ export default function App() {
             pastResults={testResults}
             onSaveResult={handleSaveTestResult}
             language={noteLanguage}
-            onChangeLanguage={setNoteLanguage}
+            onChangeLanguage={handleChangeLanguage}
             accessToken={accessToken}
+            isOwner={isOwner}
           />
         )}
 
@@ -1034,6 +1124,8 @@ export default function App() {
         onSignInClick={() => setShowAuthOverlay(true)}
         onRefreshProStatus={handleRefreshProStatus}
       />
+
+      <OfflineIndicator />
 
       {/* Fixed 5-Tab Bottom Navigation Bar (64px) */}
       <nav

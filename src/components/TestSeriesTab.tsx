@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   Clock,
   ExternalLink,
   Flag,
@@ -14,17 +16,26 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   XCircle,
 } from 'lucide-react';
 import { EXAM_CONFIGS } from '../data/exams';
+import { buildBuiltinPyqPracticeQuestions } from '../data/pyqArchive';
 import {
   FALLBACK_TEST_PACKS,
   QUIZ_PACK_TEMPLATES,
   QuizPackTemplate,
 } from '../data/quizzes';
 import {
+  QUIZ_CATEGORY_TABS,
+  getExpandedTestSeriesCatalog,
+  getQuizCatalogForExam,
+} from '../data/testSeriesCatalog';
+import {
   ExamId,
+  ExpandedQuizCatalogItem,
   NoteLanguage,
+  QuizCategoryType,
   QuizPack,
   QuizPackId,
   TestAttemptResult,
@@ -32,10 +43,12 @@ import {
 import { formatCacheTimestamp, getCached } from '../utils/cache';
 import {
   generateReliableAI,
-  hasGenuineTeluguScript,
+  hasTargetLanguageScript,
   PROD_CACHE_VERSION,
-  translateSectionToTelugu,
+  TELUGU_CACHE_VERSION,
+  translateSectionToLanguage,
 } from '../utils/geminiService';
+import { PyqVaultView } from './PyqVaultView';
 
 interface TestSeriesTabProps {
   selectedExam: ExamId;
@@ -45,6 +58,7 @@ interface TestSeriesTabProps {
   language: NoteLanguage;
   onChangeLanguage: (lang: NoteLanguage) => void;
   accessToken?: string | null;
+  isOwner?: boolean;
 }
 
 function formatClock(totalSeconds: number): string {
@@ -69,7 +83,14 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
   language,
   onChangeLanguage,
   accessToken,
+  isOwner = false,
 }) => {
+  const [subTab, setSubTab] = useState<'tests' | 'pyqs'>('tests');
+  const [selectedCategory, setSelectedCategory] = useState<'All' | QuizCategoryType>('All');
+  const [quizSearch, setQuizSearch] = useState<string>('');
+  const [catalogPage, setCatalogPage] = useState<number>(1);
+  const [loadingCatalogId, setLoadingCatalogId] = useState<string | null>(null);
+
   const [questionCount, setQuestionCount] = useState<number>(8);
   const [generatingId, setGeneratingId] = useState<QuizPackId | null>(null);
   const [isTranslatingTest, setIsTranslatingTest] = useState<boolean>(false);
@@ -86,6 +107,49 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
   const [cacheTick, setCacheTick] = useState<number>(0);
 
   const examConfig = EXAM_CONFIGS[selectedExam];
+  const totalCatalogCount = useMemo(
+    () => getExpandedTestSeriesCatalog().length,
+    []
+  );
+  const examCatalog = useMemo(
+    () => getQuizCatalogForExam(selectedExam),
+    [selectedExam]
+  );
+
+  const filteredCatalog = useMemo(() => {
+    return examCatalog.filter((item) => {
+      if (selectedCategory !== 'All' && item.category !== selectedCategory) {
+        return false;
+      }
+      if (quizSearch.trim()) {
+        const q = quizSearch.toLowerCase();
+        const hit =
+          item.title.toLowerCase().includes(q) ||
+          item.subject.toLowerCase().includes(q) ||
+          item.category.toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [examCatalog, selectedCategory, quizSearch]);
+
+  const CATALOG_PAGE_SIZE = 18;
+  const totalCatalogPages = Math.max(
+    1,
+    Math.ceil(filteredCatalog.length / CATALOG_PAGE_SIZE)
+  );
+  const pagedCatalog = useMemo(
+    () =>
+      filteredCatalog.slice(
+        (catalogPage - 1) * CATALOG_PAGE_SIZE,
+        catalogPage * CATALOG_PAGE_SIZE
+      ),
+    [filteredCatalog, catalogPage]
+  );
+
+  useEffect(() => {
+    setCatalogPage(1);
+  }, [selectedExam, selectedCategory, quizSearch]);
 
   const launchPack = (pack: QuizPack) => {
     setViewResult(null);
@@ -98,39 +162,59 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
   };
 
   useEffect(() => {
-    if (language !== 'te_en' || !activePack || activePack.questions.length === 0) return;
+    if (
+      (language !== 'te_en' && language !== 'hi') ||
+      !activePack ||
+      activePack.questions.length === 0
+    ) {
+      return;
+    }
     const sample = activePack.questions
       .slice(0, 2)
       .map((q) => `${q.question} ${q.options.join(' ')}`)
       .join(' ');
-    if (hasGenuineTeluguScript(sample)) return;
+    if (hasTargetLanguageScript(sample, language)) return;
 
     let cancelled = false;
     setIsTranslatingTest(true);
+    const titleSlug = activePack.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .slice(0, 32);
+
     const run = async () => {
       try {
-        const translated = await translateSectionToTelugu({
-          cacheKey: `test_${selectedExam}_${activePack.id}_${activePack.questions.length}_${PROD_CACHE_VERSION}`,
+        const translated = await translateSectionToLanguage<{
+          title?: string;
+          questions?: QuizPack['questions'];
+        }>({
+          cacheKey: `test_${selectedExam}_${activePack.id}_${titleSlug}_${activePack.questions.length}_${PROD_CACHE_VERSION}`,
           sectionName: 'Mock Test Questions and Explanations',
           payload: {
             title: activePack.title,
             questions: activePack.questions,
           },
+          targetLanguage: language,
           accessToken,
         });
-        if (!cancelled && Array.isArray(translated?.questions) && translated.questions.length > 0) {
+        if (
+          !cancelled &&
+          Array.isArray(translated?.questions) &&
+          translated.questions.length > 0 &&
+          hasTargetLanguageScript(JSON.stringify(translated.questions), language)
+        ) {
           setActivePack((prev) =>
             prev
               ? {
                   ...prev,
                   title: translated.title || prev.title,
-                  questions: translated.questions,
+                  questions: translated.questions!,
                 }
               : prev
           );
         }
       } catch (err) {
-        console.error('[TestSeriesTab] Silent Telugu translation skip:', err);
+        console.error('[TestSeriesTab] Silent trilingual translation skip:', err);
       } finally {
         if (!cancelled) setIsTranslatingTest(false);
       }
@@ -187,6 +271,76 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
       launchPack(FALLBACK_TEST_PACKS[templateId]);
     } finally {
       setGeneratingId(null);
+    }
+  };
+
+  const handleStartCatalogItem = async (item: ExpandedQuizCatalogItem) => {
+    setLoadingCatalogId(item.id);
+    const isPyq = item.category === 'PYQ Practice (1996-2026)';
+    const endpoint = isPyq ? '/api/pyq/practice' : '/api/test-series/generate';
+    const testType: QuizPackId =
+      item.category === 'Daily CA Quizzes' ? 'current_affairs' : 'full_mock';
+
+    const langCacheVer = language === 'te_en' ? TELUGU_CACHE_VERSION : PROD_CACHE_VERSION;
+
+    try {
+      const result = await generateReliableAI<{ pack: QuizPack }>({
+        cacheKey: `qcat_${item.id}_${language}_${langCacheVer}`,
+        cloudCacheKey: `qcat_${item.id}_${language}_${langCacheVer}`,
+        contentType: 'test_series',
+        endpoint,
+        body: isPyq
+          ? {
+              examId: selectedExam,
+              subject: item.subject,
+              yearRange: '1996-2026',
+              language,
+            }
+          : {
+              examId: selectedExam,
+              testType,
+              questionCount: Math.min(12, item.questionCount),
+              subject: item.subject,
+              topicTitle: item.title,
+            },
+        accessToken,
+        validatePayload: (raw) => {
+          if (!raw || typeof raw !== 'object') return null;
+          const obj = raw as { pack?: QuizPack };
+          const pack = obj.pack ?? (raw as QuizPack);
+          if (pack && Array.isArray(pack.questions) && pack.questions.length > 0) {
+            return { pack };
+          }
+          return null;
+        },
+        fallbackValue: () => ({
+          pack: isPyq
+            ? {
+                id: 'full_mock',
+                title: item.title,
+                subtitle: `${examConfig.label} · ${item.subject}`,
+                durationSeconds: item.durationMinutes * 60,
+                questions: buildBuiltinPyqPracticeQuestions(
+                  selectedExam,
+                  item.subject,
+                  '1996-2026'
+                ),
+              }
+            : {
+                ...FALLBACK_TEST_PACKS[testType],
+                title: item.title,
+                subtitle: `${examConfig.label} · ${item.subject}`,
+                durationSeconds: item.durationMinutes * 60,
+              },
+        }),
+      });
+
+      launchPack({
+        ...result.data.pack,
+        title: item.title,
+      });
+    } finally {
+      setLoadingCatalogId(null);
     }
   };
 
@@ -595,10 +749,22 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
                   language === 'te_en' ? 'bg-indigo-700 text-white shadow-xs' : 'text-slate-600'
                 }`}
               >
-                {isTranslatingTest && (
+                {isTranslatingTest && language === 'te_en' && (
                   <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
                 )}
                 <span>తెలుగు</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeLanguage('hi')}
+                className={`min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors inline-flex items-center gap-1 ${
+                  language === 'hi' ? 'bg-amber-600 text-white shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                {isTranslatingTest && language === 'hi' && (
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                )}
+                <span>हिंदी</span>
               </button>
             </div>
 
@@ -770,17 +936,17 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
     );
   }
 
-  // 3. LOBBY VIEW
+  // 3. LOBBY VIEW (900+ Categorized Tests | 30-Year PYQ Vault 1996-2026)
   return (
     <div className="space-y-6" data-cache-tick={cacheTick}>
       <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
-              Mock Test Series
+              Mock Test Series & 30-Yr PYQ Vault
             </h1>
             <p className="text-sm text-slate-600 mt-1">
-              Cached locally for instant replay, with live Refresh when you want a new set of MCQs.
+              {totalCatalogCount}+ categorized quizzes & 400+ official papers (1996–2026) with live EN | తెలుగు | हिंदी mode.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -796,7 +962,7 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
                   language === 'en' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                 }`}
               >
-                English
+                EN
               </button>
               <button
                 type="button"
@@ -806,29 +972,76 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
                 }`}
               >
                 <Languages className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Simple Telugu-English Mix</span>
+                <span>తెలుగు</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeLanguage('hi')}
+                className={`min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                  language === 'hi' ? 'bg-amber-600 text-white shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                हिंदी
               </button>
             </div>
             <div className="text-xs font-mono font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-3 py-2 rounded-xl whitespace-nowrap tabular-nums">
               {examConfig.negativeRatioLabel}
             </div>
-            <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200">
-              {[5, 8, 10].map((cnt) => (
-                <button
-                  key={cnt}
-                  type="button"
-                  onClick={() => setQuestionCount(cnt)}
-                  className={`min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-mono font-semibold transition-colors ${
-                    questionCount === cnt
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {cnt}Q
-                </button>
-              ))}
-            </div>
+            {subTab === 'tests' && (
+              <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200">
+                {[5, 8, 10].map((cnt) => (
+                  <button
+                    key={cnt}
+                    type="button"
+                    onClick={() => setQuestionCount(cnt)}
+                    className={`min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-mono font-semibold transition-colors ${
+                      questionCount === cnt
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {cnt}Q
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
+        </div>
+
+        {/* Sub-Tab Switcher: Tests & Quizzes (900+) vs 30-Yr PYQ Vault (400+) */}
+        <div
+          role="tablist"
+          aria-label="Test series and PYQ archive"
+          className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'tests'}
+            onClick={() => setSubTab('tests')}
+            className={`min-h-[40px] px-3 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+              subTab === 'tests'
+                ? 'bg-blue-700 text-white shadow-xs'
+                : 'text-slate-700 hover:text-slate-900'
+            }`}
+          >
+            <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Tests & Quizzes ({totalCatalogCount}+)</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'pyqs'}
+            onClick={() => setSubTab('pyqs')}
+            className={`min-h-[40px] px-3 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+              subTab === 'pyqs'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-700 hover:text-slate-900'
+            }`}
+          >
+            <Archive className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>30-Yr PYQ Vault (400+ · 1996–2026)</span>
+          </button>
         </div>
 
         <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -838,7 +1051,7 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
               <button
                 key={cfg.id}
                 type="button"
-                disabled={generatingId !== null}
+                disabled={generatingId !== null || loadingCatalogId !== null}
                 onClick={() => onSelectExam(cfg.id)}
                 className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                   active
@@ -853,110 +1066,253 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
         </div>
       </section>
 
-      <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {QUIZ_PACK_TEMPLATES.map((template: QuizPackTemplate) => {
-          const isThisGenerating = generatingId === template.id;
-          const isAnyGenerating = generatingId !== null;
-          const latestAttempt = pastResults.find(
-            (r) => r.packId === template.id
-          );
-          const cachedPack = getCached<{ pack: QuizPack }>(
-            getTestStorageKey(selectedExam, template.id, questionCount)
-          );
+      {subTab === 'pyqs' ? (
+        <PyqVaultView
+          selectedExam={selectedExam}
+          language={language}
+          accessToken={accessToken}
+          isOwner={isOwner}
+          onLaunchQuizPack={launchPack}
+        />
+      ) : (
+        <>
+          {/* Flagship Quick-Launch Packs */}
+          <section className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {QUIZ_PACK_TEMPLATES.map((template: QuizPackTemplate) => {
+              const isThisGenerating = generatingId === template.id;
+              const isAnyGenerating = generatingId !== null || loadingCatalogId !== null;
+              const latestAttempt = pastResults.find(
+                (r) => r.packId === template.id
+              );
+              const cachedPack = getCached<{ pack: QuizPack }>(
+                getTestStorageKey(selectedExam, template.id, questionCount)
+              );
 
-          return (
-            <article
-              key={template.id}
-              className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col justify-between gap-5"
-            >
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 text-blue-700 font-semibold">
-                    <Globe className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{template.badgeText}</span>
-                  </span>
-                  {cachedPack && (
-                    <span className="text-slate-500">
-                      {formatCacheTimestamp(cachedPack.timestamp)}
-                    </span>
-                  )}
-                </div>
-                <div className="text-xs text-slate-500 tabular-nums">
-                  {questionCount} MCQs · {template.durationMinutes} Mins ·{' '}
-                  {examConfig.label} ({examConfig.negativeRatioLabel})
-                </div>
-                <h2 className="text-lg font-bold text-slate-900">
-                  {template.title}
+              return (
+                <article
+                  key={template.id}
+                  className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col justify-between gap-5"
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1.5 text-blue-700 font-semibold">
+                        <Globe className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{template.badgeText}</span>
+                      </span>
+                      {cachedPack && (
+                        <span className="text-slate-500">
+                          {formatCacheTimestamp(cachedPack.timestamp)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-500 tabular-nums">
+                      {questionCount} MCQs · {template.durationMinutes} Mins ·{' '}
+                      {examConfig.label} ({examConfig.negativeRatioLabel})
+                    </div>
+                    <h2 className="text-lg font-bold text-slate-900">
+                      {template.title}
+                    </h2>
+                    <p className="text-sm text-slate-600 leading-relaxed">
+                      {template.subtitle}
+                    </p>
+                  </div>
+
+                  <div className="space-y-3">
+                    {latestAttempt && (
+                      <div className="flex items-center justify-between text-xs p-3 rounded-xl bg-slate-50 border border-slate-200">
+                        <span className="text-slate-600">
+                          Last Score:{' '}
+                          <strong className="font-mono text-slate-900 tabular-nums">
+                            {latestAttempt.netScore.toFixed(2)}/
+                            {latestAttempt.maxScore.toFixed(2)}
+                          </strong>{' '}
+                          ({latestAttempt.accuracyPercent}% acc)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setViewResult(latestAttempt)}
+                          className="font-semibold text-blue-700 hover:underline whitespace-nowrap"
+                        >
+                          Scorecard
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isAnyGenerating}
+                        onClick={() => void startOrGenerateTest(template.id, false)}
+                        className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                      >
+                        {isThisGenerating ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                            <span>Generating...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-4 h-4" aria-hidden="true" />
+                            <span>
+                              {cachedPack
+                                ? 'Start Cached Test'
+                                : 'Generate & Start Test'}
+                            </span>
+                          </>
+                        )}
+                      </button>
+
+                      {cachedPack && (
+                        <button
+                          type="button"
+                          disabled={isAnyGenerating}
+                          onClick={() => void startOrGenerateTest(template.id, true)}
+                          aria-label={`Refresh ${template.title}`}
+                          title="Generate fresh questions"
+                          className="min-h-[48px] min-w-[48px] px-3 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-60 text-slate-700 inline-flex items-center justify-center gap-1.5 text-xs font-semibold whitespace-nowrap"
+                        >
+                          <RefreshCw className="w-4 h-4" aria-hidden="true" />
+                          <span className="hidden sm:inline">Refresh</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </section>
+
+          {/* Categorized 900+ Quiz & Mock Explorer */}
+          <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                  {examConfig.label} Categorized Test Bank ({examCatalog.length} Sets)
                 </h2>
-                <p className="text-sm text-slate-600 leading-relaxed">
-                  {template.subtitle}
+                <p className="text-xs text-slate-500">
+                  Daily CA drills, subject sectional tests, topic micro-quizzes, PYQ sets & full-length mocks.
                 </p>
               </div>
+              <div className="relative sm:w-72">
+                <Search
+                  className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={quizSearch}
+                  onChange={(e) => setQuizSearch(e.target.value)}
+                  placeholder="Filter tests by topic or subject..."
+                  className="w-full min-h-[40px] pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                />
+              </div>
+            </div>
 
-              <div className="space-y-3">
-                {latestAttempt && (
-                  <div className="flex items-center justify-between text-xs p-3 rounded-xl bg-slate-50 border border-slate-200">
-                    <span className="text-slate-600">
-                      Last Score:{' '}
-                      <strong className="font-mono text-slate-900 tabular-nums">
-                        {latestAttempt.netScore.toFixed(2)}/
-                        {latestAttempt.maxScore.toFixed(2)}
-                      </strong>{' '}
-                      ({latestAttempt.accuracyPercent}% acc)
-                    </span>
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              {QUIZ_CATEGORY_TABS.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setSelectedCategory(cat)}
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                    selectedCategory === cat
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              {pagedCatalog.map((item) => {
+                const isLoadingThis = loadingCatalogId === item.id;
+                return (
+                  <article
+                    key={item.id}
+                    className="p-4 rounded-xl bg-slate-50/70 border border-slate-200 flex flex-col justify-between gap-3"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">
+                        <span className="font-semibold text-blue-700 truncate">
+                          {item.category}
+                        </span>
+                        <span className="shrink-0">
+                          {item.questionCount}Q · {item.durationMinutes}m
+                        </span>
+                      </div>
+                      <h3 className="text-sm font-bold text-slate-900 leading-snug">
+                        {item.title}
+                      </h3>
+                      <div className="text-xs text-slate-500 truncate">
+                        {item.subject} · {item.difficulty}
+                      </div>
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => setViewResult(latestAttempt)}
-                      className="font-semibold text-blue-700 hover:underline whitespace-nowrap"
+                      disabled={generatingId !== null || loadingCatalogId !== null}
+                      onClick={() => void handleStartCatalogItem(item)}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-white hover:bg-blue-700 hover:text-white border border-slate-200 hover:border-blue-700 disabled:opacity-50 text-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
                     >
-                      Scorecard
+                      {isLoadingThis ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          <span>Preparing Test...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Start Test</span>
+                        </>
+                      )}
                     </button>
-                  </div>
-                )}
+                  </article>
+                );
+              })}
+            </div>
 
+            {totalCatalogPages > 1 && (
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
+                <span className="text-slate-600 tabular-nums">
+                  Showing {(catalogPage - 1) * CATALOG_PAGE_SIZE + 1}–
+                  {Math.min(
+                    catalogPage * CATALOG_PAGE_SIZE,
+                    filteredCatalog.length
+                  )}{' '}
+                  of {filteredCatalog.length} tests
+                </span>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    disabled={isAnyGenerating}
-                    onClick={() => void startOrGenerateTest(template.id, false)}
-                    className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                    disabled={catalogPage <= 1}
+                    onClick={() => setCatalogPage((p) => Math.max(1, p - 1))}
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 disabled:opacity-40 font-semibold text-slate-700 inline-flex items-center gap-1"
                   >
-                    {isThisGenerating ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                        <span>Generating...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Play className="w-4 h-4" aria-hidden="true" />
-                        <span>
-                          {cachedPack
-                            ? 'Start Cached Test'
-                            : 'Generate & Start Test'}
-                        </span>
-                      </>
-                    )}
+                    <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Prev</span>
                   </button>
-
-                  {cachedPack && (
-                    <button
-                      type="button"
-                      disabled={isAnyGenerating}
-                      onClick={() => void startOrGenerateTest(template.id, true)}
-                      aria-label={`Refresh ${template.title}`}
-                      title="Generate fresh questions"
-                      className="min-h-[48px] min-w-[48px] px-3 py-2.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-60 text-slate-700 inline-flex items-center justify-center gap-1.5 text-xs font-semibold whitespace-nowrap"
-                    >
-                      <RefreshCw className="w-4 h-4" aria-hidden="true" />
-                      <span className="hidden sm:inline">Refresh</span>
-                    </button>
-                  )}
+                  <span className="font-mono font-bold text-slate-900 tabular-nums">
+                    {catalogPage} / {totalCatalogPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={catalogPage >= totalCatalogPages}
+                    onClick={() =>
+                      setCatalogPage((p) => Math.min(totalCatalogPages, p + 1))
+                    }
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 disabled:opacity-40 font-semibold text-slate-700 inline-flex items-center gap-1"
+                  >
+                    <span>Next</span>
+                    <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
                 </div>
               </div>
-            </article>
-          );
-        })}
-      </section>
+            )}
+          </section>
+        </>
+      )}
     </div>
   );
 };

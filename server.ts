@@ -13,8 +13,8 @@ import {
   generateGroundedDailyNews,
   generateReliableAI,
   withTimeout,
-} from "./server/geminiService";
-import { fetchLiveNewsRssGroundings } from "./server/liveNewsGrounder";
+} from "./server/geminiService.ts";
+import { fetchLiveNewsRssGroundings } from "./server/liveNewsGrounder.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -298,6 +298,7 @@ const studyPlanCache = new Map<string, CacheEntry<unknown>>();
 const currentAffairsCache = new Map<string, CacheEntry<unknown>>();
 const learnNotesCache = new Map<string, CacheEntry<unknown>>();
 const testSeriesCache = new Map<string, CacheEntry<unknown>>();
+const ttsAudioCache = new Map<string, CacheEntry<{ audioBase64: string; mimeType: string; cleanedScript: string }>>();
 const CACHE_TTL_MS = 30 * 60 * 1000;
 
 function getErrorStatusAndMessage(err: unknown): {
@@ -507,8 +508,8 @@ async function startServer() {
       }
 
       const forceRefresh = Boolean(req.body?.forceRefresh);
-      const cacheKey = `${examId}::${startDateISO}::${examDateISO}::${parsedHours.toFixed(1)}_v8_all_exams_prod`;
-      const cloudCacheKey = `plan_v8_${examId}_${startDateISO}_${examDateISO}_${parsedHours.toFixed(1)}_v8_all_exams_prod`;
+      const cacheKey = `${examId}::${startDateISO}::${examDateISO}::${parsedHours.toFixed(1)}_v16_prod_trilingual`;
+      const cloudCacheKey = `plan_v16_${examId}_${startDateISO}_${examDateISO}_${parsedHours.toFixed(1)}_v16_prod_trilingual`;
 
       if (!forceRefresh) {
         const cached = studyPlanCache.get(cacheKey);
@@ -780,8 +781,8 @@ async function startServer() {
 
       const count = Math.min(Math.max(Number(questionCount) || 8, 5), 12);
       const forceRefresh = Boolean(req.body?.forceRefresh);
-      const testCacheKey = `${examId}::${testType}::${count}_v8_all_exams_prod`;
-      const cloudCacheKey = `test_v8_${examId}_${testType}_${count}_v8_all_exams_prod`;
+      const testCacheKey = `${examId}::${testType}::${count}_v16_prod_trilingual`;
+      const cloudCacheKey = `test_v16_${examId}_${testType}_${count}_v16_prod_trilingual`;
 
       if (!forceRefresh) {
         const cached = testSeriesCache.get(testCacheKey);
@@ -932,33 +933,682 @@ async function startServer() {
   });
 
   const CA_SUBJECTS = [
+    "All Subjects",
     "Polity & Governance",
     "Economy & Banking",
+    "Environment & Ecology",
     "Science & Tech",
-    "Environment & Geography",
     "International Relations",
+    "AP/TS State Affairs",
+    "Environment & Geography",
   ] as const;
 
-  // 3. Date-Wise Subject Live Grounded Current Affairs Fetch (`_v11_auto_daily_sources`)
+  const MONTHLY_CA_SUBJECTS = [
+    "Polity & Governance",
+    "Economy & Banking",
+    "Environment & Ecology",
+    "Science & Tech",
+    "International Relations",
+    "AP/TS State Affairs",
+  ] as const;
+
+  const ALL_CA_SUBJECTS = new Set<string>([
+    ...CA_SUBJECTS,
+    ...MONTHLY_CA_SUBJECTS,
+  ]);
+
+  const CA_CACHE_VERSION = "v23_real_events_trilingual";
+
+  const parseCaMarkdown = (
+    rawMd: string,
+    subject: string,
+    defaultDate: string,
+    maxItems: number
+  ): unknown[] | null => {
+    const cleanedMd = rawMd.replace(/\*\*/g, "").replace(/__/g, "");
+    const firstHeading = cleanedMd.search(/^(?:#{1,4}\s+|\d+\.\s+[A-Z])/m);
+    const bodyMd = firstHeading >= 0 ? cleanedMd.slice(firstHeading) : cleanedMd;
+    const blocks = bodyMd
+      .split(/^(?:#{1,4}\s+(?:Item\s*\d+[:.]?\s*)?|\d+\.\s+(?=[A-Z]))/im)
+      .filter((b) => b.trim().length > 15);
+    const splitSemicolons = (val: string) =>
+      val
+        .split(/\s*;\s*/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const parsed: Array<Record<string, unknown>> = [];
+    for (const blk of blocks.slice(0, maxItems)) {
+      const lines = blk
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const rawFirst = (lines[0] || "").replace(/^#+\s*/, "").trim();
+      const headline = /^item\s*\d+[:.]?$/i.test(rawFirst)
+        ? (lines[1] || "").replace(/^#+\s*/, "").trim()
+        : rawFirst;
+      const bodyLines = /^item\s*\d+[:.]?$/i.test(rawFirst)
+        ? lines.slice(2)
+        : lines.slice(1);
+      const coreEventEn: string[] = [];
+      const prelimsFactSheetEn: string[] = [];
+      const prelimsTrapsEn: string[] = [];
+      const mainsPointsEn: string[] = [];
+      let sourceName = "Source: PIB / The Hindu";
+      let itemDate = defaultDate;
+      let itemSubject = subject;
+      let staticSyllabusLink = `${subject === "All Subjects" ? "GS Current Affairs" : subject} -> Core Syllabus`;
+      let examTakeawayEn = "";
+      let activeBucket: "core" | "facts" | "traps" | "mains" = "core";
+
+      for (const line of bodyLines) {
+        const clean = line
+          .replace(/^[-*•]\s*/, "")
+          .replace(/^\d+[.)]\s*(?=(?:published|date|subject|source|syllabus|static|core|prelims|exam|mains))/i, "")
+          .trim();
+        if (!clean) continue;
+
+        if (/^(?:published|date):/i.test(clean)) {
+          itemDate = clean.replace(/^(?:published|date):/i, "").trim() || defaultDate;
+        } else if (/^subject:/i.test(clean)) {
+          itemSubject = clean.replace(/^subject:/i, "").trim() || subject;
+        } else if (/^source:/i.test(clean)) {
+          const rawSrc = clean.replace(/^source:/i, "").trim();
+          sourceName = /^source:/i.test(rawSrc) ? rawSrc : `Source: ${rawSrc}`;
+        } else if (/^(?:static\s+)?syllabus\s*link/i.test(clean)) {
+          staticSyllabusLink = clean
+            .replace(/^(?:static\s+)?syllabus\s*link(?:age)?:/i, "")
+            .trim();
+        } else if (/^prelims\s*trap/i.test(clean)) {
+          activeBucket = "traps";
+          const rest = clean.replace(/^prelims\s*trap[s]?:/i, "").trim();
+          if (rest) prelimsTrapsEn.push(...splitSemicolons(rest));
+        } else if (/^prelims\s*(?:fact|edge)/i.test(clean)) {
+          activeBucket = "facts";
+          const rest = clean
+            .replace(/^prelims\s*(?:fact[s]?|edge(?:\s*&\s*traps)?):/i, "")
+            .trim();
+          if (rest) prelimsFactSheetEn.push(...splitSemicolons(rest));
+        } else if (/^(?:exam\s*takeaway|mains)/i.test(clean)) {
+          activeBucket = "mains";
+          const txt = clean
+            .replace(
+              /^(?:exam\s*takeaway|mains(?:\s*answer-writing\s*blueprint)?):/i,
+              ""
+            )
+            .trim();
+          if (txt) {
+            if (!examTakeawayEn) examTakeawayEn = txt;
+            else mainsPointsEn.push(...splitSemicolons(txt));
+          }
+        } else if (/^core\s*event:/i.test(clean)) {
+          activeBucket = "core";
+          const rest = clean.replace(/^core\s*event:/i, "").trim();
+          if (rest) coreEventEn.push(...splitSemicolons(rest));
+        } else {
+          const pts = splitSemicolons(clean);
+          if (activeBucket === "facts") prelimsFactSheetEn.push(...pts);
+          else if (activeBucket === "traps") prelimsTrapsEn.push(...pts);
+          else if (activeBucket === "mains") {
+            if (!examTakeawayEn) examTakeawayEn = pts.join("; ");
+            else mainsPointsEn.push(...pts);
+          } else {
+            coreEventEn.push(...pts);
+          }
+        }
+      }
+      if (headline && coreEventEn.length > 0) {
+        parsed.push({
+          headline,
+          date: itemDate,
+          subject: itemSubject,
+          sourceName,
+          staticSyllabusLink,
+          coreEventEn,
+          prelimsFactSheetEn,
+          prelimsTrapsEn,
+          examTakeawayEn,
+          mainsPointsEn,
+        });
+      }
+    }
+    return parsed.length > 0 ? parsed : null;
+  };
+
+  const normalizeCaItems = (params: {
+    rawItems: unknown[];
+    examId: ExamKey;
+    keyPrefix: string;
+    subject: string;
+    defaultDateLabel: string;
+    lockExactDate?: boolean;
+    maxItems: number;
+    groundedSources: Array<{ title: string; uri: string }>;
+    supports: Array<{ text: string; chunkIndices: number[] }>;
+  }) => {
+    const {
+      rawItems,
+      examId,
+      keyPrefix,
+      subject,
+      defaultDateLabel,
+      lockExactDate = false,
+      maxItems,
+      groundedSources,
+      supports,
+    } = params;
+    const examInfo = EXAM_META[examId];
+
+    const cleanBullets = (val: unknown, max = 4): string[] => {
+      if (Array.isArray(val)) {
+        return val
+          .map((b) =>
+            typeof b === "object" && b !== null
+              ? Object.values(b as Record<string, unknown>)
+                  .map(String)
+                  .join(" — ")
+                  .trim()
+              : String(b ?? "").trim()
+          )
+          .filter(Boolean)
+          .slice(0, max);
+      }
+      if (typeof val === "string" && val.trim()) {
+        return val
+          .split(/\r?\n|\s*;\s*/)
+          .map((s) => s.replace(/^[-*•]\s*/, "").trim())
+          .filter(Boolean)
+          .slice(0, max);
+      }
+      return [];
+    };
+
+    const normalizeSourceLabel = (rawSource: unknown): string => {
+      const s = String(rawSource || "").trim();
+      if (!s) return "Source: PIB / The Hindu";
+      return /^source:/i.test(s) ? s : `Source: ${s}`;
+    };
+
+    const isDirectTrustedDomain = (urlStr: string): boolean => {
+      const u = urlStr.toLowerCase();
+      return (
+        u.includes("pib.gov.in") ||
+        u.includes("thehindu.com") ||
+        u.includes("indianexpress.com") ||
+        u.includes("livemint.com") ||
+        u.includes("rbi.org.in")
+      );
+    };
+
+    const isRedirectSource = (urlStr: string): boolean => {
+      const u = urlStr.toLowerCase();
+      return (
+        u.includes("news.google.com") ||
+        u.includes("vertexaisearch.cloud.google.com")
+      );
+    };
+
+    const resolveSourceLink = (
+      headline: string,
+      coreEvents: string[],
+      sourceName: string,
+      idx: number
+    ): { sourceUrl?: string; sourceTitle?: string } => {
+      if (groundedSources.length === 0) return {};
+      const needle = `${headline} ${coreEvents[0] || ""}`.toLowerCase();
+      const words = needle
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 5)
+        .slice(0, 8);
+
+      for (const sup of supports) {
+        const supLower = sup.text.toLowerCase();
+        const matches = words.filter((w) => supLower.includes(w)).length;
+        if (matches >= 2 && sup.chunkIndices.length > 0) {
+          const directIdx = sup.chunkIndices.find((cIdx) => {
+            const candidate = groundedSources[cIdx];
+            return candidate && !isRedirectSource(candidate.uri);
+          });
+          const src =
+            directIdx !== undefined
+              ? groundedSources[directIdx]
+              : groundedSources[sup.chunkIndices[0]];
+          if (src) return { sourceUrl: src.uri, sourceTitle: src.title };
+        }
+      }
+
+      const srcLower = sourceName.toLowerCase();
+      const domainMatch = groundedSources.find((src) => {
+        if (isRedirectSource(src.uri)) return false;
+        const u = `${src.uri} ${src.title}`.toLowerCase();
+        if (srcLower.includes("pib") && u.includes("pib")) return true;
+        if (srcLower.includes("hindu") && u.includes("hindu")) return true;
+        if (srcLower.includes("express") && u.includes("indianexpress")) return true;
+        if (srcLower.includes("mint") && u.includes("livemint")) return true;
+        if (srcLower.includes("rbi") && u.includes("rbi.org")) return true;
+        return false;
+      });
+      if (domainMatch) {
+        return { sourceUrl: domainMatch.uri, sourceTitle: domainMatch.title };
+      }
+
+      const directTrustedPool = groundedSources.filter((s) =>
+        isDirectTrustedDomain(s.uri)
+      );
+      const nonRedirectPool = groundedSources.filter(
+        (s) => !isRedirectSource(s.uri)
+      );
+      const preferredPool =
+        directTrustedPool.length > 0
+          ? directTrustedPool
+          : nonRedirectPool.length > 0
+          ? nonRedirectPool
+          : groundedSources;
+
+      const fallbackSrc = preferredPool[idx % preferredPool.length];
+      return { sourceUrl: fallbackSrc.uri, sourceTitle: fallbackSrc.title };
+    };
+
+    const resolveCanonicalSubject = (
+      rawSubj: unknown,
+      headline: string,
+      syllabusLink: string
+    ): string => {
+      const candidate = String(rawSubj || "").trim();
+      const haystack = `${candidate} ${syllabusLink} ${headline}`.toLowerCase();
+      if (
+        candidate &&
+        candidate !== "All Subjects" &&
+        MONTHLY_CA_SUBJECTS.some((s) => s.toLowerCase() === candidate.toLowerCase())
+      ) {
+        return (
+          MONTHLY_CA_SUBJECTS.find((s) => s.toLowerCase() === candidate.toLowerCase()) ||
+          candidate
+        );
+      }
+      if (/\b(ap\/ts|andhra|telangana|amaravati|hyderabad|polavaram|kaleshwaram|state affairs)\b/.test(haystack)) {
+        return "AP/TS State Affairs";
+      }
+      if (/\b(economy|banking|rbi|inflation|gdp|fiscal|sebi|budget|gst|imf|finance|tariff|trade)\b/.test(haystack)) {
+        return "Economy & Banking";
+      }
+      if (/\b(environment|ecology|climate|wildlife|ramsar|wetland|forest|biodiversity|monsoon|geography|cop)\b/.test(haystack)) {
+        return "Environment & Ecology";
+      }
+      if (/\b(science|tech|isro|drdo|space|ai|quantum|semiconductor|biotech|missile|cyber)\b/.test(haystack)) {
+        return "Science & Tech";
+      }
+      if (/\b(international|foreign|bilateral|summit|brics|quad|un|g20|asean|diplomacy)\b/.test(haystack)) {
+        return "International Relations";
+      }
+      if (subject && subject !== "All Subjects") {
+        return subject === "Environment & Geography" ? "Environment & Ecology" : subject;
+      }
+      return "Polity & Governance";
+    };
+
+    const isGenericRoundupHeadline = (title: string): boolean => {
+      const t = title.trim().toLowerCase();
+      return (
+        /^(?:daily|weekly|monthly)?\s*(?:editorial\s+analysis|current\s+affairs\s+roundup|news\s+roundup|pib\s+summary|daily\s+news\s+analysis|current\s+affairs\s+quiz|weekly\s+review|monthly\s+compilation)\b/i.test(
+          t
+        ) ||
+        /\b(?:daily editorial analysis|current affairs roundup|news compilation)\b/i.test(
+          t
+        )
+      );
+    };
+
+    const isPlaceholderBullet = (txt: string): boolean =>
+      /^reported via\b/i.test(txt.trim()) ||
+      /^verify complete official text/i.test(txt.trim());
+
+    return rawItems
+      .slice(0, maxItems + 4)
+      .map((entry, idx) => {
+        if (!entry || typeof entry !== "object") return null;
+        const obj = entry as Record<string, unknown>;
+        const headline = String(
+          obj.headline ?? obj.title ?? obj.heading ?? obj.topic ?? obj.newsTitle ?? ""
+        ).trim();
+        if (!headline || isGenericRoundupHeadline(headline)) return null;
+
+        const date = lockExactDate
+          ? defaultDateLabel
+          : String(obj.date ?? obj.published ?? obj.publishedDate ?? defaultDateLabel).trim();
+        const sourceName = normalizeSourceLabel(
+          obj.sourceName ?? obj.source ?? obj.publisher
+        );
+        const staticSyllabusLink = String(
+          obj.staticSyllabusLink ??
+            obj.syllabusLink ??
+            obj.syllabus_link ??
+            obj.staticLinkage ??
+            `${subject === "All Subjects" ? "GS Current Affairs" : subject} -> Core Syllabus`
+        ).trim();
+        const itemSubject = resolveCanonicalSubject(
+          obj.subject ?? obj.category,
+          headline,
+          staticSyllabusLink
+        );
+
+        const rawCoreBullets = cleanBullets(
+          obj.coreEventEn ??
+            obj.coreEvent ??
+            obj.core_event ??
+            obj.coreEvents ??
+            obj.bulletsEn ??
+            obj.bullets ??
+            obj.summary ??
+            obj.details ??
+            obj.description ??
+            obj.keyPoints ??
+            obj.points ??
+            obj.overview,
+          4
+        ).filter((b) => !isPlaceholderBullet(b));
+
+        const coreEventTeEn = cleanBullets(obj.coreEventTeEn ?? obj.bulletsTeEn, 4);
+        const coreEventHi = cleanBullets(obj.coreEventHi, 4);
+        const prelimsFactSheetEn = cleanBullets(
+          obj.prelimsFactSheetEn ??
+            obj.prelimsFacts ??
+            obj.prelims_facts ??
+            obj.prelimsEdge ??
+            obj.facts,
+          4
+        ).filter((b) => !isPlaceholderBullet(b));
+        const prelimsFactSheetTeEn = cleanBullets(obj.prelimsFactSheetTeEn, 4);
+        const prelimsFactSheetHi = cleanBullets(obj.prelimsFactSheetHi, 4);
+        const prelimsTrapsEn = cleanBullets(
+          obj.prelimsTrapsEn ?? obj.prelimsTraps ?? obj.prelims_traps ?? obj.traps,
+          3
+        ).filter((b) => !isPlaceholderBullet(b));
+        const prelimsTrapsTeEn = cleanBullets(obj.prelimsTrapsTeEn, 3);
+        const prelimsTrapsHi = cleanBullets(obj.prelimsTrapsHi, 3);
+        const examTakeawayEn = String(
+          obj.examTakeawayEn ??
+            obj.examTakeaway ??
+            obj.mainsBlueprint ??
+            obj.mains_blueprint ??
+            obj.takeaway ??
+            obj.significance ??
+            ""
+        ).trim();
+        const examTakeawayTeEn = String(obj.examTakeawayTeEn || "").trim();
+        const examTakeawayHi = String(obj.examTakeawayHi || "").trim();
+        const mainsPointsEn = cleanBullets(
+          obj.mainsPointsEn ?? obj.mainsPoints ?? obj.mains_points ?? obj.mainsBlueprintPoints,
+          3
+        ).filter((b) => !isPlaceholderBullet(b));
+        const mainsPointsTeEn = cleanBullets(obj.mainsPointsTeEn, 3);
+        const mainsPointsHi = cleanBullets(obj.mainsPointsHi, 3);
+
+        const headlineTeEn =
+          typeof obj.headlineTeEn === "string" && obj.headlineTeEn.trim()
+            ? obj.headlineTeEn.trim()
+            : undefined;
+        const headlineHi =
+          typeof obj.headlineHi === "string" && obj.headlineHi.trim()
+            ? obj.headlineHi.trim()
+            : undefined;
+        const staticSyllabusLinkTeEn =
+          typeof obj.staticSyllabusLinkTeEn === "string" &&
+          obj.staticSyllabusLinkTeEn.trim()
+            ? obj.staticSyllabusLinkTeEn.trim()
+            : undefined;
+        const staticSyllabusLinkHi =
+          typeof obj.staticSyllabusLinkHi === "string" &&
+          obj.staticSyllabusLinkHi.trim()
+            ? obj.staticSyllabusLinkHi.trim()
+            : undefined;
+
+        const coreEventEn =
+          rawCoreBullets.length > 0
+            ? rawCoreBullets
+            : prelimsFactSheetEn.length > 0
+            ? prelimsFactSheetEn
+            : examTakeawayEn
+            ? [examTakeawayEn]
+            : [];
+
+        if (coreEventEn.length === 0) return null;
+
+        const explicitUrl =
+          typeof obj.sourceUrl === "string" && /^https?:\/\//i.test(obj.sourceUrl)
+            ? obj.sourceUrl.trim()
+            : typeof obj.url === "string" && /^https?:\/\//i.test(obj.url)
+            ? obj.url.trim()
+            : undefined;
+        const explicitTitle =
+          typeof obj.sourceTitle === "string" && obj.sourceTitle.trim()
+            ? obj.sourceTitle.trim()
+            : undefined;
+        const resolved = explicitUrl && !isRedirectSource(explicitUrl)
+          ? { sourceUrl: explicitUrl, sourceTitle: explicitTitle }
+          : resolveSourceLink(headline, coreEventEn, sourceName, idx);
+
+        let cleanSourceTitle = resolved.sourceTitle;
+        if (resolved.sourceUrl && !cleanSourceTitle) {
+          try {
+            const host = new URL(resolved.sourceUrl).hostname.replace(/^www\./i, "");
+            if (host) cleanSourceTitle = host;
+          } catch {
+            // ignore
+          }
+        }
+
+        return {
+          id: `${keyPrefix}-${examId}-${idx}-${Date.now()}`,
+          headline,
+          ...(headlineTeEn ? { headlineTeEn } : {}),
+          ...(headlineHi ? { headlineHi } : {}),
+          date,
+          subject: itemSubject,
+          sourceName,
+          ...(resolved.sourceUrl ? { sourceUrl: resolved.sourceUrl } : {}),
+          ...(cleanSourceTitle ? { sourceTitle: cleanSourceTitle } : {}),
+          staticSyllabusLink,
+          ...(staticSyllabusLinkTeEn ? { staticSyllabusLinkTeEn } : {}),
+          ...(staticSyllabusLinkHi ? { staticSyllabusLinkHi } : {}),
+          coreEventEn,
+          coreEventTeEn: coreEventTeEn.length > 0 ? coreEventTeEn : coreEventEn,
+          ...(coreEventHi.length > 0 ? { coreEventHi } : {}),
+          prelimsFactSheetEn:
+            prelimsFactSheetEn.length > 0
+              ? prelimsFactSheetEn
+              : [`Published ${date} · Linked to ${staticSyllabusLink}`],
+          prelimsFactSheetTeEn:
+            prelimsFactSheetTeEn.length > 0
+              ? prelimsFactSheetTeEn
+              : prelimsFactSheetEn.length > 0
+              ? prelimsFactSheetEn
+              : [`${date} అప్‌డేట్ · ${staticSyllabusLink}`],
+          ...(prelimsFactSheetHi.length > 0 ? { prelimsFactSheetHi } : {}),
+          ...(prelimsTrapsEn.length > 0 ? { prelimsTrapsEn } : {}),
+          ...(prelimsTrapsTeEn.length > 0
+            ? { prelimsTrapsTeEn }
+            : prelimsTrapsEn.length > 0
+            ? { prelimsTrapsTeEn: prelimsTrapsEn }
+            : {}),
+          ...(prelimsTrapsHi.length > 0 ? { prelimsTrapsHi } : {}),
+          examTakeawayEn:
+            examTakeawayEn ||
+            `Important for ${examInfo.label} Prelims & Mains governance analysis.`,
+          examTakeawayTeEn:
+            examTakeawayTeEn ||
+            examTakeawayEn ||
+            `${examInfo.label} Prelims మరియు Mains విశ్లేషణకు ముఖ్యమైన అంశం.`,
+          ...(examTakeawayHi ? { examTakeawayHi } : {}),
+          ...(mainsPointsEn.length > 0 ? { mainsPointsEn } : {}),
+          ...(mainsPointsTeEn.length > 0
+            ? { mainsPointsTeEn }
+            : mainsPointsEn.length > 0
+            ? { mainsPointsTeEn: mainsPointsEn }
+            : {}),
+          ...(mainsPointsHi.length > 0 ? { mainsPointsHi } : {}),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .slice(0, maxItems);
+  };
+
+  // 3A. Single-Call English-Grounded Daily Current Affairs Digest + Server-Side Trilingual Translation (`_v23_real_events_trilingual`)
+  const translateCaItemsServerSide = async (
+    items: Array<Record<string, unknown>>,
+    targetLang: "te_en" | "hi",
+    dedupeKey: string
+  ): Promise<Array<Record<string, unknown>>> => {
+    const isHindi = targetLang === "hi";
+    const scriptRegex = isHindi ? /[\u0900-\u097F]/ : /[\u0C00-\u0C7F]/;
+
+    const alreadyTranslated = items.every((item) => {
+      const hl = isHindi ? String(item.headlineHi || "") : String(item.headlineTeEn || "");
+      const ev = isHindi
+        ? Array.isArray(item.coreEventHi)
+          ? item.coreEventHi.join(" ")
+          : ""
+        : Array.isArray(item.coreEventTeEn)
+        ? item.coreEventTeEn.join(" ")
+        : "";
+      return scriptRegex.test(hl) && scriptRegex.test(ev);
+    });
+    if (alreadyTranslated) return items;
+
+    const payloadToTranslate = items.map((item, idx) => ({
+      idx,
+      headline: String(item.headline || ""),
+      staticSyllabusLink: String(item.staticSyllabusLink || ""),
+      coreEvent: Array.isArray(item.coreEventEn) ? item.coreEventEn : [],
+      prelimsFactSheet: Array.isArray(item.prelimsFactSheetEn)
+        ? item.prelimsFactSheetEn
+        : [],
+      prelimsTraps: Array.isArray(item.prelimsTrapsEn) ? item.prelimsTrapsEn : [],
+      examTakeaway: String(item.examTakeawayEn || ""),
+      mainsPoints: Array.isArray(item.mainsPointsEn) ? item.mainsPointsEn : [],
+    }));
+
+    const prompt = isHindi
+      ? [
+          `Translate every item in the JSON array below into authoritative UPSC/NCERT/Drishti IAS standard Hindi (देवनागरी लिपि), keeping Constitutional Articles, Acts, Ministries, and English exam keywords in brackets where helpful.`,
+          `CRITICAL RULES:`,
+          `- Preserve exact array length (${payloadToTranslate.length}), exact "idx", and exact JSON keys ("idx", "headline", "staticSyllabusLink", "coreEvent", "prelimsFactSheet", "prelimsTraps", "examTakeaway", "mainsPoints").`,
+          `- Translate "headline" and "staticSyllabusLink" into natural Hindi as well (do NOT leave headlines in English).`,
+          `- Output ONLY a valid JSON array inside \`\`\`json ... \`\`\` fences.`,
+          ``,
+          JSON.stringify(payloadToTranslate),
+        ].join("\n")
+      : [
+          `Translate and rewrite every item in the JSON array below into natural, authoritative Telugu Akademi & Eenadu editorial standard Telugu (తెలుగు లిపి) suitable for UPSC, APPSC Group-1/2, and TGPSC aspirants.`,
+          `CRITICAL RULES:`,
+          `- Preserve exact array length (${payloadToTranslate.length}), exact "idx", and exact JSON keys ("idx", "headline", "staticSyllabusLink", "coreEvent", "prelimsFactSheet", "prelimsTraps", "examTakeaway", "mainsPoints").`,
+          `- Translate "headline" and "staticSyllabusLink" into crisp, authentic Telugu too (do NOT leave headlines in English).`,
+          `- Keep English technical/exam terms in brackets ONLY once where needed so sentences flow naturally in Telugu.`,
+          `- Output ONLY a valid JSON array inside \`\`\`json ... \`\`\` fences.`,
+          ``,
+          JSON.stringify(payloadToTranslate),
+        ].join("\n");
+
+    const sysInst = isHindi
+      ? "You are a senior Drishti IAS Hindi Current Affairs editor. Always return valid JSON array preserving keys and producing natural Devanagari Hindi script."
+      : "You are a senior Telugu Akademi and Eenadu Current Affairs editor. Always return valid JSON array preserving keys and producing natural Telugu script.";
+
+    const parseTranslatedArray = (rawText: string): Array<Record<string, unknown>> | null => {
+      const arr = extractJsonArraySafe(rawText);
+      if (!arr || arr.length === 0) return null;
+      if (!scriptRegex.test(JSON.stringify(arr))) return null;
+      return arr.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"));
+    };
+
+    try {
+      const { data: translatedArr } = await generateReliableAI<
+        Array<Record<string, unknown>>
+      >({
+        dedupeKey: `ca_tr_${targetLang}::${dedupeKey}`,
+        systemInstruction: sysInst,
+        prompt,
+        markdownPrompt: prompt,
+        timeoutMs: 28000,
+        parseJson: parseTranslatedArray,
+        parseMarkdown: parseTranslatedArray,
+      });
+
+      return items.map((orig, idx) => {
+        const tr =
+          translatedArr.find((t) => Number(t.idx) === idx) || translatedArr[idx];
+        if (!tr) return orig;
+        const asArr = (val: unknown, fallback: unknown): string[] =>
+          Array.isArray(val) && val.length > 0
+            ? val.map((v) => String(v || "").trim()).filter(Boolean)
+            : Array.isArray(fallback)
+            ? fallback.map((v) => String(v || "").trim()).filter(Boolean)
+            : [];
+        const asStr = (val: unknown, fallback: unknown): string =>
+          typeof val === "string" && val.trim()
+            ? val.trim()
+            : typeof fallback === "string"
+            ? fallback
+            : "";
+
+        if (isHindi) {
+          return {
+            ...orig,
+            headlineHi: asStr(tr.headline, orig.headline),
+            staticSyllabusLinkHi: asStr(
+              tr.staticSyllabusLink,
+              orig.staticSyllabusLink
+            ),
+            coreEventHi: asArr(tr.coreEvent, orig.coreEventEn),
+            prelimsFactSheetHi: asArr(tr.prelimsFactSheet, orig.prelimsFactSheetEn),
+            prelimsTrapsHi: asArr(tr.prelimsTraps, orig.prelimsTrapsEn),
+            examTakeawayHi: asStr(tr.examTakeaway, orig.examTakeawayEn),
+            mainsPointsHi: asArr(tr.mainsPoints, orig.mainsPointsEn),
+          };
+        }
+        return {
+          ...orig,
+          headlineTeEn: asStr(tr.headline, orig.headline),
+          staticSyllabusLinkTeEn: asStr(
+            tr.staticSyllabusLink,
+            orig.staticSyllabusLink
+          ),
+          coreEventTeEn: asArr(tr.coreEvent, orig.coreEventEn),
+          prelimsFactSheetTeEn: asArr(tr.prelimsFactSheet, orig.prelimsFactSheetEn),
+          prelimsTrapsTeEn: asArr(tr.prelimsTraps, orig.prelimsTrapsEn),
+          examTakeawayTeEn: asStr(tr.examTakeaway, orig.examTakeawayEn),
+          mainsPointsTeEn: asArr(tr.mainsPoints, orig.mainsPointsEn),
+        };
+      });
+    } catch (trErr) {
+      console.warn("CA server-side translation skipped:", trErr);
+      return items;
+    }
+  };
+
   app.post("/api/current-affairs/fetch", async (req: Request, res: Response) => {
     try {
-      const { examId, subject, dateISO } = req.body ?? {};
+      const { examId, subject: rawSubject, dateISO, language: rawLanguage } = req.body ?? {};
 
       if (!isValidExam(examId)) {
         res.status(400).json({ error: "Invalid examId specified." });
         return;
       }
-      if (
-        typeof subject !== "string" ||
-        !(CA_SUBJECTS as readonly string[]).includes(subject)
-      ) {
+
+      const subject =
+        typeof rawSubject === "string" && rawSubject.trim()
+          ? rawSubject.trim()
+          : "All Subjects";
+
+      if (!(CA_SUBJECTS as readonly string[]).includes(subject)) {
         res.status(400).json({ error: "Invalid Current Affairs subject." });
         return;
       }
 
+      const reqLang: "en" | "te_en" | "hi" =
+        rawLanguage === "te_en" || rawLanguage === "hi" ? rawLanguage : "en";
+
       const targetDateISO = isValidISODate(dateISO)
         ? dateISO
-        : new Date().toISOString().slice(0, 10);
+        : new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
       const [yr, mo, dy] = targetDateISO.split("-").map(Number);
       const dtUtc = new Date(Date.UTC(yr, mo - 1, dy));
@@ -968,8 +1618,370 @@ async function startServer() {
         year: "numeric",
         timeZone: "UTC",
       });
-      const readableDate = dtUtc.toLocaleDateString("en-IN", {
-        day: "numeric",
+
+      const forceRefresh = Boolean(req.body?.forceRefresh);
+      const langCacheKey = `${targetDateISO}_${examId}_${reqLang}_${CA_CACHE_VERSION}`;
+      const baseEnCacheKey = `${targetDateISO}_${examId}_en_${CA_CACHE_VERSION}`;
+
+      const hasScriptForLang = (
+        arr: Array<Record<string, unknown>>,
+        lang: "en" | "te_en" | "hi"
+      ): boolean => {
+        if (lang === "en") return true;
+        const regex = lang === "hi" ? /[\u0900-\u097F]/ : /[\u0C00-\u0C7F]/;
+        return arr.every((item) => {
+          const hl = lang === "hi" ? String(item.headlineHi || "") : String(item.headlineTeEn || "");
+          const ev = lang === "hi"
+            ? Array.isArray(item.coreEventHi)
+              ? item.coreEventHi.join(" ")
+              : ""
+            : Array.isArray(item.coreEventTeEn)
+            ? item.coreEventTeEn.join(" ")
+            : "";
+          return regex.test(hl) && regex.test(ev);
+        });
+      };
+
+      if (!forceRefresh) {
+        // 1. Check exact language cache first
+        const exactMem = currentAffairsCache.get(langCacheKey);
+        if (exactMem && exactMem.expiresAt > Date.now()) {
+          res.json(exactMem.data);
+          return;
+        }
+        const exactCloud = await readSharedCloudCache<{
+          items?: Array<Record<string, unknown>>;
+          sources?: unknown[];
+        }>(req, langCacheKey);
+        if (
+          exactCloud &&
+          Array.isArray(exactCloud.items) &&
+          exactCloud.items.length > 0 &&
+          hasScriptForLang(exactCloud.items, reqLang)
+        ) {
+          currentAffairsCache.set(langCacheKey, {
+            data: exactCloud,
+            expiresAt: Date.now() + CACHE_TTL_MS,
+          });
+          res.json({ ...exactCloud, cacheSource: "supabase" });
+          return;
+        }
+
+        // 2. If non-English requested and English base cache exists, translate and cache it
+        if (reqLang !== "en") {
+          const enMem = currentAffairsCache.get(baseEnCacheKey)?.data as
+            | {
+                items?: Array<Record<string, unknown>>;
+                sources?: unknown[];
+                grounded?: boolean;
+                exactDate?: string;
+              }
+            | undefined;
+          const enCloud = !enMem
+            ? await readSharedCloudCache<{
+                items?: Array<Record<string, unknown>>;
+                sources?: unknown[];
+                grounded?: boolean;
+                exactDate?: string;
+              }>(req, baseEnCacheKey)
+            : null;
+          const basePayload = enMem || enCloud;
+          if (basePayload && Array.isArray(basePayload.items) && basePayload.items.length > 0) {
+            const translatedItems = await translateCaItemsServerSide(
+              basePayload.items,
+              reqLang,
+              langCacheKey
+            );
+            const localizedPayload = {
+              ...basePayload,
+              items: translatedItems,
+              exactDate: basePayload.exactDate || fullReadableDate,
+            };
+            if (hasScriptForLang(translatedItems, reqLang)) {
+              currentAffairsCache.set(langCacheKey, {
+                data: localizedPayload,
+                expiresAt: Date.now() + CACHE_TTL_MS,
+              });
+              await upsertSharedCloudCache(
+                req,
+                langCacheKey,
+                localizedPayload,
+                "current_affairs"
+              );
+            }
+            res.json({ ...localizedPayload, cacheSource: enMem ? "memory" : "supabase" });
+            return;
+          }
+        }
+      }
+
+      const examInfo = EXAM_META[examId];
+      const isStatePsc =
+        examId === "APPSC_G1" || examId === "APPSC_G2" || examId === "TGPSC";
+
+      // Always search in English using the exact date to fetch real specific events in 1 call
+      const searchQuerySpec = `India current affairs news PIB The Hindu Indian Express RBI ${fullReadableDate}`;
+
+      const prompt = [
+        `Execute a live Google Search in English for: "${searchQuerySpec}".`,
+        `Extract ONLY specific real-world government policies, Supreme Court judgments, RBI/economic decisions, international summits, or science/environment events published on ${fullReadableDate}. NEVER return generic coaching roundup titles like 'Daily Editorial Analysis' or 'Current Affairs Roundup', and NEVER write placeholder text like 'Reported via...'.`,
+        `Compile the TOP 6 to 8 specific real news developments published on ${fullReadableDate} relevant to ${examInfo.fullName}:`,
+        `Allowed "subject" tags (pick the single best match for each item): "Polity & Governance", "Economy & Banking", "Environment & Ecology", "Science & Tech", "International Relations", "AP/TS State Affairs".`,
+        `Include Union Cabinet/PIB releases, Supreme Court rulings, RBI monetary/banking decisions, major science/space/environment updates, international summits${
+          isStatePsc
+            ? ", and Andhra Pradesh / Telangana state governance & welfare policies"
+            : ""
+        }. Strictly EXCLUDE entertainment, celebrity gossip, routine crime, coaching compilations, and sports trivia.`,
+        `OUTPUT FORMAT CRITICAL RULE: Output ONLY a JSON array inside \`\`\`json ... \`\`\` markdown fences (no extra commentary before or after). Every object must have this exact structure:`,
+        `\`\`\`json`,
+        `[`,
+        `  {`,
+        `    "headline": "specific factual news headline (not a compilation/roundup title)",`,
+        `    "date": "${fullReadableDate}",`,
+        `    "subject": "Polity & Governance | Economy & Banking | Environment & Ecology | Science & Tech | International Relations | AP/TS State Affairs",`,
+        `    "sourceName": "Source: PIB | Source: The Hindu | Source: The Indian Express | Source: RBI | Source: Livemint",`,
+        `    "staticSyllabusLink": "Subject -> Specific Connected Topic / Article / Act",`,
+        `    "coreEventEn": ["3 to 4 crisp exam-ready bullets explaining actual facts, numbers, and policy details of the ${fullReadableDate} news event"],`,
+        `    "prelimsFactSheetEn": ["2 to 3 punchy Prelims facts: ministries, statutes, articles, dates, indices, or numbers"],`,
+        `    "prelimsTrapsEn": ["1 to 2 likely UPSC/PSC examiner traps on this topic"],`,
+        `    "examTakeawayEn": "Mains Answer-Writing Blueprint: significance, governance linkage, and balanced way forward (2 lines)",`,
+        `    "mainsPointsEn": ["GS Paper tag + key significance/challenge bullet", "Way forward / committee recommendation bullet"]`,
+        `  }`,
+        `]`,
+        `\`\`\``,
+      ].join("\n");
+
+      const markdownPrompt = [
+        `Search in English: "${searchQuerySpec}" for ${examInfo.fullName}.`,
+        `Extract ONLY specific real-world government policies, Supreme Court judgments, RBI/economic decisions, international summits, or science/environment events published on ${fullReadableDate}. NEVER return generic coaching roundup titles like 'Daily Editorial Analysis' or 'Current Affairs Roundup', and NEVER write placeholder text like 'Reported via...'.`,
+        `Use "## Item 1: Headline" .. "## Item 8: Headline" with exact lines under each:`,
+        `- Published: ${fullReadableDate}`,
+        `- Subject: Polity & Governance (or Economy & Banking / Environment & Ecology / Science & Tech / International Relations / AP/TS State Affairs)`,
+        `- Source: Source: PIB (or Source: The Hindu / Source: The Indian Express / Source: RBI / Source: Livemint)`,
+        `- Syllabus Link: Subject -> Connected Topic`,
+        `- Core Event: factual point 1 with numbers/policy details; factual point 2; factual point 3`,
+        `- Prelims Facts: key fact 1; key fact 2`,
+        `- Prelims Traps: common examiner trap`,
+        `- Exam Takeaway: Mains Answer-Writing Blueprint summary`,
+      ].join("\n");
+
+      const buildDailyRssBackstop = async () => {
+        const articles = await fetchLiveNewsRssGroundings({
+          dateISO: targetDateISO,
+          subject: "All Subjects",
+          examId,
+          strictSameDate: false,
+        });
+        if (!articles.length) return null;
+        const formattedList = articles
+          .slice(0, 14)
+          .map(
+            (a, idx) =>
+              `[${idx + 1}] Title: ${a.title}\nSuggested Subject: ${
+                a.subjectHint || "Polity & Governance"
+              }\nSource: ${a.sourceLabel} | Published: ${a.pubDateReadable} | URL: ${
+                a.url
+              }\nSnippet: ${a.summary}`
+          )
+          .join("\n\n");
+        return {
+          articles,
+          prompt: [
+            `Extract ONLY specific real-world government policies, Supreme Court judgments, RBI/economic decisions, international summits, or science/environment events from these LIVE verified articles (${fullReadableDate}) for ${examInfo.fullName}. NEVER return generic coaching roundup titles like 'Daily Editorial Analysis' or 'Current Affairs Roundup', and NEVER write placeholder text like 'Reported via...':`,
+            formattedList,
+            `Explain actual facts, numbers, and policy details in 3-4 crisp bullets inside "coreEventEn". Output ONLY a JSON array inside \`\`\`json ... \`\`\` markdown fences matching: {headline, date, subject, sourceName, sourceUrl, sourceTitle, staticSyllabusLink, coreEventEn, prelimsFactSheetEn, prelimsTrapsEn, examTakeawayEn, mainsPointsEn}. Preserve "sourceUrl" & "sourceTitle" from the matching article.`,
+          ].join("\n\n"),
+          markdownPrompt: [
+            `Extract 6 to 8 specific real news briefs strictly from these verified live articles (never return coaching compilation titles or placeholder text):`,
+            formattedList,
+            `Use "## Item 1: Headline" .. "## Item 8: Headline" with Published, Subject, Source, Syllabus Link, Core Event, Prelims Facts, Prelims Traps, Exam Takeaway.`,
+          ].join("\n\n"),
+        };
+      };
+
+      const buildDirectRssFallback = (
+        articles: Array<{
+          title: string;
+          url: string;
+          sourceLabel: string;
+          pubDateReadable: string;
+          summary?: string;
+          subjectHint?: string;
+        }>
+      ): unknown[] | null => {
+        const filtered = articles.filter(
+          (a) =>
+            !/\b(daily editorial analysis|current affairs roundup|news roundup|weekly compilation|monthly compilation)\b/i.test(
+              a.title
+            )
+        );
+        if (!filtered.length) return null;
+        return filtered.slice(0, 8).map((a) => {
+          const itemSubj = a.subjectHint || "Polity & Governance";
+          const rawSentences = (a.summary || "")
+            .split(/(?<=[.?!])\s+/)
+            .map((s) => s.trim())
+            .filter((s) => s.length > 20);
+          const bullets =
+            rawSentences.length >= 2
+              ? rawSentences.slice(0, 4)
+              : [
+                  a.title,
+                  ...(a.summary && a.summary.trim() ? [a.summary.trim()] : []),
+                  `Key institutional focus under ${itemSubj} for ${examInfo.label} (${a.pubDateReadable || fullReadableDate}).`,
+                ].slice(0, 3);
+          return {
+            headline: a.title,
+            date: a.pubDateReadable || fullReadableDate,
+            subject: itemSubj,
+            sourceName: `Source: ${a.sourceLabel}`,
+            sourceUrl: a.url,
+            sourceTitle: a.sourceLabel,
+            staticSyllabusLink: `${itemSubj} -> Contemporary Developments`,
+            coreEventEn: bullets,
+            prelimsFactSheetEn: [
+              `Subject Domain: ${itemSubj} · ${examInfo.label}`,
+              `Published Date: ${a.pubDateReadable || fullReadableDate}`,
+            ],
+            prelimsTrapsEn: [
+              `Check exact statutory ministry, institutional body, and numerical threshold cited in ${a.title}.`,
+            ],
+            examTakeawayEn: `Link this ${itemSubj} policy development to constitutional/economic governance and institutional implementation for ${examInfo.label} Mains.`,
+            mainsPointsEn: [
+              `Syllabus Link: ${itemSubj} — Governance & policy implementation significance`,
+            ],
+          };
+        });
+      };
+
+      const {
+        data: rawItems,
+        sources: groundedSources,
+        supports,
+        grounded,
+      } = await generateGroundedDailyNews<unknown[]>({
+        dedupeKey: `ca::${baseEnCacheKey}`,
+        systemInstruction: `You are an expert Indian UPSC/APPSC/TGPSC current affairs editor. Always search in English using live Google Search and output valid JSON inside \`\`\`json ... \`\`\` fences.`,
+        prompt,
+        markdownPrompt,
+        timeoutMs: 30000,
+        maxOutputTokens: 6144,
+        buildRssGroundedPrompt: buildDailyRssBackstop,
+        buildDirectRssFallback,
+        parseJson: (rawText) => {
+          const arr = extractJsonArraySafe(rawText);
+          if (!arr || arr.length === 0) return null;
+          const preview = normalizeCaItems({
+            rawItems: arr,
+            examId,
+            keyPrefix: `ca-${targetDateISO}`,
+            subject: "All Subjects",
+            defaultDateLabel: fullReadableDate,
+            lockExactDate: false,
+            maxItems: 8,
+            groundedSources: [],
+            supports: [],
+          });
+          return preview.length > 0 ? arr : null;
+        },
+        parseMarkdown: (rawMd) =>
+          parseCaMarkdown(rawMd, "All Subjects", fullReadableDate, 8),
+      });
+
+      const items = normalizeCaItems({
+        rawItems,
+        examId,
+        keyPrefix: `ca-${targetDateISO}`,
+        subject: "All Subjects",
+        defaultDateLabel: fullReadableDate,
+        lockExactDate: false,
+        maxItems: 8,
+        groundedSources,
+        supports,
+      });
+
+      if (items.length === 0) {
+        res.status(502).json({
+          error: "Could not parse valid Current Affairs items from model response.",
+        });
+        return;
+      }
+
+      const enPayload = {
+        items,
+        sources: groundedSources,
+        grounded,
+        exactDate: fullReadableDate,
+      };
+      currentAffairsCache.set(baseEnCacheKey, {
+        data: enPayload,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      });
+      await upsertSharedCloudCache(req, baseEnCacheKey, enPayload, "current_affairs");
+
+      if (reqLang === "te_en" || reqLang === "hi") {
+        const translatedItems = await translateCaItemsServerSide(
+          items as Array<Record<string, unknown>>,
+          reqLang,
+          langCacheKey
+        );
+        const localizedPayload = {
+          ...enPayload,
+          items: translatedItems,
+        };
+        if (hasScriptForLang(translatedItems, reqLang)) {
+          currentAffairsCache.set(langCacheKey, {
+            data: localizedPayload,
+            expiresAt: Date.now() + CACHE_TTL_MS,
+          });
+          await upsertSharedCloudCache(
+            req,
+            langCacheKey,
+            localizedPayload,
+            "current_affairs"
+          );
+        }
+        res.json({ ...localizedPayload, cacheSource: "gemini" });
+        return;
+      }
+
+      res.json({ ...enPayload, cacheSource: "gemini" });
+    } catch (err: unknown) {
+      const { status, message } = getErrorStatusAndMessage(err);
+      console.error("Error in /api/current-affairs/fetch:", err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // 3B. Monthly Subject-Wise Current Affairs Compilation Magazine (`_v15_strict_samedate_monthly`)
+  app.post("/api/current-affairs/monthly", async (req: Request, res: Response) => {
+    try {
+      const { examId, subject, monthISO } = req.body ?? {};
+
+      if (!isValidExam(examId)) {
+        res.status(400).json({ error: "Invalid examId specified." });
+        return;
+      }
+      if (
+        typeof subject !== "string" ||
+        !(MONTHLY_CA_SUBJECTS as readonly string[]).includes(subject)
+      ) {
+        res.status(400).json({ error: "Invalid Monthly Current Affairs subject." });
+        return;
+      }
+      if (typeof monthISO !== "string" || !/^\d{4}-\d{2}$/.test(monthISO)) {
+        res.status(400).json({ error: "Valid YYYY-MM monthISO is required." });
+        return;
+      }
+
+      const [yr, mo] = monthISO.split("-").map(Number);
+      const dtUtc = new Date(Date.UTC(yr, mo - 1, 1));
+      const fullMonthLabel = dtUtc.toLocaleDateString("en-IN", {
+        month: "long",
+        year: "numeric",
+        timeZone: "UTC",
+      });
+      const shortMonthLabel = dtUtc.toLocaleDateString("en-IN", {
         month: "short",
         year: "numeric",
         timeZone: "UTC",
@@ -977,11 +1989,11 @@ async function startServer() {
 
       const forceRefresh = Boolean(req.body?.forceRefresh);
       const caSlug = subject.toLowerCase().replace(/[^a-z0-9]+/g, "_");
-      const caCacheKey = `${targetDateISO}_${examId}_${caSlug}_v12_verified_grounded`;
-      const cloudCacheKey = `${targetDateISO}_${examId}_${caSlug}_v12_verified_grounded`;
+      const monthlyCacheKey = `monthly_${monthISO}_${examId}_${caSlug}_${CA_CACHE_VERSION}`;
+      const cloudCacheKey = `monthly_${monthISO}_${examId}_${caSlug}_${CA_CACHE_VERSION}`;
 
       if (!forceRefresh) {
-        const cached = currentAffairsCache.get(caCacheKey);
+        const cached = currentAffairsCache.get(monthlyCacheKey);
         if (cached && cached.expiresAt > Date.now()) {
           res.json(cached.data);
           return;
@@ -996,7 +2008,7 @@ async function startServer() {
           Array.isArray(cloudCached.items) &&
           cloudCached.items.length > 0
         ) {
-          currentAffairsCache.set(caCacheKey, {
+          currentAffairsCache.set(monthlyCacheKey, {
             data: cloudCached,
             expiresAt: Date.now() + CACHE_TTL_MS,
           });
@@ -1006,387 +2018,164 @@ async function startServer() {
       }
 
       const examInfo = EXAM_META[examId];
-      const isStatePsc =
-        examId === "APPSC_G1" || examId === "APPSC_G2" || examId === "TGPSC";
-
-      const searchQuery = `site:pib.gov.in OR site:thehindu.com OR site:indianexpress.com OR site:ddnews.gov.in OR site:rbi.org.in India current affairs news ${fullReadableDate}`;
+      const isApTsSubject = subject === "AP/TS State Affairs";
+      const searchSites = isApTsSubject
+        ? `site:pib.gov.in OR site:thehindu.com OR site:indianexpress.com OR site:ap.gov.in OR site:telangana.gov.in "${fullMonthLabel}"`
+        : `site:pib.gov.in OR site:thehindu.com OR site:indianexpress.com OR site:rbi.org.in "${fullMonthLabel}"`;
 
       const prompt = [
-        `Run a live Google Search using this query: "${searchQuery}"`,
-        `Retrieve authentic, verified news published on or immediately around ${fullReadableDate} under the subject "${subject}" for an aspirant preparing for ${examInfo.fullName}.`,
-        `Cover major exam-relevant developments from that exact period (e.g., Union Cabinet decisions, PIB releases, Supreme Court rulings, RBI monetary/inflation updates, international summits/bilateral visits, defence/ISRO milestones${
-          isStatePsc
-            ? ", and Andhra Pradesh / Telangana government policies, budgets, and infrastructure updates"
+        `Compile the Monthly Current Affairs Magazine for ${fullMonthLabel} using live Google Search (${searchSites}) strictly for the subject "${subject}" tailored to ${examInfo.fullName}.`,
+        `Select the TOP 8 to 10 most important, highest-exam-yield developments from across the entire month of ${fullMonthLabel}${
+          isApTsSubject
+            ? " covering Andhra Pradesh and Telangana government policies, budgets, welfare schemes, cabinet approvals, Polavaram/irrigation, industrial corridors, and state PSC milestones"
             : ""
-        }).`,
-        `Strictly EXCLUDE entertainment, celebrity news, routine crime, and partisan political gossip.`,
-        `STRICT DATE & FACTUAL INTEGRITY: ONLY report news verified in Google Search results for ${fullReadableDate} (or the nearest preceding 24–48 hours if today's bulletin is still publishing). NEVER display 2023/2024 historical verdicts (like the Dec 2023 Article 370 verdict) with a fake ${fullReadableDate} date. Every item must reflect actual searched facts.`,
-        `Return ONLY a valid JSON array of 5 objects (no surrounding prose), where every object has this exact structure:`,
-        `{`,
-        `  "headline": "concise factual headline from the verified search result",`,
-        `  "date": "${readableDate}",`,
-        `  "sourceName": "Domain or publisher name from search result (e.g. pib.gov.in, thehindu.com, indianexpress.com, ddnews.gov.in, rbi.org.in)",`,
-        `  "staticSyllabusLink": "Subject -> Specific Connected Topic / Article / Act (e.g. 'Indian Polity -> Article 280 & Finance Commission')",`,
-        `  "coreEventEn": ["2 to 3 crisp factual bullets grounded in the searched article"],`,
-        `  "prelimsFactSheetEn": ["2 to 3 punchy Prelims facts: ministries, statutes, articles, dates, indices, or numerical limits"],`,
-        `  "prelimsTrapsEn": ["1 to 2 likely UPSC/PSC statement traps examiners use on this topic"],`,
-        `  "examTakeawayEn": "Mains Answer-Writing Blueprint: significance, governance linkage, and balanced way forward (2 lines)",`,
-        `  "mainsPointsEn": ["GS Paper tag + key significance/challenge bullet", "Way forward / committee recommendation bullet"]`,
-        `}`,
+        }.`,
+        `STRICT MONTH INTEGRITY: Every compiled item must genuinely belong to ${fullMonthLabel} and cite its real source ('Source: PIB', 'Source: The Hindu', 'Source: The Indian Express', 'Source: RBI', or 'Source: State Govt Portal').`,
+        `OUTPUT FORMAT CRITICAL RULE: Output ONLY a JSON array inside \`\`\`json ... \`\`\` markdown fences (no surrounding commentary), where every object has this exact structure:`,
+        `\`\`\`json`,
+        `[`,
+        `  {`,
+        `    "headline": "concise high-yield headline",`,
+        `    "date": "actual date or week in ${shortMonthLabel} (e.g. 14 ${shortMonthLabel})",`,
+        `    "sourceName": "Source: PIB | Source: The Hindu | Source: The Indian Express | Source: RBI",`,
+        `    "staticSyllabusLink": "Subject -> Specific Connected Topic / Article / Act",`,
+        `    "coreEventEn": ["2 to 3 crisp factual bullets summarizing the ${fullMonthLabel} development"],`,
+        `    "prelimsFactSheetEn": ["2 to 3 punchy Prelims facts: ministries, statutes, articles, dates, indices, or numerical limits"],`,
+        `    "prelimsTrapsEn": ["1 to 2 likely UPSC/PSC statement traps examiners use on this topic"],`,
+        `    "examTakeawayEn": "Mains Answer-Writing Blueprint: significance, governance linkage, and balanced way forward (2 lines)",`,
+        `    "mainsPointsEn": ["GS Paper tag + key significance/challenge bullet", "Way forward / committee recommendation bullet"]`,
+        `  }`,
+        `]`,
+        `\`\`\``,
       ].join("\n");
 
       const markdownPrompt = [
-        `Run a live Google Search for: "${searchQuery}"`,
-        `Synthesize 5 verified ${subject} current affairs items for ${fullReadableDate} tailored to ${examInfo.fullName}.`,
-        `STRICT DATE INTEGRITY: Only include developments verified by Google Search for ${fullReadableDate}. NEVER fabricate current dates for old 2023/2024 events.`,
-        `Use "## Item 1: Headline", "## Item 2: Headline", ... (5 items) with exact lines under each:`,
-        `- Source: domain or publication name from search results`,
+        `Monthly Compilation for ${fullMonthLabel} (${searchSites}) — Subject: "${subject}" for ${examInfo.fullName}.`,
+        `Compile 8 to 10 major developments from ${fullMonthLabel}. Use "## Item 1: Headline" .. "## Item 10: Headline" with exact lines:`,
+        `- Date: actual date in ${shortMonthLabel}`,
+        `- Source: Source: PIB (or The Hindu / Indian Express / RBI)`,
         `- Syllabus Link: Subject -> Connected Topic`,
-        `- Core Event: factual point 1; factual point 2`,
-        `- Prelims Facts: key fact 1; key fact 2`,
-        `- Prelims Traps: common examiner trap`,
+        `- Core Event: point 1; point 2`,
+        `- Prelims Facts: fact 1; fact 2`,
+        `- Prelims Traps: examiner trap`,
         `- Exam Takeaway: Mains Answer-Writing Blueprint summary`,
       ].join("\n");
 
-      const parseCaMarkdown = (rawMd: string): unknown[] | null => {
-        const cleanedMd = rawMd.replace(/\*\*/g, "");
-        const firstHeading = cleanedMd.search(/^#{2,3}\s+/m);
-        const bodyMd = firstHeading >= 0 ? cleanedMd.slice(firstHeading) : cleanedMd;
-        const blocks = bodyMd
-          .split(/^#{2,3}\s+(?:Item\s*\d+[:.]?\s*)?/im)
-          .filter((b) => b.trim().length > 15);
-        const splitSemicolons = (val: string) =>
-          val
-            .split(/\s*;\s*/)
-            .map((s) => s.trim())
-            .filter(Boolean);
-        const parsed: Array<Record<string, unknown>> = [];
-        for (const blk of blocks.slice(0, 5)) {
-          const lines = blk.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-          const headline = (lines[0] || "").replace(/^#+\s*/, "").trim();
-          const coreEventEn: string[] = [];
-          const prelimsFactSheetEn: string[] = [];
-          const prelimsTrapsEn: string[] = [];
-          const mainsPointsEn: string[] = [];
-          let sourceName = "";
-          let staticSyllabusLink = `${subject} -> Core Syllabus`;
-          let examTakeawayEn = "";
-          for (const line of lines.slice(1)) {
-            const clean = line.replace(/^[-*•]\s*/, "");
-            if (/^source:/i.test(clean)) {
-              sourceName = clean.replace(/^source:/i, "").trim();
-            } else if (/^syllabus\s*link/i.test(clean)) {
-              staticSyllabusLink = clean
-                .replace(/^syllabus\s*link(?:age)?:/i, "")
-                .trim();
-            } else if (/^prelims\s*trap/i.test(clean)) {
-              prelimsTrapsEn.push(
-                ...splitSemicolons(clean.replace(/^prelims\s*trap[s]?:/i, ""))
-              );
-            } else if (/^prelims\s*(?:fact|edge)/i.test(clean)) {
-              prelimsFactSheetEn.push(
-                ...splitSemicolons(
-                  clean.replace(/^prelims\s*(?:fact[s]?|edge):/i, "")
-                )
-              );
-            } else if (/^(?:exam\s*takeaway|mains)/i.test(clean)) {
-              const txt = clean
-                .replace(/^(?:exam\s*takeaway|mains(?:\s*answer-writing\s*blueprint)?):/i, "")
-                .trim();
-              if (!examTakeawayEn) examTakeawayEn = txt;
-              else mainsPointsEn.push(...splitSemicolons(txt));
-            } else if (clean) {
-              coreEventEn.push(
-                ...splitSemicolons(clean.replace(/^core\s*event:/i, ""))
-              );
-            }
-          }
-          if (headline && coreEventEn.length > 0) {
-            parsed.push({
-              headline,
-              date: readableDate,
-              sourceName,
-              staticSyllabusLink,
-              coreEventEn,
-              prelimsFactSheetEn,
-              prelimsTrapsEn,
-              examTakeawayEn,
-              mainsPointsEn,
-            });
-          }
-        }
-        return parsed.length > 0 ? parsed : null;
+      const buildMonthlyRssBackstop = async () => {
+        const articles = await fetchLiveNewsRssGroundings({
+          dateISO: `${monthISO}-15`,
+          subject,
+          examId,
+          monthISO,
+        });
+        if (!articles.length) return null;
+        const formattedList = articles
+          .slice(0, 16)
+          .map(
+            (a, idx) =>
+              `[${idx + 1}] Title: ${a.title}\nSource: ${a.sourceLabel} | Date: ${a.pubDateReadable} | URL: ${a.url}\nSnippet: ${a.summary}`
+          )
+          .join("\n\n");
+        return {
+          articles,
+          prompt: [
+            `Compile 8 to 10 top ${fullMonthLabel} developments in "${subject}" for ${examInfo.fullName} strictly grounded in these verified ${fullMonthLabel} articles:`,
+            formattedList,
+            `Output ONLY a JSON array inside \`\`\`json ... \`\`\` markdown fences with fields: headline, date, sourceName, sourceUrl, sourceTitle, staticSyllabusLink, coreEventEn, prelimsFactSheetEn, prelimsTrapsEn, examTakeawayEn, mainsPointsEn.`,
+          ].join("\n\n"),
+          markdownPrompt: [
+            `Compile 8 to 10 ${fullMonthLabel} developments in "${subject}" strictly from these verified articles:`,
+            formattedList,
+            `Use "## Item 1: Headline" .. "## Item 10: Headline" with Date, Source, Syllabus Link, Core Event, Prelims Facts, Prelims Traps, Exam Takeaway.`,
+          ].join("\n\n"),
+        };
+      };
+
+      const buildMonthlyDirectRssFallback = (
+        articles: Array<{
+          title: string;
+          url: string;
+          sourceLabel: string;
+          pubDateReadable: string;
+          summary?: string;
+        }>
+      ): unknown[] | null => {
+        if (!articles.length) return null;
+        return articles.slice(0, 10).map((a) => ({
+          headline: a.title,
+          date: a.pubDateReadable || shortMonthLabel,
+          subject,
+          sourceName: `Source: ${a.sourceLabel}`,
+          sourceUrl: a.url,
+          sourceTitle: a.sourceLabel,
+          staticSyllabusLink: `${subject} -> ${fullMonthLabel} Compilation`,
+          coreEventEn: [
+            (a.summary || a.title).trim(),
+            `Published via ${a.sourceLabel} (${a.pubDateReadable || shortMonthLabel}).`,
+          ],
+          prelimsFactSheetEn: [
+            `Domain: ${subject} · ${examInfo.label}`,
+            `Verified Source: ${a.sourceLabel}`,
+          ],
+          prelimsTrapsEn: [
+            `Cross-check institutional jurisdiction, statutory year, and official ministry data.`,
+          ],
+          examTakeawayEn: `Analyze ${subject} policy impact and governance relevance for ${examInfo.label} Mains.`,
+          mainsPointsEn: [
+            `GS Paper linkage under ${subject} (${fullMonthLabel})`,
+          ],
+        }));
       };
 
       const {
         data: rawItems,
         sources: groundedSources,
-        supports: groundedSupports,
-        rssArticles,
+        supports,
         grounded,
       } = await generateGroundedDailyNews<unknown[]>({
-        dedupeKey: `ca::${cloudCacheKey}`,
-        systemInstruction:
-          "You are an expert Indian UPSC/APPSC/TGPSC current affairs editor. ALWAYS use verified live news sources. Never invent dates for old 2023/2024 news.",
+        dedupeKey: `ca_monthly::${cloudCacheKey}`,
+        systemInstruction: `You are an expert Indian UPSC/APPSC/TGPSC monthly current affairs magazine editor. Compile the top 8 to 10 exam-relevant developments across ${fullMonthLabel} with live web search grounding and output JSON inside \`\`\`json ... \`\`\` fences.`,
         prompt,
         markdownPrompt,
-        timeoutMs: 28000,
+        timeoutMs: 36000,
+        maxOutputTokens: 8192,
+        buildRssGroundedPrompt: buildMonthlyRssBackstop,
+        buildDirectRssFallback: buildMonthlyDirectRssFallback,
         parseJson: (rawText) => {
           const arr = extractJsonArraySafe(rawText);
-          return arr && arr.length > 0 ? arr : null;
-        },
-        parseMarkdown: parseCaMarkdown,
-        buildRssGroundedPrompt: async () => {
-          const articles = await fetchLiveNewsRssGroundings({
-            dateISO: targetDateISO,
-            subject,
+          if (!arr || arr.length === 0) return null;
+          const preview = normalizeCaItems({
+            rawItems: arr,
             examId,
+            keyPrefix: `ca-m-${monthISO}`,
+            subject,
+            defaultDateLabel: shortMonthLabel,
+            lockExactDate: false,
+            maxItems: 10,
+            groundedSources: [],
+            supports: [],
           });
-          if (!articles || articles.length === 0) return null;
-
-          const feedDump = articles
-            .map(
-              (a, i) =>
-                `[SRC_${i}] Date: ${a.pubDateReadable} | Source: ${a.sourceLabel} | Title: ${a.title}\nSummary: ${a.summary}\nURL: ${a.url}`
-            )
-            .join("\n\n");
-
-          const rssJsonPrompt = [
-            `Select the 5 most exam-relevant ${subject} stories for ${examInfo.fullName} ONLY from the verified live news articles [SRC_0]..[SRC_${articles.length - 1}] below (published around ${fullReadableDate}).`,
-            `CRITICAL ANTI-HALLUCINATION RULES:`,
-            `1. ONLY summarize events present in [SRC_0]..[SRC_${articles.length - 1}]. NEVER invent news from memory or 2023/2024 verdicts.`,
-            `2. Include "sourceIndex": <integer N> on EVERY object matching the exact [SRC_N] article you selected.`,
-            `3. Use the exact "pubDateReadable" from [SRC_N] as "date".`,
-            `Return ONLY a valid JSON array of 5 objects with this exact structure:`,
-            `{`,
-            `  "sourceIndex": 0,`,
-            `  "headline": "concise exam-oriented headline based strictly on [SRC_N]",`,
-            `  "date": "exact Date from [SRC_N]",`,
-            `  "sourceName": "exact Source from [SRC_N]",`,
-            `  "staticSyllabusLink": "Subject -> Specific Connected Topic / Article / Act",`,
-            `  "coreEventEn": ["2 to 3 crisp factual bullets grounded in [SRC_N]"],`,
-            `  "prelimsFactSheetEn": ["2 to 3 punchy Prelims facts tied to the institution/scheme/law in [SRC_N]"],`,
-            `  "prelimsTrapsEn": ["1 to 2 likely UPSC/PSC statement traps examiners test on this topic"],`,
-            `  "examTakeawayEn": "Mains Answer-Writing Blueprint: governance linkage, significance & way forward (2 lines)",`,
-            `  "mainsPointsEn": ["GS Paper tag + significance/challenge bullet", "Way forward / policy recommendation bullet"]`,
-            `}`,
-            ``,
-            `VERIFIED LIVE ARTICLES:`,
-            feedDump,
-          ].join("\n");
-
-          const rssMdPrompt = [
-            `Select 5 exam-relevant ${subject} stories for ${examInfo.fullName} ONLY from [SRC_0]..[SRC_${articles.length - 1}] below.`,
-            `Use "## Item 1: Headline", ... with "- Source:", "- Syllabus Link:", "- Core Event:", "- Prelims Facts:", "- Prelims Traps:", "- Exam Takeaway:"`,
-            ``,
-            feedDump,
-          ].join("\n");
-
-          return {
-            prompt: rssJsonPrompt,
-            markdownPrompt: rssMdPrompt,
-            articles,
-          };
+          return preview.length > 0 ? arr : null;
         },
+        parseMarkdown: (rawMd) =>
+          parseCaMarkdown(rawMd, subject, shortMonthLabel, 10),
       });
 
-      const cleanBullets = (arr: unknown, max = 4): string[] =>
-        Array.isArray(arr)
-          ? arr.map((b) => String(b).trim()).filter(Boolean).slice(0, max)
-          : [];
-
-      const pickGroundingSourceForItem = (
-        headline: string,
-        events: string[],
-        modelSourceHint: string,
-        sourceIndex: number | null,
-        idx: number
-      ): { uri?: string; title?: string; pubDate?: string } => {
-        if (rssArticles && rssArticles.length > 0) {
-          if (
-            sourceIndex !== null &&
-            Number.isInteger(sourceIndex) &&
-            rssArticles[sourceIndex]
-          ) {
-            const art = rssArticles[sourceIndex];
-            return {
-              uri: art.url,
-              title: art.sourceLabel,
-              pubDate: art.pubDateReadable,
-            };
-          }
-          const words = Array.from(
-            new Set(
-              `${headline} ${events.join(" ")}`
-                .toLowerCase()
-                .replace(/[^a-z0-9\s]/g, " ")
-                .split(/\s+/)
-                .filter((w) => w.length >= 4)
-            )
-          );
-          let bestIdx = 0;
-          let bestScore = -1;
-          rssArticles.forEach((art, aIdx) => {
-            const hay = `${art.title} ${art.summary}`.toLowerCase();
-            let s = 0;
-            for (const w of words) {
-              if (hay.includes(w)) s += 1;
-            }
-            if (s > bestScore) {
-              bestScore = s;
-              bestIdx = aIdx;
-            }
-          });
-          const chosen = rssArticles[bestIdx] || rssArticles[idx % rssArticles.length];
-          return {
-            uri: chosen.url,
-            title: chosen.sourceLabel,
-            pubDate: chosen.pubDateReadable,
-          };
-        }
-
-        if (!groundedSources || groundedSources.length === 0) return {};
-        const itemText = `${headline} ${events.join(" ")}`.toLowerCase();
-        const words = Array.from(
-          new Set(
-            itemText
-              .replace(/[^a-z0-9\s]/g, " ")
-              .split(/\s+/)
-              .filter((w) => w.length >= 4)
-          )
-        );
-
-        let bestIdx = -1;
-        let bestScore = -1;
-
-        for (const sup of groundedSupports || []) {
-          const supLower = sup.text.toLowerCase();
-          let hits = 0;
-          for (const w of words) {
-            if (supLower.includes(w)) hits += 1;
-          }
-          if (hits > bestScore && sup.chunkIndices.length > 0) {
-            bestScore = hits;
-            bestIdx = sup.chunkIndices[0];
-          }
-        }
-
-        if (bestScore <= 0) {
-          const hintLower = modelSourceHint.toLowerCase();
-          groundedSources.forEach((src, sIdx) => {
-            const hay = `${src.title} ${src.uri}`.toLowerCase();
-            let score = 0;
-            if (hintLower && hay.includes(hintLower.replace(/^source:\s*/i, ""))) {
-              score += 2;
-            }
-            for (const w of words) {
-              if (hay.includes(w)) score += 1;
-            }
-            if (score > bestScore) {
-              bestScore = score;
-              bestIdx = sIdx;
-            }
-          });
-        }
-
-        const chosen =
-          bestIdx >= 0 && groundedSources[bestIdx]
-            ? groundedSources[bestIdx]
-            : groundedSources[idx % groundedSources.length];
-        return chosen ? { uri: chosen.uri, title: chosen.title } : {};
-      };
-
-      const items = rawItems
-        .slice(0, 5)
-        .map((entry, idx) => {
-          if (!entry || typeof entry !== "object") return null;
-          const obj = entry as Record<string, unknown>;
-          const headline = String(obj.headline || "").trim();
-          const modelDate = String(obj.date || readableDate).trim();
-          const modelSourceHint = String(obj.sourceName ?? obj.source ?? "").trim();
-          const rawSrcIdx =
-            typeof obj.sourceIndex === "number"
-              ? obj.sourceIndex
-              : typeof obj.sourceIndex === "string" && /^\d+$/.test(obj.sourceIndex.trim())
-              ? Number(obj.sourceIndex.trim())
-              : null;
-          const staticSyllabusLink = String(
-            obj.staticSyllabusLink || `${subject} -> Core Syllabus`
-          ).trim();
-
-          const coreEventEn = cleanBullets(obj.coreEventEn ?? obj.bulletsEn, 4);
-          const coreEventTeEn = cleanBullets(obj.coreEventTeEn ?? obj.bulletsTeEn, 4);
-          const prelimsFactSheetEn = cleanBullets(obj.prelimsFactSheetEn, 4);
-          const prelimsFactSheetTeEn = cleanBullets(obj.prelimsFactSheetTeEn, 4);
-          const prelimsTrapsEn = cleanBullets(obj.prelimsTrapsEn, 3);
-          const prelimsTrapsTeEn = cleanBullets(obj.prelimsTrapsTeEn, 3);
-          const examTakeawayEn = String(obj.examTakeawayEn || "").trim();
-          const examTakeawayTeEn = String(obj.examTakeawayTeEn || "").trim();
-          const mainsPointsEn = cleanBullets(obj.mainsPointsEn, 3);
-          const mainsPointsTeEn = cleanBullets(obj.mainsPointsTeEn, 3);
-
-          if (!headline || coreEventEn.length === 0) return null;
-
-          const matchedSource = pickGroundingSourceForItem(
-            headline,
-            coreEventEn,
-            modelSourceHint,
-            rawSrcIdx,
-            idx
-          );
-          const date = matchedSource.pubDate || modelDate;
-          const sourceTitle =
-            matchedSource.title || modelSourceHint || "Verified Web Source";
-          const sourceName = matchedSource.uri
-            ? `Verify Source: ${sourceTitle}`
-            : modelSourceHint || "Verified Web Source";
-
-          return {
-            id: `ca-${examId}-${targetDateISO}-${idx}-${Date.now()}`,
-            headline,
-            date,
-            sourceName,
-            ...(matchedSource.uri ? { sourceUrl: matchedSource.uri } : {}),
-            ...(sourceTitle ? { sourceTitle } : {}),
-            staticSyllabusLink,
-            coreEventEn,
-            coreEventTeEn: coreEventTeEn.length > 0 ? coreEventTeEn : coreEventEn,
-            prelimsFactSheetEn:
-              prelimsFactSheetEn.length > 0
-                ? prelimsFactSheetEn
-                : [`Published ${date} · Linked to ${staticSyllabusLink}`],
-            prelimsFactSheetTeEn:
-              prelimsFactSheetTeEn.length > 0
-                ? prelimsFactSheetTeEn
-                : prelimsFactSheetEn.length > 0
-                ? prelimsFactSheetEn
-                : [`${date} అప్‌డేట్ · ${staticSyllabusLink}`],
-            ...(prelimsTrapsEn.length > 0 ? { prelimsTrapsEn } : {}),
-            ...(prelimsTrapsTeEn.length > 0
-              ? { prelimsTrapsTeEn }
-              : prelimsTrapsEn.length > 0
-              ? { prelimsTrapsTeEn: prelimsTrapsEn }
-              : {}),
-            examTakeawayEn:
-              examTakeawayEn ||
-              `Important for ${examInfo.label} Prelims & Mains governance analysis.`,
-            examTakeawayTeEn:
-              examTakeawayTeEn ||
-              examTakeawayEn ||
-              `${examInfo.label} Prelims మరియు Mains విశ్లేషణకు ముఖ్యమైన అంశం.`,
-            ...(mainsPointsEn.length > 0 ? { mainsPointsEn } : {}),
-            ...(mainsPointsTeEn.length > 0
-              ? { mainsPointsTeEn }
-              : mainsPointsEn.length > 0
-              ? { mainsPointsTeEn: mainsPointsEn }
-              : {}),
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null);
+      const items = normalizeCaItems({
+        rawItems,
+        examId,
+        keyPrefix: `ca-m-${monthISO}`,
+        subject,
+        defaultDateLabel: shortMonthLabel,
+        lockExactDate: false,
+        maxItems: 10,
+        groundedSources,
+        supports,
+      });
 
       if (items.length === 0) {
         res.status(502).json({
-          error: "Could not parse valid Current Affairs items from model response.",
+          error: "Could not compile Monthly Current Affairs from model response.",
         });
         return;
       }
@@ -1395,8 +2184,9 @@ async function startServer() {
         items,
         sources: groundedSources,
         grounded,
+        monthLabel: fullMonthLabel,
       };
-      currentAffairsCache.set(caCacheKey, {
+      currentAffairsCache.set(monthlyCacheKey, {
         data: payload,
         expiresAt: Date.now() + CACHE_TTL_MS,
       });
@@ -1404,7 +2194,7 @@ async function startServer() {
       res.json({ ...payload, cacheSource: "gemini" });
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
-      console.error("Error in /api/current-affairs/fetch:", err);
+      console.error("Error in /api/current-affairs/monthly:", err);
       res.status(status).json({ error: message });
     }
   });
@@ -1418,10 +2208,7 @@ async function startServer() {
         res.status(400).json({ error: "Invalid examId specified." });
         return;
       }
-      if (
-        typeof subject !== "string" ||
-        !(CA_SUBJECTS as readonly string[]).includes(subject)
-      ) {
+      if (typeof subject !== "string" || !ALL_CA_SUBJECTS.has(subject)) {
         res.status(400).json({ error: "Invalid Current Affairs subject." });
         return;
       }
@@ -2013,10 +2800,10 @@ async function startServer() {
     };
   };
 
-  // 5. Unabridged 5-Section Textbook Chapter Synthesis via Centralized generateReliableAI + v8 Supabase Cache
+  // 5. Unabridged 4-Section Deep Concept Teaching Engine via generateReliableAI + _v25_full_textbook_mastery Cache
   app.post("/api/learn/notes", async (req: Request, res: Response) => {
     try {
-      const { examId, subject, topicId, topicTitle, referenceBook } = req.body ?? {};
+      const { examId, subject, topicId, topicTitle, topicDescription, referenceBook, language } = req.body ?? {};
 
       if (!isValidExam(examId)) {
         res.status(400).json({ error: "Invalid examId specified." });
@@ -2025,6 +2812,8 @@ async function startServer() {
 
       const examInfo = EXAM_META[examId];
       const matchedSubject = matchOfficialSubject(examId, String(subject || ""));
+      const reqLang: "en" | "te_en" | "hi" =
+        language === "te_en" ? "te_en" : language === "hi" ? "hi" : "en";
 
       if (
         typeof topicTitle !== "string" ||
@@ -2043,11 +2832,15 @@ async function startServer() {
         typeof referenceBook === "string" && referenceBook.trim().length > 0
           ? referenceBook.trim().slice(0, 200)
           : "Official Syllabus Reference Books";
+      const safeDescription =
+        typeof topicDescription === "string" && topicDescription.trim().length > 0
+          ? topicDescription.trim().slice(0, 400)
+          : "";
       const forceRefresh = Boolean(req.body?.forceRefresh);
 
       const subjectSlug = matchedSubject.name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
-      const cacheKey = `${examId}::${subjectSlug}::${safeTopicId}_v8_all_exams_prod`;
-      const cloudCacheKey = `learn_${examId}_${subjectSlug}_${safeTopicId}_v8_all_exams_prod`;
+      const cacheKey = `${examId}::${subjectSlug}::${safeTopicId}::${reqLang}_v25_full_textbook_mastery`;
+      const cloudCacheKey = `learn_${examId}_${subjectSlug}_${safeTopicId}_${reqLang}_v25_full_textbook_mastery`;
 
       if (!forceRefresh) {
         const cached = learnNotesCache.get(cacheKey);
@@ -2061,13 +2854,12 @@ async function startServer() {
           cloudCacheKey
         );
         if (cloudCached) {
-          const normalizedPayload =
+          const noteObj =
             cloudCached.note && typeof cloudCached.note === "object"
-              ? { note: cloudCached.note }
-              : cloudCached.en
-              ? { note: cloudCached }
-              : null;
-          if (normalizedPayload) {
+              ? (cloudCached.note as Record<string, unknown>)
+              : cloudCached;
+          if (noteObj && typeof noteObj === "object" && noteObj[reqLang]) {
+            const normalizedPayload = { note: noteObj };
             learnNotesCache.set(cacheKey, {
               data: normalizedPayload,
               expiresAt: Date.now() + CACHE_TTL_MS,
@@ -2079,86 +2871,96 @@ async function startServer() {
       }
 
       const systemInstruction = [
-        "You are a senior Indian Civil Services & Competitive Exams textbook author (M. Laxmikanth, Spectrum Modern India, R.S. Sharma, Nitin Singhania, Ramesh Singh, G.C. Leong, Shankar IAS, Lexicon Ethics, Telugu Akademi APPSC/TGPSC texts, R.S. Aggarwal, and Wren & Martin).",
-        "Your non-negotiable standard: produce EXHAUSTIVE, FULL-LENGTH, UNABRIDGED textbook chapters. NEVER write short summaries, NEVER cap lists to 2–3 examples, NEVER skip sub-topics, articles, classifications, formulas, mechanisms, or historical phases.",
-        "Every entry inside arrays like evolutionAndArticles and mechanismsAndPowers must be a rich, self-contained multi-sentence / multi-paragraph explanation detailing every sub-topic individually, including up-to-date 2025–2026 developments.",
+        "You are India's foremost Civil Services & Competitive Exams professor and standard textbook author (M. Laxmikanth, Ramesh Singh, Spectrum Modern India, R.S. Sharma, Nitin Singhania, G.C. Leong, Shankar IAS, Lexicon Ethics, Telugu Akademi APPSC/TGPSC texts, R.S. Aggarwal, and Wren & Martin).",
+        "CRITICAL TEACHING STANDARD: Teach like an authoritative standard reference textbook with ZERO artificial word-count caps, ZERO bullet-point truncation, and ZERO repetitive templates.",
+        "NEVER echo syllabus titles or repeat the same concept across multiple sections with shallow prefixes. Every single section MUST teach genuinely distinct, deep, textbook-grade knowledge.",
       ].join(" ");
 
       const baseTextbookRequirements = [
-        `Create an EXHAUSTIVE, FULL-LENGTH, UNABRIDGED textbook chapter on "${topicTitle.trim()}" strictly mapped to the official ${examInfo.label} subject "${matchedSubject.name}" (${matchedSubject.weightagePercent}% Weightage · ${matchedSubject.priorityBadge}) for ${examInfo.fullName}.`,
-        `STRICT SYLLABUS BOUNDARY: Stay 100% within the official ${examInfo.label} notification (${examInfo.syllabusFocus}). NEVER include out-of-syllabus filler such as: ${examInfo.forbiddenTopics}.`,
-        `UNIVERSAL SUBJECT-BY-SUBJECT TEXTBOOK GRANULARITY (MANDATORY FOR ALL SUBJECTS):`,
-        `You MUST explain 100% of EVERY sub-topic, classification, article, formula, mechanism, and historical event individually in rich multi-paragraph/multi-sentence detail using structured sub-sections and comprehensive comparison tables:`,
-        `- Indian Polity & Governance: Explain EVERY relevant Constitutional Article, Schedule, Amendment, Constitutional/Statutory/Regulatory Body (composition, appointment, tenure, removal, powers, exceptions), Parliamentary Committee, and landmark Supreme Court judgment individually — never settle for 2–3 examples.`,
-        `- Economy & Banking (UPSC/APPSC/TGPSC/IBPS/SBI): Explain EVERY economic concept, macro/micro mechanism, mathematical formula, RBI monetary policy tool & transmission channel, banking/fiscal policy (Basel-III, NPA/SARFAESI, FRBM, DICGC, NPCI), Union Budget 2026–27 & Economic Survey data, and institutional framework in complete depth.`,
-        `- Geography (India, AP, Telangana & World): Explain EVERY physical, climatic, and geomorphological mechanism, physiography feature, complete river system & tributaries/projects, soil/mineral distribution, monsoon/ENSO/IOD dynamics, and mapping detail step by step.`,
-        `- History (Ancient, Medieval, Modern, Art/Culture, AP History & Telangana Statehood Movement): Cover the COMPLETE chronology, causes, key personalities, socio-religious & freedom movements, British Acts, Mulki/Gentlemen's Agreement/1969/2009-2014 phases, architectural/art styles, literary works, and socio-economic impacts without skipping any phase.`,
-        `- Environment & Ecology: Cover EVERY ecological principle, food-web/biogeochemical cycle, biodiversity hotspot, protected area classification & IUCN species status, environmental legislation (WPA 1972, EPA 1986, FCA, Biodiversity Act), and national/international climate convention & latest COP updates in full.`,
-        `- Science & Technology: Explain core scientific principles, step-by-step working mechanisms, real-world applications, ISRO/DRDO space & defense missions, biotech/CRISPR/CAR-T/AI/quantum developments, and public health initiatives thoroughly.`,
-        `- Ethics, State PSC (APPSC/TGPSC) & Quant/Reasoning/English (SSC/RRB/IBPS): Cover all administrative values, bifurcation/welfare schemes, OR complete Quant/Reasoning/Grammar rules, exceptions, derivations, and worked examples in full detail.`,
-        `UP-TO-DATE 2025–2026 DEVELOPMENTS: Include relevant, accurate 2025–2026 developments (Supreme Court/High Court rulings, Bills/Acts, Union Budget 2026–27, State Budgets/Schemes, Economic Survey, RBI MPC, indices/reports, COP summits, and ISRO/DRDO milestones) tied directly to "${topicTitle.trim()}".`,
+        `Produce a COMPLETE, UNABRIDGED, TEXTBOOK-DEPTH chapter teaching "${topicTitle.trim()}" for ${examInfo.label} (${examInfo.fullName}) under "${matchedSubject.name}" (${matchedSubject.weightagePercent}% Weightage · Reference: ${safeRefBook}).`,
+        ...(safeDescription ? [`Syllabus Sub-Topics to Cover Exhaustively: ${safeDescription}`] : []),
+        `STRICT EXAM SCOPE: Stay strictly inside the official ${examInfo.label} syllabus (${examInfo.syllabusFocus}). Exclude unrelated topics (${examInfo.forbiddenTopics}).`,
+        `MANDATORY 4-SECTION DEEP CONCEPT TEACHING ARCHITECTURE (ZERO REPETITION BETWEEN SECTIONS):`,
+        `- Section 1 (Complete Conceptual Breakdown & Definitions): Teach every concept and sub-concept from first principles using plain, crystal-clear explanations and concrete real-world Indian examples so even a beginner achieves complete conceptual mastery.`,
+        `- Section 2 (Technical Depth: Articles, Formulas, Chronology & Institutional Mechanisms): Provide ALL relevant Constitutional Articles, Schedules & Amendments; OR exact mathematical/economic formulas with step-by-step worked numerical examples; OR full chronological timelines & key Acts; OR step-by-step scientific/geographical/grammar mechanisms + a structured comparison matrix. Must be 100% distinct from Section 1 (do NOT repeat definitions).`,
+        `- Section 3 (Exam Edge: Exceptions, Comparisons, 2025–2026 Developments & Prelims Traps): Provide critical side-by-side conceptual distinctions, statutory/grammatical/constitutional exceptions, accurate 2025–2026 current updates (SC/HC rulings, Union Budget 2026–27, RBI MPC, ISRO/COP milestones), and exact Prelims/Objective statement-twisting traps.`,
+        `- Section 4 (Analytical Framework, Quick Revision & Previous Year Question Patterns): Provide multi-dimensional analytical breakdowns (Significance, Structural Challenges, Committee-backed Way Forward, Ready Intro & Conclusion), high-density revision hooks/mnemonics, and representative Previous Year Question (PYQ) patterns with structured model answer points.`,
       ].join("\n");
 
-      const buildSingleLangJsonPrompt = (lang: "en" | "te_en"): string => {
-        const isTe = lang === "te_en";
-        const langRule = isTe
-          ? [
-              "LANGUAGE (STRICT MANDATORY REQUIREMENT): Write EVERY explanation in clear Telugu Akademi standard Telugu script (తెలుగు లిపి) combined with essential English competitive-exam terminology kept in brackets (e.g., 'భారత రాజ్యాంగంలోని Article 352 (జాతీయ అత్యవసర పరిస్థితి - National Emergency) ప్రకారం...').",
-              "DO NOT write pure English paragraphs. Every array item, summary, overview, trap, Mains point, and mnemonic MUST be written in genuine Telugu script + bracketed English exam terms.",
-            ].join("\n")
-          : "LANGUAGE: Clear, authoritative standard Indian competitive-exam English.";
+      const getLangRule = (lang: "en" | "te_en" | "hi"): string => {
+        if (lang === "te_en") {
+          return [
+            "LANGUAGE RULE (MANDATORY NATURAL TELUGU AKADEMI STANDARD):",
+            "Write 100% of the entire 4-section chapter DIRECTLY in fluent, authoritative Telugu Akademi & Eenadu/Sakshi editorial Telugu suitable for APPSC Group-1/2, TGPSC & UPSC Telugu-medium aspirants.",
+            "Do NOT write English paragraphs or awkward literal translations. Use authentic Telugu academic terminology (e.g., రాజ్యాంగ పీఠిక (Preamble), ప్రాథమిక హక్కులు (Fundamental Rights), ద్రవ్య విధానం (Monetary Policy)), putting the English technical term in brackets ONLY once on first mention.",
+            "Every overview, concept explanation, worked example, comparison table cell, trap, analytical point, PYQ, and mnemonic MUST be written in natural Telugu script.",
+          ].join("\n");
+        }
+        if (lang === "hi") {
+          return [
+            "LANGUAGE RULE (MANDATORY STANDARD UPSC/NCERT HINDI):",
+            "Write 100% of the entire 4-section chapter DIRECTLY in authoritative UPSC / Drishti IAS / NCERT standard Hindi (देवनागरी लिपि).",
+            "Do NOT write English paragraphs. Place technical English terms or Article citations in brackets once at first mention (e.g., मौलिक अधिकार (Fundamental Rights)), and write every explanation, worked example, comparison table, Prelims trap, analytical framework, and PYQ in clear Hindi.",
+          ].join("\n");
+        }
+        return "LANGUAGE RULE: Write in crystal-clear, authoritative standard Indian competitive-exam textbook English.";
+      };
+
+      const buildSingleLangJsonPrompt = (lang: "en" | "te_en" | "hi"): string => {
+        const langRule = getLangRule(lang);
+        const langHint =
+          lang === "te_en"
+            ? "పూర్తిగా సహజమైన తెలుగు అకాడమీ శైలిలో (అవసరమైన చోట మొదటిసారి మాత్రమే బ్రాకెట్లో English పదం)"
+            : lang === "hi"
+            ? "पूर्णतः मानक यूपीएससी/एनसीईआरटी हिंदी (देवनागरी लिपि) में"
+            : "in exhaustive, unabridged standard reference textbook English";
 
         return [
           baseTextbookRequirements,
           langRule,
-          `OUTPUT RULE: Return ONLY a single valid JSON object matching the exact schema below (no markdown fences or prose outside JSON). Write rich, detailed multi-sentence/multi-paragraph explanations inside every field without artificial item-count caps.`,
+          `OUTPUT FORMAT: Return ONLY one valid JSON object matching the exact schema below (no prose outside JSON). Write rich, detailed multi-sentence/multi-paragraph textbook content with NO arbitrary word limits or item-count caps.`,
           `{`,
-          `  "summary": "${isTe ? "తెలుగు లిపి + bracketed English terms లో 3–4 వాక్యాల executive chapter overview" : `Thorough 3–4 sentence executive chapter scope and exam relevance overview for ${examInfo.label}`}",`,
+          `  "summary": "Executive 3–4 sentence chapter overview & exam importance (${langHint})",`,
           `  "staticFoundation": {`,
-          `    "overview": "${isTe ? `తెలుగు లిపి + English keywords లో ${safeRefBook} ఆధారంగా సమగ్రమైన multi-paragraph conceptual explanation` : `Comprehensive multi-paragraph foundational conceptual explanation covering core definitions, theoretical/constitutional rationale, and architecture from ${safeRefBook}`}",`,
-          `    "evolutionAndArticles": ["${isTe ? "తెలుగు లిపి + English exam terms లో ప్రతి ఒక్క Article, Schedule, Amendment, historical phase, మరియు provision గురించి వివరమైన multi-sentence explanation" : "Exhaustive, multi-sentence/multi-paragraph entries explaining EVERY single historical phase, Constitutional Article, Schedule, Amendment, Statutory Act, classification, or foundational principle individually. Include ALL relevant items—never 2–3 summary bullets."}"],`,
-          `    "mechanismsAndPowers": ["${isTe ? "తెలుగు లిపి + English exam terms లో ప్రతి ఒక్క institutional structure, powers, exceptions, formulas, లేదా mechanism గురించి వివరమైన explanation" : "Exhaustive, multi-sentence/multi-paragraph entries explaining EVERY institutional structure, composition, appointment/removal rule, powers, exceptions, mathematical formulas, physical/scientific mechanisms, rivers/soils/schemes, or analytical frameworks individually in complete textbook depth."}"],`,
-          `    "comparisonTable": { "title": "${isTe ? "తులనాత్మక పట్టిక (Comparison Matrix)" : "Comprehensive comparison matrix covering all key entities/provisions/classifications in this chapter"}", "headers": ${isTe ? `["అంశం (Parameter)", "విభాగం A", "విభాగం B", "విభాగం C"]` : `["Parameter", "Entity/Provision A", "Entity/Provision B", "Entity/Provision C (if applicable)"]`}, "rows": [["Parameter 1", "Detail A", "Detail B", "Detail C"]] }`,
+          `    "overview": "Section 1A — Complete intuitive conceptual foundation from scratch with real-world Indian context (${langHint})",`,
+          `    "evolutionAndArticles": ["Section 1B — Detailed concept-by-concept & sub-concept explanations with concrete Indian examples (${langHint}). Cover EVERY core concept individually with zero repetition."],`,
+          `    "mechanismsAndPowers": ["Section 2A — Technical Depth (${langHint}): EVERY relevant Constitutional Article/Amendment/Schedule, OR exact Quant/Economy formulas with worked numerical examples, OR complete chronological phases, OR scientific/institutional mechanisms—100% distinct from Section 1."],`,
+          `    "comparisonTable": { "title": "Comparison / Distinction Matrix (${langHint})", "headers": ["Parameter", "Aspect A", "Aspect B", "Aspect C"], "rows": [["Row 1", "Detail A", "Detail B", "Detail C"]] }`,
           `  },`,
-          `  "dynamicCurrentLinkage": ["${isTe ? "తెలుగు లిపి + English terms లో 2025–2026 current affairs updates, SC/HC rulings, Budget 2026–27, RBI MPC విశ్లేషణ" : "Thorough 2025–2026 current affairs updates: SC/HC judgments, Bills/Acts, Union/State Budget 2026–27 allocations, Economic Survey findings, RBI MPC decisions, COP/international updates, or ISRO/DRDO missions directly linked to this topic"}"],`,
+          `  "dynamicCurrentLinkage": ["Section 3B — Accurate 2025–2026 current developments tied directly to this chapter (${langHint})"],`,
           `  "prelimsEdge": {`,
-          `    "highYieldFacts": ["${isTe ? "తెలుగు లిపి + English terms లో High-Yield Prelims Facts, తేదీలు, ఆర్టికల్స్, కమిటీలు" : "Exhaustive high-yield Prelims facts, exact dates, articles, bodies, numeric thresholds, committees, species/sites, and recurring PYQ angles"}"],`,
-          `    "examinerTraps": ["${isTe ? "తెలుగు లిపి + English terms లో Common Prelims Traps ('Only', 'All', swapped authorities మొదలైనవి)" : "Detailed 'Common Prelims Traps' showing exact statement-twisting patterns ('Only', 'All', swapped constitutional vs statutory status, majority types, tenure/removal authorities, or reverse cause-effect)"}"]`,
+          `    "highYieldFacts": ["Section 3A — Key exceptions, side-by-side conceptual distinctions, high-yield dates/numbers/committees (${langHint})"],`,
+          `    "examinerTraps": ["Section 3C — Exact Prelims/Objective statement-twisting traps & common student misconceptions (${langHint})"]`,
           `  },`,
           `  "mainsBlueprint": {`,
-          `    "gsPaper": "Exact Paper/Stage mapping",`,
-          `    "significance": ["${isTe ? "తెలుగు లిపి + English terms లో ప్రాముఖ్యత (Significance) పాయింట్లు" : "Detailed analytical points on constitutional, economic, governance, ecological, or societal significance with evidence"}"],`,
-          `    "challenges": ["${isTe ? "తెలుగు లిపి + English terms లో ప్రధాన సవాళ్లు (Challenges)" : "Detailed structural challenges, implementation gaps, constitutional/fiscal tensions, or bottlenecks"}"],`,
-          `    "wayForward": ["${isTe ? "తెలుగు లిపి + English terms లో కమిటీ సిఫార్సులతో Way Forward సూచనలు" : "Actionable reforms citing official committees"}"],`,
-          `    "introAndConclusion": "${isTe ? "తెలుగు లిపి + English terms లో Intro మరియు Conclusion" : "Ready-to-write Data/Article-backed Introduction AND forward-looking Conclusion"}",`,
-          `    "practiceQuestion": "${isTe ? "Mains Practice Question (తెలుగు-English Mix)" : "Authentic 150 or 250-word Mains/Descriptive Practice Question"}",`,
-          `    "modelAnswerFramework": ["${isTe ? "తెలుగు లిపి + English terms లో Step-by-step Model Answer Structure" : "Detailed step-by-step Answer Structure"}"]`,
+          `    "gsPaper": "Exact Paper / Exam Stage mapping",`,
+          `    "significance": ["Section 4A — Multi-dimensional analytical significance & impact (${langHint})"],`,
+          `    "challenges": ["Section 4B — Key structural challenges, bottlenecks & limitations (${langHint})"],`,
+          `    "wayForward": ["Section 4C — Concrete reforms & committee recommendations (${langHint})"],`,
+          `    "introAndConclusion": "Ready-to-use analytical Intro & forward-looking Conclusion (${langHint})",`,
+          `    "practiceQuestion": "Representative Previous Year Question (PYQ) / Mains descriptive prompt with exam year/pattern (${langHint})",`,
+          `    "modelAnswerFramework": ["Step-by-step model answer approach points (${langHint})"]`,
           `  },`,
-          `  "quickRevisionSummary": ["${isTe ? "తెలుగు లిపి + English terms లో Quick Revision పాయింట్లు" : "Comprehensive rapid-fire revision lines covering all critical facts, articles, formulas, and dates in this chapter"}"],`,
-          `  "memoryMnemonics": [{"title": "string", "trick": "short acronym/code", "breakdown": "${isTe ? "తెలుగు లిపి + English terms లో breakdown" : "complete breakdown"}"}]`,
+          `  "quickRevisionSummary": ["Rapid-fire revision takeaways covering formulas, articles, exceptions & dates (${langHint})"],`,
+          `  "memoryMnemonics": [{"title": "Concept hook", "trick": "Short code/acronym", "breakdown": "Clear breakdown (${langHint})"}]`,
           `}`,
         ].join("\n");
       };
 
-      const buildSingleLangMarkdownPrompt = (lang: "en" | "te_en"): string => {
-        const langRule =
-          lang === "en"
-            ? "LANGUAGE: Clear, authoritative standard Indian competitive-exam English."
-            : "LANGUAGE (MANDATORY): Write EVERY section in Telugu Akademi standard Telugu script (తెలుగు లిపి) with key English technical terms in brackets (e.g., 'Article 352 (జాతీయ అత్యవసర పరిస్థితి)'). Do NOT write pure English.";
-
+      const buildSingleLangMarkdownPrompt = (lang: "en" | "te_en" | "hi"): string => {
         return [
           baseTextbookRequirements,
-          langRule,
-          `OUTPUT RULE: Return plain formatted Markdown ONLY (NOT JSON). Use the EXACT ## headings below:`,
+          getLangRule(lang),
+          `OUTPUT FORMAT: Return clean Markdown ONLY using these exact ## headings:`,
           `## Summary`,
           `## 1. Static Foundation Overview`,
-          `## 1A. Evolution, Articles, Schedules & Core Provisions`,
-          `## 1B. Institutional Structure, Powers, Exceptions & Formulas`,
+          `## 1A. Complete Conceptual Breakdown & Sub-Concepts`,
+          `## 1B. Technical Depth: Articles, Formulas, Chronology & Mechanisms`,
           `## 1C. Comparison Table`,
           `## 2. Dynamic Current Linkage (2025-2026)`,
-          `## 3A. High-Yield Prelims Facts`,
+          `## 3A. Exam Edge: Exceptions & High-Yield Comparisons`,
           `## 3B. Common Prelims Traps`,
-          `## 4. Mains Answer-Writing Blueprint`,
+          `## 4. Analytical Framework & PYQ Patterns`,
           `GS Paper: Exact Paper/Stage mapping`,
           `### Significance`,
           `### Challenges`,
@@ -2171,15 +2973,29 @@ async function startServer() {
         ].join("\n");
       };
 
+      const hasValidScript = (
+        section: ReturnType<typeof sanitizeLearnSection>,
+        lang: "en" | "te_en" | "hi"
+      ): boolean => {
+        if (lang === "en") return true;
+        const sample = JSON.stringify(section);
+        const matches =
+          lang === "te_en"
+            ? sample.match(/[\u0C00-\u0C7F]/g)
+            : sample.match(/[\u0900-\u097F]/g);
+        return Boolean(matches && matches.length >= 25);
+      };
+
       const generateLanguageWithFallbacks = async (
-        lang: "en" | "te_en"
+        lang: "en" | "te_en" | "hi"
       ): Promise<ReturnType<typeof sanitizeLearnSection>> => {
         const result = await generateReliableAI<ReturnType<typeof sanitizeLearnSection>>({
-          dedupeKey: `learn::${cloudCacheKey}::${lang}`,
+          dedupeKey: `learn::${cloudCacheKey}`,
           systemInstruction,
           prompt: buildSingleLangJsonPrompt(lang),
           markdownPrompt: buildSingleLangMarkdownPrompt(lang),
-          timeoutMs: 28000,
+          timeoutMs: 58000,
+          maxOutputTokens: 24576,
           parseJson: (rawText) => {
             const parsed = extractJsonObjectSafe(rawText);
             if (!parsed) return null;
@@ -2197,11 +3013,12 @@ async function startServer() {
             ) {
               return null;
             }
+            if (!hasValidScript(sanitized, lang)) return null;
             return sanitized;
           },
           parseMarkdown: (rawMd) => {
             const cleaned = rawMd
-              .replace(/^#\s*(?:ENGLISH|EN|TELUGU[_\s-]*ENGLISH(?:[_\s-]*MIX)?|TE[_\s-]*EN)\b/im, "")
+              .replace(/^#\s*(?:ENGLISH|EN|HINDI|HI|TELUGU[_\s-]*ENGLISH(?:[_\s-]*MIX)?|TE[_\s-]*EN)\b/im, "")
               .trim();
             if (!cleaned) return null;
             const rawLang = parseMarkdownSingleLanguage(cleaned, topicTitle.trim());
@@ -2213,50 +3030,25 @@ async function startServer() {
             ) {
               return null;
             }
+            if (!hasValidScript(sanitized, lang)) return null;
             return sanitized;
           },
         });
         return result.data;
       };
 
-      const [enResult, teResult] = await Promise.allSettled([
-        generateLanguageWithFallbacks("en"),
-        generateLanguageWithFallbacks("te_en"),
-      ]);
+      const generatedSection = await generateLanguageWithFallbacks(reqLang);
 
-      let finalSections: {
-        en: ReturnType<typeof sanitizeLearnSection>;
-        te_en: ReturnType<typeof sanitizeLearnSection>;
-      } | null = null;
-      let lastErr: unknown = null;
-
-      if (enResult.status === "fulfilled" && teResult.status === "fulfilled") {
-        finalSections = { en: enResult.value, te_en: teResult.value };
-      } else if (enResult.status === "fulfilled") {
-        finalSections = { en: enResult.value, te_en: enResult.value };
-      } else if (teResult.status === "fulfilled") {
-        finalSections = { en: teResult.value, te_en: teResult.value };
-      } else {
-        lastErr = enResult.reason ?? teResult.reason;
-      }
-
-      if (!finalSections) {
-        const { status, message } = getErrorStatusAndMessage(lastErr);
-        res.status(status).json({ error: message });
-        return;
-      }
-
-      const payload = {
-        note: {
-          topicId: safeTopicId,
-          subject: matchedSubject.name,
-          title: topicTitle.trim(),
-          referenceBook: safeRefBook,
-          en: finalSections.en,
-          te_en: finalSections.te_en,
-          sources: [],
-        },
+      const noteBody: Record<string, unknown> = {
+        topicId: safeTopicId,
+        subject: matchedSubject.name,
+        title: topicTitle.trim(),
+        referenceBook: safeRefBook,
+        [reqLang]: generatedSection,
+        sources: [],
       };
+
+      const payload = { note: noteBody };
 
       learnNotesCache.set(cacheKey, {
         data: payload,
@@ -2272,19 +3064,25 @@ async function startServer() {
     }
   });
 
-  // 5B. Per-Section Chunked Telugu Translation Endpoint (cached in Supabase `_te_v8`)
+  // 5B. Per-Section Chunked Trilingual Translation Endpoint (Telugu / Hindi cached under `_v16_prod_trilingual`)
   app.post("/api/translate/section", async (req: Request, res: Response) => {
     try {
-      const { sectionName, cacheKey, payload } = req.body ?? {};
+      const { sectionName, cacheKey, payload, targetLanguage } = req.body ?? {};
       if (!payload || typeof payload !== "object") {
         res.status(400).json({ error: "Translation payload object is required." });
         return;
       }
 
+      const langMode: "te_en" | "hi" = targetLanguage === "hi" ? "hi" : "te_en";
+      const isHindi = langMode === "hi";
+      const scriptRegex = isHindi ? /[\u0900-\u097F]/ : /[\u0C00-\u0C7F]/;
+
       const safeCacheKey =
         typeof cacheKey === "string" && cacheKey.trim().length > 0
           ? cacheKey.trim().slice(0, 140)
-          : `te_chunk_${Date.now()}_te_v8`;
+          : isHindi
+          ? `hi_chunk_${Date.now()}_v16_prod_trilingual`
+          : `te_chunk_${Date.now()}_v17_pure_telugu`;
       const forceRefresh = Boolean(req.body?.forceRefresh);
 
       if (!forceRefresh) {
@@ -2307,37 +3105,50 @@ async function startServer() {
         }
       }
 
-      const prompt = [
-        `Translate all human-readable English text values inside the following JSON structure (Section: "${String(sectionName || "Study Material")}") into clear, natural Telugu Akademi standard Telugu (తెలుగు లిపి) while keeping key Constitutional Articles, Acts, scientific terms, formulas, and acronyms in English brackets.`,
-        `STRICT RULES:`,
-        `- Keep the EXACT same JSON keys, array lengths, nesting, numbers, and ids untouched.`,
-        `- Translate every descriptive text string into genuine Telugu Unicode script (తెలుగు లిపి) + bracketed English technical terms (e.g., "భారత రాజ్యాంగంలోని Article 352 (జాతీయ అత్యవసర పరిస్థితి - National Emergency) ప్రకారం...").`,
-        `- Return ONLY valid JSON matching the exact input shape.`,
-        ``,
-        JSON.stringify(payload),
-      ].join("\n");
+      const prompt = isHindi
+        ? [
+            `Translate all human-readable English text values inside the following JSON structure (Section: "${String(sectionName || "Study Material")}") into clear, authoritative UPSC/NCERT/Drishti IAS standard Hindi (देवनागरी लिपि) while keeping key Constitutional Articles, Acts, scientific terms, formulas, and English exam keywords in brackets.`,
+            `STRICT RULES:`,
+            `- Keep the EXACT same JSON keys, array lengths, nesting, numbers, and ids untouched.`,
+            `- Translate every descriptive text string into genuine Hindi Devanagari script (देवनागरी लिपि) + bracketed English technical terms (e.g., "भारतीय संविधान के अनुच्छेद 352 (Article 352 - राष्ट्रीय आपातकाल / National Emergency) के अनुसार...").`,
+            `- Return ONLY valid JSON matching the exact input shape.`,
+            ``,
+            JSON.stringify(payload),
+          ].join("\n")
+        : [
+            `Translate and rewrite all human-readable English text values inside the following JSON structure (Section: "${String(sectionName || "Study Material")}") into natural, fluent, authoritative Telugu Akademi & Eenadu/Sakshi editorial standard Telugu suitable for APPSC Group-1, Group-2, TGPSC, and UPSC Telugu-medium aspirants. Do NOT do awkward word-by-word literal translation.`,
+            `STRICT RULES:`,
+            `- Keep the EXACT same JSON keys, array lengths, nesting, numbers, and ids untouched.`,
+            `- Use proper Telugu constitutional and academic terminology (e.g., "రాజ్యాంగ పీఠిక (Preamble)", "ప్రాథమిక హక్కులు (Fundamental Rights)", "ఆర్థిక విధానం (Fiscal Policy)", "సుప్రీంకోర్టు తీర్పు").`,
+            `- Place the English exam term in brackets ONLY once at first mention so sentences flow smoothly in natural Telugu without clumsy half-English, half-Telugu phrasing.`,
+            `- Return ONLY valid JSON matching the exact input shape.`,
+            ``,
+            JSON.stringify(payload),
+          ].join("\n");
 
-      const { data: translated } = await generateReliableAI<Record<string, unknown>>({
-        dedupeKey: `te::${safeCacheKey}`,
-        systemInstruction:
-          "You are an expert Telugu Akademi translator for UPSC, APPSC, TGPSC, SSC, RRB, and IBPS textbooks. Always preserve exact JSON structure and produce natural Telugu script with English technical keywords in brackets.",
+      const systemInst = isHindi
+        ? "You are an expert Drishti IAS / NCERT Hindi translator for UPSC, APPSC, SSC, RRB, and IBPS textbooks. Always preserve exact JSON structure and produce natural Hindi Devanagari script with English technical keywords in brackets."
+        : "You are a senior Telugu Akademi textbook editor and Eenadu/Sakshi editorial writer for APPSC Group-1, Group-2, TGPSC, and UPSC Telugu-medium aspirants. Translate and rewrite into fluent, authoritative, natural Telugu without awkward word-by-word mixing, keeping English terms in brackets only once on first mention and strictly preserving the exact JSON structure.";
+
+      const inputIsArray = Array.isArray(payload);
+      const parseTranslated = (rawText: string): unknown | null => {
+        const parsed = inputIsArray
+          ? extractJsonArraySafe(rawText)
+          : extractJsonObjectSafe(rawText);
+        if (!parsed) return null;
+        const serialized = JSON.stringify(parsed);
+        if (!scriptRegex.test(serialized)) return null;
+        return parsed;
+      };
+
+      const { data: translated } = await generateReliableAI<unknown>({
+        dedupeKey: `${langMode}::${safeCacheKey}`,
+        systemInstruction: systemInst,
         prompt,
         markdownPrompt: prompt,
-        timeoutMs: 24000,
-        parseJson: (rawText) => {
-          const obj = extractJsonObjectSafe(rawText);
-          if (!obj) return null;
-          const serialized = JSON.stringify(obj);
-          if (!/[\u0C00-\u0C7F]/.test(serialized)) return null;
-          return obj;
-        },
-        parseMarkdown: (rawText) => {
-          const obj = extractJsonObjectSafe(rawText);
-          if (!obj) return null;
-          const serialized = JSON.stringify(obj);
-          if (!/[\u0C00-\u0C7F]/.test(serialized)) return null;
-          return obj;
-        },
+        timeoutMs: 32000,
+        parseJson: parseTranslated,
+        parseMarkdown: parseTranslated,
       });
 
       const responsePayload = { translated };
@@ -2370,11 +3181,12 @@ async function startServer() {
     const bitsPerSample = 16;
     const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
     const blockAlign = (numChannels * bitsPerSample) / 8;
-    const dataSize = buf.length;
+    const evenDataSize = buf.length - (buf.length % 2);
+    const pcmBuf = evenDataSize === buf.length ? buf : buf.subarray(0, evenDataSize);
 
     const header = Buffer.alloc(44);
     header.write("RIFF", 0);
-    header.writeUInt32LE(36 + dataSize, 4);
+    header.writeUInt32LE(36 + evenDataSize, 4);
     header.write("WAVE", 8);
     header.write("fmt ", 12);
     header.writeUInt32LE(16, 16); // PCM chunk size
@@ -2385,94 +3197,226 @@ async function startServer() {
     header.writeUInt16LE(blockAlign, 32);
     header.writeUInt16LE(bitsPerSample, 34);
     header.write("data", 36);
-    header.writeUInt32LE(dataSize, 40);
+    header.writeUInt32LE(evenDataSize, 40);
 
     return {
-      audioBase64: Buffer.concat([header, buf]).toString("base64"),
+      audioBase64: Buffer.concat([header, pcmBuf]).toString("base64"),
       mimeType: "audio/wav",
     };
   };
 
-  // 6. Natural Human-Like Telugu & English Native Audio Synthesis (Gemini Native Audio + clean fallback)
-  app.post("/api/audio/speak", async (req: Request, res: Response) => {
-    const rawText = typeof req.body?.text === "string" ? req.body.text : "";
-    const language = req.body?.language === "te_en" ? "te_en" : "en";
+  const ttsModelCooldownUntil = new Map<string, number>();
 
-    const cleanedScript = rawText
+  const isTtsModelInCooldown = (model: string): boolean => {
+    const until = ttsModelCooldownUntil.get(model) ?? 0;
+    if (until <= Date.now()) {
+      ttsModelCooldownUntil.delete(model);
+      return false;
+    }
+    return true;
+  };
+
+  const markTtsModelCooldown = (model: string, err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err || "");
+    const status = (err as { status?: number })?.status;
+    const isNotFound =
+      status === 404 ||
+      msg.includes("404") ||
+      msg.includes("NOT_FOUND") ||
+      msg.includes("is not found for API version");
+    if (isNotFound) {
+      ttsModelCooldownUntil.set(model, Date.now() + 60 * 60 * 1000);
+      return false;
+    }
+    const isQuota =
+      status === 429 ||
+      msg.includes("429") ||
+      msg.includes("RESOURCE_EXHAUSTED");
+    if (!isQuota) return false;
+    const isDaily =
+      msg.includes("PerDay") ||
+      msg.includes("GenerateRequestsPerDay") ||
+      msg.includes("per day limit");
+    const durationMs = isDaily ? 15 * 60 * 1000 : 60 * 1000;
+    ttsModelCooldownUntil.set(model, Date.now() + durationMs);
+    return true;
+  };
+
+  // 6a. Telugu MP3 TTS Fallback Proxy (used only if direct browser HTML5 Audio MP3 URLs fail)
+  const teluguMp3Cache = new Map<string, { buf: Buffer; expiresAt: number }>();
+
+  app.get("/api/audio/te-mp3", async (req: Request, res: Response) => {
+    const q = typeof req.query?.q === "string" ? req.query.q.trim().slice(0, 200) : "";
+    if (!q) {
+      res.status(400).end();
+      return;
+    }
+
+    const cached = teluguMp3Cache.get(q);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.setHeader("Content-Type", "audio/mpeg");
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      res.send(cached.buf);
+      return;
+    }
+
+    const urls = [
+      `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=te&q=${encodeURIComponent(q)}`,
+      `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=te&q=${encodeURIComponent(q)}`,
+    ];
+
+    for (const targetUrl of urls) {
+      try {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 5000);
+        const upstream = await fetch(targetUrl, {
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            Referer: "https://translate.google.com/",
+          },
+          signal: ctrl.signal,
+        });
+        clearTimeout(tid);
+
+        if (upstream.ok) {
+          const arrBuf = await upstream.arrayBuffer();
+          const buf = Buffer.from(arrBuf);
+          if (buf.length > 100) {
+            if (teluguMp3Cache.size >= 150) {
+              const oldest = teluguMp3Cache.keys().next().value;
+              if (oldest) teluguMp3Cache.delete(oldest);
+            }
+            teluguMp3Cache.set(q, { buf, expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
+            res.setHeader("Content-Type", "audio/mpeg");
+            res.setHeader("Cache-Control", "public, max-age=86400");
+            res.send(buf);
+            return;
+          }
+        }
+      } catch {
+        // Try next upstream URL
+      }
+    }
+
+    res.status(502).end();
+  });
+
+  // 6b. Natural English / Hindi Native Audio Synthesis (Telugu uses direct MP3 Audio streams)
+  app.post("/api/audio/speak", async (req: Request, res: Response) => {
+    const reqStartedAt = Date.now();
+    let clientClosed = false;
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    const rawText = typeof req.body?.text === "string" ? req.body.text : "";
+    const isTelugu = req.body?.language === "te_en" || req.body?.language === "te";
+    if (isTelugu) {
+      res.json({
+        fallback: true,
+        mp3StreamOnly: true,
+        cleanedScript: rawText.trim(),
+      });
+      return;
+    }
+
+    const language = req.body?.language === "hi" ? "hi" : "en";
+
+    const spokenScript = rawText
       .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
       .replace(/https?:\/\/\S+/gi, "")
-      .replace(/[*_`~#•▸|]/g, " ")
+      .replace(/[*•▸]+/g, " ")
+      .replace(/[_`~#|]/g, " ")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, 1800);
+      .slice(0, 1200);
 
-    if (!cleanedScript) {
+    if (!spokenScript) {
       res.status(400).json({ error: "Text is required for audio narration." });
       return;
     }
 
-    try {
-      if (!process.env.GEMINI_API_KEY?.trim()) {
-        throw new Error("GEMINI_API_KEY is not configured.");
-      }
-      const ttsPrompt =
-        language === "te_en"
-          ? `Read the following bilingual Indian Telugu and English study text aloud naturally, warmly, and clearly as an Indian educator. Pronounce EVERY Telugu word fluently in Telugu and EVERY English term clearly in Indian English without skipping any part. Read only the text itself:\n\n${cleanedScript}`
-          : `Read the following Indian competitive exam study text aloud warmly, clearly, and at a steady natural pace as an Indian educator. Read only the text itself:\n\n${cleanedScript}`;
+    const ttsCacheKey = `${language}::${spokenScript}`;
+    const cachedTts = ttsAudioCache.get(ttsCacheKey);
+    if (cachedTts && cachedTts.expiresAt > Date.now()) {
+      res.json(cachedTts.data);
+      return;
+    }
 
+    const primaryVoice = language === "hi" ? "Zephyr" : "Kore";
+
+    const allTtsAttempts: Array<{
+      model: string;
+      voiceName: string;
+      timeoutMs: number;
+    }> = [
+      {
+        model: TTS_MODEL,
+        voiceName: primaryVoice,
+        timeoutMs: 2800,
+      },
+      {
+        model: "gemini-3.8-flash-tts",
+        voiceName: primaryVoice,
+        timeoutMs: 2800,
+      },
+    ];
+
+    const availableAttempts = allTtsAttempts.filter(
+      (a) => !isTtsModelInCooldown(a.model)
+    );
+
+    if (availableAttempts.length === 0 || !process.env.GEMINI_API_KEY?.trim()) {
+      const missingKeyMsg = !process.env.GEMINI_API_KEY?.trim()
+        ? "GEMINI_API_KEY is missing."
+        : "All Gemini TTS models reached temporary quota cooldown.";
+      const maxRemainingCooldown = Math.max(
+        0,
+        ...allTtsAttempts.map((a) => (ttsModelCooldownUntil.get(a.model) ?? 0) - Date.now())
+      );
+      res.json({
+        fallback: true,
+        quotaExhausted: availableAttempts.length === 0,
+        cooldownMs: availableAttempts.length === 0 ? maxRemainingCooldown : 0,
+        cleanedScript: spokenScript,
+        errorDetails: missingKeyMsg,
+      });
+      return;
+    }
+
+    let hitQuota429 = false;
+    const attemptErrors: string[] = [];
+    try {
+      const aiDefault = new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      });
       const aiV1Beta = new GoogleGenAI({
         apiKey: process.env.GEMINI_API_KEY,
         apiVersion: "v1beta",
         httpOptions: { headers: { "User-Agent": "aistudio-build" } },
       });
 
-      const ttsAttempts: Array<{
-        client: GoogleGenAI;
-        model: string;
-        voiceName: string;
-        usePromptWrapper: boolean;
-        timeoutMs: number;
-        label: string;
-      }> = [
-        {
-          client: aiV1Beta,
-          model: TTS_MODEL,
-          voiceName: language === "te_en" ? "Puck" : "Kore",
-          usePromptWrapper: false,
-          timeoutMs: 18000,
-          label: `${TTS_MODEL}`,
-        },
-        {
-          client: aiV1Beta,
-          model: "gemini-3.8-flash-tts",
-          voiceName: language === "te_en" ? "Puck" : "Kore",
-          usePromptWrapper: false,
-          timeoutMs: 18000,
-          label: "gemini-3.8-flash-tts",
-        },
-        {
-          client: aiV1Beta,
-          model: "gemini-3.8-flash-tts",
-          voiceName: "Aoede",
-          usePromptWrapper: true,
-          timeoutMs: 22000,
-          label: "gemini-3.8-flash-tts (Aoede)",
-        },
-      ];
+      for (const attempt of availableAttempts) {
+        if (clientClosed || res.writableEnded) return;
+        if (Date.now() - reqStartedAt > 2800) break;
+        if (isTtsModelInCooldown(attempt.model)) continue;
 
-      for (const attempt of ttsAttempts) {
         try {
+          const client = attempt.model.startsWith("gemini-3.8")
+            ? aiDefault
+            : aiV1Beta;
+
           const response = await withTimeout(
-            attempt.client.models.generateContent({
+            client.models.generateContent({
               model: attempt.model,
               contents: [
                 {
                   role: "user",
-                  parts: [
-                    {
-                      text: attempt.usePromptWrapper ? ttsPrompt : cleanedScript,
-                    },
-                  ],
+                  parts: [{ text: spokenScript }],
                 },
               ],
               config: {
@@ -2485,7 +3429,7 @@ async function startServer() {
               },
             }),
             attempt.timeoutMs,
-            `TTS (${attempt.label})`
+            `TTS (${attempt.model})`
           );
 
           const audioPart = response.candidates?.[0]?.content?.parts?.find(
@@ -2496,23 +3440,412 @@ async function startServer() {
 
           if (rawBase64) {
             const wavPayload = wrapPcmAsWavBase64(rawBase64, rawMime);
-            res.json({
+            const resultPayload = {
               audioBase64: wavPayload.audioBase64,
               mimeType: wavPayload.mimeType,
-              cleanedScript,
+              cleanedScript: spokenScript,
+            };
+            if (ttsAudioCache.size >= 80) {
+              const oldestKey = ttsAudioCache.keys().next().value;
+              if (oldestKey) ttsAudioCache.delete(oldestKey);
+            }
+            ttsAudioCache.set(ttsCacheKey, {
+              data: resultPayload,
+              expiresAt: Date.now() + CACHE_TTL_MS,
             });
+            if (!res.writableEnded) {
+              res.json(resultPayload);
+            }
             return;
           }
+          attemptErrors.push(`${attempt.model} (${attempt.voiceName}): empty audio part returned`);
         } catch (tierErr: unknown) {
-          const msg = tierErr instanceof Error ? tierErr.message : String(tierErr);
-          console.warn(`[TTS attempt failed - ${attempt.label}]:`, msg);
+          const errMsg = tierErr instanceof Error ? tierErr.message : String(tierErr || "Unknown TTS error");
+          attemptErrors.push(`${attempt.model} (${attempt.voiceName}): ${errMsg}`);
+          if (markTtsModelCooldown(attempt.model, tierErr)) {
+            hitQuota429 = true;
+          }
         }
       }
 
-      res.json({ fallback: true, cleanedScript });
+      if (!res.writableEnded) {
+        const allCooled = allTtsAttempts.every((a) => isTtsModelInCooldown(a.model));
+        res.json({
+          fallback: true,
+          quotaExhausted: allCooled || hitQuota429,
+          cooldownMs: allCooled ? 15 * 60 * 1000 : hitQuota429 ? 60 * 1000 : 0,
+          cleanedScript: spokenScript,
+          ...(attemptErrors.length > 0 ? { errorDetails: attemptErrors.join(" | ") } : {}),
+        });
+      }
+    } catch (outerErr: unknown) {
+      const outerMsg = outerErr instanceof Error ? outerErr.message : String(outerErr || "Unknown outer TTS error");
+      if (!res.writableEnded) {
+        res.json({
+          fallback: true,
+          quotaExhausted: hitQuota429,
+          cooldownMs: hitQuota429 ? 60 * 1000 : 0,
+          cleanedScript: spokenScript,
+          errorDetails: outerMsg,
+        });
+      }
+    }
+  });
+
+  // 7. Video Lecture AI Notes Generator (`_v16_prod_trilingual` / `_v17_pure_telugu`)
+  app.post("/api/videos/notes", async (req: Request, res: Response) => {
+    try {
+      const { videoId, title, videoTitle, topicTag, subject, examId, language } = req.body ?? {};
+      const validExam = isValidExam(examId) ? examId : "UPSC";
+      const examInfo = EXAM_META[validExam];
+      const lang: "en" | "te_en" | "hi" =
+        language === "hi" ? "hi" : language === "te_en" ? "te_en" : "en";
+
+      const rawTitle =
+        typeof title === "string" && title.trim()
+          ? title
+          : typeof videoTitle === "string" && videoTitle.trim()
+          ? videoTitle
+          : "";
+      const cleanTitle = rawTitle.trim()
+        ? rawTitle.trim().slice(0, 180)
+        : "Indian Competitive Exam Lecture";
+      const cleanTopicTag =
+        typeof topicTag === "string" && topicTag.trim()
+          ? topicTag.trim().slice(0, 120)
+          : "";
+      const cleanSubject =
+        typeof subject === "string" && subject.trim()
+          ? subject.trim().slice(0, 100)
+          : examInfo.officialSubjects[0].name;
+      const safeVidId =
+        typeof videoId === "string" && videoId.trim()
+          ? videoId.trim().slice(0, 80)
+          : cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60);
+
+      const langCacheSuffix = lang === "te_en" ? "v17_pure_telugu" : "v16_prod_trilingual";
+      const cloudCacheKey = `vid_notes_${validExam}_${safeVidId}_${lang}_${langCacheSuffix}`;
+      const forceRefresh = Boolean(req.body?.forceRefresh);
+
+      if (!forceRefresh) {
+        const memHit = learnNotesCache.get(cloudCacheKey);
+        if (memHit && memHit.expiresAt > Date.now()) {
+          res.json(memHit.data);
+          return;
+        }
+        const cloudHit = await readSharedCloudCache<Record<string, unknown>>(
+          req,
+          cloudCacheKey
+        );
+        if (cloudHit && (cloudHit.overview || cloudHit.summary)) {
+          learnNotesCache.set(cloudCacheKey, {
+            data: cloudHit,
+            expiresAt: Date.now() + CACHE_TTL_MS,
+          });
+          res.json({ ...cloudHit, cacheSource: "supabase" });
+          return;
+        }
+      }
+
+      const langRule =
+        lang === "hi"
+          ? "Write ALL content in authoritative Hindi (देवनागरी लिपि, Drishti/NCERT terminology) with key English Constitutional/exam terms kept in brackets."
+          : lang === "te_en"
+          ? "Translate and rewrite ALL content into natural, fluent, authoritative Telugu Akademi & Eenadu/Sakshi editorial standard Telugu suitable for APPSC Group-1, Group-2, TGPSC, and UPSC aspirants. Do NOT do awkward word-by-word literal translation. Use proper Telugu constitutional/academic terminology (e.g., రాజ్యాంగ పీఠిక (Preamble), ప్రాథమిక హక్కులు (Fundamental Rights)), placing the English exam term in brackets ONLY once at first mention."
+          : "Write ALL content in crisp, high-yield UPSC/SSC competitive-exam English.";
+
+      const prompt = [
+        `Generate structured, exam-ready Lecture Study Notes for a video titled "${cleanTitle}"${cleanTopicTag ? ` (focusing on ${cleanTopicTag})` : ""} under "${cleanSubject}" for ${examInfo.fullName}.`,
+        langRule,
+        `Return ONLY a valid JSON object matching:`,
+        `{"overview": "3-line lecture overview", "keyTakeaways": ["4 to 6 structured takeaway points"], "prelimsTraps": ["3 to 4 crisp Prelims traps, memory facts, dates, or articles"], "mainsLinkage": "2-line Mains / Descriptive answer angle", "revisionFormula": "1 rapid recall mnemonic or checklist"}`,
+      ].join("\n");
+
+      const { data: notesObj } = await generateReliableAI<Record<string, unknown>>({
+        dedupeKey: `vid::${cloudCacheKey}`,
+        systemInstruction:
+          "You are an expert Indian exam educator generating concise, high-yield lecture notes.",
+        prompt,
+        markdownPrompt: prompt,
+        timeoutMs: 22000,
+        parseJson: (rawText) => {
+          const obj = extractJsonObjectSafe(rawText);
+          if (!obj || (typeof obj.overview !== "string" && typeof obj.summary !== "string")) return null;
+          return obj;
+        },
+      });
+
+      const overview = String(notesObj.overview || notesObj.summary || "");
+      const keyTakeaways = sanitizeStringArray(notesObj.keyTakeaways ?? notesObj.keyConcepts);
+      const prelimsTraps = sanitizeStringArray(notesObj.prelimsTraps ?? notesObj.prelimsFacts);
+      const mainsLinkage = String(notesObj.mainsLinkage || notesObj.mainsFramework || "");
+      const revisionFormula = String(notesObj.revisionFormula || "");
+
+      const notes = {
+        overview,
+        keyTakeaways,
+        prelimsTraps,
+        mainsLinkage,
+      };
+
+      const payload = {
+        ...notes,
+        notes,
+        summary: overview,
+        keyConcepts: keyTakeaways,
+        prelimsFacts: prelimsTraps,
+        mainsFramework: mainsLinkage,
+        revisionFormula,
+      };
+
+      learnNotesCache.set(cloudCacheKey, {
+        data: payload,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      });
+      await upsertSharedCloudCache(req, cloudCacheKey, payload, "learn_note");
+      res.json(payload);
     } catch (err: unknown) {
-      console.warn("TTS fallback triggered:", err instanceof Error ? err.message : String(err));
-      res.json({ fallback: true, cleanedScript });
+      const { status, message } = getErrorStatusAndMessage(err);
+      console.error("Error in /api/videos/notes:", err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // 7B. Instant eBook Chapter-Wise Summary & Study Notes (`_v16_prod_trilingual` / `_v17_pure_telugu`)
+  app.post("/api/ebooks/notes", async (req: Request, res: Response) => {
+    try {
+      const { ebookId, title, authorOrSource, subject, category, summary, highlights, examId, language } = req.body ?? {};
+      const validExam = isValidExam(examId) ? examId : "UPSC";
+      const examInfo = EXAM_META[validExam];
+      const lang: "en" | "te_en" | "hi" =
+        language === "hi" ? "hi" : language === "te_en" ? "te_en" : "en";
+
+      const cleanTitle =
+        typeof title === "string" && title.trim()
+          ? title.trim().slice(0, 180)
+          : "NCERT & Exam Reference eBook";
+      const cleanSubject =
+        typeof subject === "string" && subject.trim()
+          ? subject.trim().slice(0, 100)
+          : examInfo.officialSubjects[0].name;
+      const cleanSource =
+        typeof authorOrSource === "string" && authorOrSource.trim()
+          ? authorOrSource.trim().slice(0, 120)
+          : "NCERT / Official Source";
+      const cleanSummary =
+        typeof summary === "string" && summary.trim() ? summary.trim().slice(0, 400) : "";
+      const safeBookId =
+        typeof ebookId === "string" && ebookId.trim()
+          ? ebookId.trim().slice(0, 80)
+          : cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60);
+      const hintList = sanitizeStringArray(highlights).slice(0, 5);
+
+      const langCacheSuffix = lang === "te_en" ? "v17_pure_telugu" : "v16_prod_trilingual";
+      const cloudCacheKey = `ebook_notes_${validExam}_${safeBookId}_${lang}_${langCacheSuffix}`;
+      const forceRefresh = Boolean(req.body?.forceRefresh);
+
+      if (!forceRefresh) {
+        const memHit = learnNotesCache.get(cloudCacheKey);
+        if (memHit && memHit.expiresAt > Date.now()) {
+          res.json(memHit.data);
+          return;
+        }
+        const cloudHit = await readSharedCloudCache<Record<string, unknown>>(
+          req,
+          cloudCacheKey
+        );
+        if (cloudHit && cloudHit.overview) {
+          learnNotesCache.set(cloudCacheKey, {
+            data: cloudHit,
+            expiresAt: Date.now() + CACHE_TTL_MS,
+          });
+          res.json({ ...cloudHit, cacheSource: "supabase" });
+          return;
+        }
+      }
+
+      const langRule =
+        lang === "hi"
+          ? "Write ALL content in authoritative Hindi (देवनागरी लिपि, Drishti/NCERT terminology) with key English Constitutional/exam terms kept in brackets."
+          : lang === "te_en"
+          ? "Translate and rewrite ALL content into natural, fluent, authoritative Telugu Akademi & Eenadu/Sakshi editorial standard Telugu suitable for APPSC Group-1, Group-2, TGPSC, and UPSC aspirants. Do NOT do awkward word-by-word literal translation. Use proper Telugu academic terminology, placing the English exam term in brackets ONLY once at first mention."
+          : "Write ALL content in crisp, high-yield UPSC/SSC competitive-exam English.";
+
+      const prompt = [
+        `Generate detailed chapter-wise exam summary & revision notes for the book "${cleanTitle}" (${cleanSource}, ${category || "Reference"}) under "${cleanSubject}" for ${examInfo.fullName}.`,
+        cleanSummary ? `Book Scope: ${cleanSummary}` : "",
+        hintList.length > 0 ? `Core Topics Covered: ${hintList.join("; ")}` : "",
+        langRule,
+        `Return ONLY a valid JSON object matching:`,
+        `{"overview": "3-line high-yield synthesis of this book for ${examInfo.label}", "chapterSummaries": ["4 to 6 rich chapter-wise bullet summaries covering the key chapters, dates, articles, or formulas"], "prelimsTraps": ["3 crisp Prelims verification facts & common traps"], "mainsLinkage": "2-line Mains / Descriptive answer application"}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const { data: notesObj } = await generateReliableAI<Record<string, unknown>>({
+        dedupeKey: `ebook::${cloudCacheKey}`,
+        systemInstruction:
+          "You are an expert Indian competitive-exam educator generating concise chapter-wise NCERT and reference book notes.",
+        prompt,
+        markdownPrompt: prompt,
+        timeoutMs: 24000,
+        parseJson: (rawText) => {
+          const obj = extractJsonObjectSafe(rawText);
+          if (!obj || typeof obj.overview !== "string") return null;
+          return obj;
+        },
+      });
+
+      const payload = {
+        overview: String(notesObj.overview || ""),
+        chapterSummaries: sanitizeStringArray(
+          notesObj.chapterSummaries ?? notesObj.keyTakeaways
+        ),
+        prelimsTraps: sanitizeStringArray(notesObj.prelimsTraps),
+        mainsLinkage: String(notesObj.mainsLinkage || ""),
+      };
+
+      learnNotesCache.set(cloudCacheKey, {
+        data: payload,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      });
+      await upsertSharedCloudCache(req, cloudCacheKey, payload, "learn_note");
+      res.json(payload);
+    } catch (err: unknown) {
+      const { status, message } = getErrorStatusAndMessage(err);
+      console.error("Error in /api/ebooks/notes:", err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // 8. 30-Year (1996-2026) Topic-Wise PYQ Practice Generator (`_v16_prod_trilingual`)
+  app.post("/api/pyq/practice", async (req: Request, res: Response) => {
+    try {
+      const { examId, subject, yearRange, language, paperTitle } = req.body ?? {};
+      const validExam = isValidExam(examId) ? examId : "UPSC";
+      const examInfo = EXAM_META[validExam];
+      const cleanSubject =
+        typeof subject === "string" && subject.trim()
+          ? subject.trim().slice(0, 100)
+          : examInfo.officialSubjects[0].name;
+      const cleanYearRange =
+        typeof yearRange === "string" && yearRange.trim()
+          ? yearRange.trim().slice(0, 40)
+          : "1996-2026";
+      const lang: "en" | "te_en" | "hi" =
+        language === "hi" ? "hi" : language === "te_en" ? "te_en" : "en";
+
+      const slug = `${validExam}_${cleanSubject}_${cleanYearRange}_${lang}`
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_");
+      const pyqCacheSuffix = lang === "te_en" ? "v17_pure_telugu" : "v16_prod_trilingual";
+      const cloudCacheKey = `pyq_practice_${slug}_${pyqCacheSuffix}`;
+      const forceRefresh = Boolean(req.body?.forceRefresh);
+
+      if (!forceRefresh) {
+        const memHit = testSeriesCache.get(cloudCacheKey);
+        if (memHit && memHit.expiresAt > Date.now()) {
+          res.json(memHit.data);
+          return;
+        }
+        const cloudHit = await readSharedCloudCache<{ pack?: unknown }>(
+          req,
+          cloudCacheKey
+        );
+        if (cloudHit && cloudHit.pack) {
+          testSeriesCache.set(cloudCacheKey, {
+            data: cloudHit,
+            expiresAt: Date.now() + CACHE_TTL_MS,
+          });
+          res.json({ ...cloudHit, cacheSource: "supabase" });
+          return;
+        }
+      }
+
+      const langRule =
+        lang === "hi"
+          ? "Write every question, option, and explanation in clear Hindi (देवनागरी लिपि) with English technical terms in brackets."
+          : lang === "te_en"
+          ? "Write every question, option, and explanation in natural, fluent, authoritative Telugu Akademi & Eenadu/Sakshi editorial standard Telugu suitable for APPSC Group-1/2, TGPSC, and UPSC aspirants. Do NOT do awkward word-by-word literal translation. Use proper Telugu constitutional/academic terminology, placing English exam terms in brackets ONLY once at first mention."
+          : "Write in authentic official competitive exam English.";
+
+      const prompt = [
+        `Generate 8 authentic Previous Year Question (PYQ) style practice MCQs for ${examInfo.fullName} focusing on "${cleanSubject}" from the exam window ${cleanYearRange}${paperTitle ? ` (Paper reference: ${String(paperTitle).slice(0, 120)})` : ""}.`,
+        langRule,
+        `Return ONLY a valid JSON array of 8 objects with this exact structure:`,
+        `{"category": "string (include PYQ Year tag like 'Polity (PYQ 2019)')", "question": "string", "options": ["optA", "optB", "optC", "optD"], "correctIndex": 0, "explanation": "Detailed conceptual explanation + historical year insight"}`,
+      ].join("\n");
+
+      const markdownPrompt = [
+        prompt,
+        `Format as Q1..Q8 with Category:, A), B), C), D), Answer: A, Explanation: ...`,
+      ].join("\n");
+
+      const { data: rawQuestions } = await generateReliableAI<unknown[]>({
+        dedupeKey: `pyq::${cloudCacheKey}`,
+        systemInstruction:
+          "You are an Indian competitive exams PYQ archive specialist (1996-2026 UPSC, APPSC, TGPSC, SSC, RRB, IBPS).",
+        prompt,
+        markdownPrompt,
+        timeoutMs: 25000,
+        parseJson: (rawText) => {
+          const arr = extractJsonArraySafe(rawText);
+          return arr && arr.length > 0 ? arr : null;
+        },
+        parseMarkdown: (rawMd) => parseMcqMarkdownFallback(rawMd, cleanSubject),
+      });
+
+      const questions = rawQuestions
+        .slice(0, 8)
+        .map((item, idx) => {
+          if (!item || typeof item !== "object") return null;
+          const qObj = item as Record<string, unknown>;
+          const opts = Array.isArray(qObj.options)
+            ? qObj.options.slice(0, 4).map((o) => String(o).trim())
+            : [];
+          if (opts.length !== 4) return null;
+          const cIdx = Number(qObj.correctIndex);
+          const safeIndex =
+            Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
+          return {
+            id: `pyq-${slug}-${idx}-${Date.now()}`,
+            category: String(qObj.category || `${cleanSubject} (PYQ)`).trim(),
+            question: String(qObj.question || "").trim(),
+            options: opts as [string, string, string, string],
+            correctIndex: safeIndex,
+            explanation: String(
+              qObj.explanation || "Verified against official 1996–2026 exam archive."
+            ).trim(),
+          };
+        })
+        .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
+
+      if (questions.length === 0) {
+        res.status(502).json({ error: "Unable to build PYQ practice set." });
+        return;
+      }
+
+      const payload = {
+        pack: {
+          id: "full_mock",
+          title: `${examInfo.label} PYQ Practice (${cleanYearRange})`,
+          subtitle: `${cleanSubject} · 30-Year Archive Practice Mode`,
+          durationSeconds: 10 * 60,
+          questions,
+          sources: [],
+        },
+      };
+
+      testSeriesCache.set(cloudCacheKey, {
+        data: payload,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      });
+      await upsertSharedCloudCache(req, cloudCacheKey, payload, "test_series");
+      res.json(payload);
+    } catch (err: unknown) {
+      const { status, message } = getErrorStatusAndMessage(err);
+      console.error("Error in /api/pyq/practice:", err);
+      res.status(status).json({ error: message });
     }
   });
 

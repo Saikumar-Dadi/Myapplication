@@ -551,3 +551,39 @@ export async function writeSharedCacheToSupabase(
   }
 }
 
+export async function loadCustomResourceList<T>(
+  client: SupabaseClient | null,
+  resourceKey: 'ebooks_custom_v16' | 'videos_custom_v16' | 'pyqs_custom_v16'
+): Promise<T[]> {
+  try {
+    const rawLocal = window.localStorage.getItem(`sankalp_${resourceKey}`);
+    const localList = rawLocal ? (JSON.parse(rawLocal) as T[]) : [];
+    if (!client) return Array.isArray(localList) ? localList : [];
+
+    const cloudList = await readSharedCacheFromSupabase<T[]>(client, resourceKey);
+    if (Array.isArray(cloudList) && cloudList.length > 0) {
+      window.localStorage.setItem(`sankalp_${resourceKey}`, JSON.stringify(cloudList));
+      return cloudList;
+    }
+    return Array.isArray(localList) ? localList : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveCustomResourceList<T>(
+  client: SupabaseClient | null,
+  resourceKey: 'ebooks_custom_v16' | 'videos_custom_v16' | 'pyqs_custom_v16',
+  items: T[]
+): Promise<void> {
+  try {
+    window.localStorage.setItem(`sankalp_${resourceKey}`, JSON.stringify(items));
+    if (client) {
+      await writeSharedCacheToSupabase(client, resourceKey, items, 'custom_resource');
+    }
+  } catch {
+    // Non-fatal localStorage/cloud error
+  }
+}
+
+

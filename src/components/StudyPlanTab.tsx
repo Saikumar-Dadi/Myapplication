@@ -13,12 +13,12 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { EXAM_CONFIGS, diffDaysISO, getOfficialSubjectSpec } from '../data/exams';
-import { ExamId, NoteLanguage, PriorityBadge, StudyDay } from '../types';
+import { ExamId, NoteLanguage, PriorityBadge, StudyDay, StudyTask } from '../types';
 import { formatCacheTimestamp } from '../utils/cache';
 import {
-  hasGenuineTeluguScript,
+  hasTargetLanguageScript,
   PROD_CACHE_VERSION,
-  translateSectionToTelugu,
+  translateSectionToLanguage,
 } from '../utils/geminiService';
 
 interface StudyPlanTabProps {
@@ -42,7 +42,7 @@ interface StudyPlanTabProps {
     rebalancedTaskCount: number;
     missedDaysCleared: number;
   };
-  onOpenNote: (noteId: string) => void;
+  onOpenNote: (task: StudyTask) => void;
   isProMember: boolean;
   onOpenUpgradeModal: () => void;
 }
@@ -91,8 +91,8 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
   onOpenUpgradeModal,
 }) => {
   const [rebalanceBanner, setRebalanceBanner] = useState<string | null>(null);
-  const [teTasksByDay, setTeTasksByDay] = useState<
-    Record<number, Array<{ topicTitle: string; focusDetail?: string }>>
+  const [translatedTasksByKey, setTranslatedTasksByKey] = useState<
+    Record<string, Array<{ topicTitle: string; focusDetail?: string }>>
   >({});
   const [isTranslatingPlan, setIsTranslatingPlan] = useState<boolean>(false);
 
@@ -102,19 +102,20 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
   );
 
   useEffect(() => {
-    setTeTasksByDay({});
+    setTranslatedTasksByKey({});
   }, [selectedExam, examDateISO, dailyHours, planTimestamp]);
 
   useEffect(() => {
-    if (language !== 'te_en' || safeSchedule.length === 0) return;
+    if ((language !== 'te_en' && language !== 'hi') || safeSchedule.length === 0) return;
     let cancelled = false;
 
     const visibleDays = safeSchedule.slice(0, isProMember ? 12 : 2);
     const untranslated = visibleDays.filter((d) => {
       const tasks = Array.isArray(d?.tasks) ? d.tasks : [];
-      if (tasks.length === 0 || teTasksByDay[d.dayNumber]) return false;
+      const memKey = `${language}::${d.dayNumber}`;
+      if (tasks.length === 0 || translatedTasksByKey[memKey]) return false;
       const sample = tasks.map((t) => `${t.topicTitle} ${t.focusDetail || ''}`).join(' ');
-      return !hasGenuineTeluguScript(sample);
+      return !hasTargetLanguageScript(sample, language);
     });
 
     if (untranslated.length === 0) return;
@@ -122,38 +123,47 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
     setIsTranslatingPlan(true);
     const run = async () => {
       try {
-        const chunkPayload = {
-          days: untranslated.map((d) => ({
-            dayNumber: d.dayNumber,
-            tasks: (Array.isArray(d.tasks) ? d.tasks : []).map((t) => ({
-              topicTitle: t.topicTitle,
-              focusDetail: t.focusDetail || '',
-            })),
-          })),
-        };
-        const keySignature = `${selectedExam}_${examDateISO}_${dailyHours.toFixed(1)}_${untranslated.map((d) => d.dayNumber).join('_')}_${PROD_CACHE_VERSION}`;
-        const translated = await translateSectionToTelugu({
-          cacheKey: `plan_${keySignature}`,
-          sectionName: 'Adaptive Study Plan Tasks',
-          payload: chunkPayload,
-          accessToken,
-        });
+        const dayBatches: Array<typeof untranslated> = [];
+        for (let i = 0; i < untranslated.length; i += 3) {
+          dayBatches.push(untranslated.slice(i, i + 3));
+        }
 
-        if (cancelled) return;
-        const translatedDays = Array.isArray(translated?.days) ? translated.days : [];
-        if (translatedDays.length > 0) {
-          setTeTasksByDay((prev) => {
-            const next = { ...prev };
-            translatedDays.forEach((td) => {
-              if (td && typeof td.dayNumber === 'number' && Array.isArray(td.tasks)) {
-                next[td.dayNumber] = td.tasks;
-              }
-            });
-            return next;
+        for (const batch of dayBatches) {
+          if (cancelled) return;
+          const chunkPayload = {
+            days: batch.map((d) => ({
+              dayNumber: d.dayNumber,
+              tasks: (Array.isArray(d.tasks) ? d.tasks : []).map((t) => ({
+                topicTitle: t.topicTitle,
+                focusDetail: t.focusDetail || '',
+              })),
+            })),
+          };
+          const keySignature = `${selectedExam}_${examDateISO}_${dailyHours.toFixed(1)}_${batch.map((d) => d.dayNumber).join('_')}_${PROD_CACHE_VERSION}`;
+          const translated = await translateSectionToLanguage<typeof chunkPayload>({
+            cacheKey: `plan_${keySignature}`,
+            sectionName: 'Adaptive Study Plan Tasks',
+            payload: chunkPayload,
+            targetLanguage: language,
+            accessToken,
           });
+
+          if (cancelled) return;
+          const translatedDays = Array.isArray(translated?.days) ? translated.days : [];
+          if (translatedDays.length > 0 && hasTargetLanguageScript(JSON.stringify(translatedDays), language)) {
+            setTranslatedTasksByKey((prev) => {
+              const next = { ...prev };
+              translatedDays.forEach((td) => {
+                if (td && typeof td.dayNumber === 'number' && Array.isArray(td.tasks)) {
+                  next[`${language}::${td.dayNumber}`] = td.tasks;
+                }
+              });
+              return next;
+            });
+          }
         }
       } catch (err) {
-        console.error('[StudyPlanTab] Silent Telugu translation skip:', err);
+        console.error('[StudyPlanTab] Silent trilingual translation skip:', err);
       } finally {
         if (!cancelled) setIsTranslatingPlan(false);
       }
@@ -163,7 +173,7 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [language, safeSchedule, isProMember, selectedExam, examDateISO, dailyHours, accessToken, teTasksByDay]);
+  }, [language, safeSchedule, isProMember, selectedExam, examDateISO, dailyHours, accessToken, translatedTasksByKey]);
 
   const examList = Object.values(EXAM_CONFIGS);
   const currentConfig = EXAM_CONFIGS[selectedExam];
@@ -253,6 +263,17 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
                 >
                   <Languages className="w-3 h-3" aria-hidden="true" />
                   <span>తెలుగు</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeLanguage('hi')}
+                  className={`min-h-[32px] px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                    language === 'hi'
+                      ? 'bg-amber-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  हिंदी
                 </button>
               </div>
               <div className="text-right">
@@ -547,7 +568,9 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
             {isGenerating
               ? `Building ${currentConfig.label} weighted syllabus...`
               : isTranslatingPlan && language === 'te_en'
-              ? 'Translating plan to Telugu...'
+              ? 'Translating plan to తెలుగు...'
+              : isTranslatingPlan && language === 'hi'
+              ? 'Translating plan to हिंदी...'
               : `${safeSchedule.length} planned days · ${dailyHours.toFixed(1)} hrs target/day`}
           </div>
         </div>
@@ -600,7 +623,9 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
             {safeSchedule.map((day) => {
               const dayTasks = Array.isArray(day?.tasks) ? day.tasks : [];
               const translatedDayTasks =
-                language === 'te_en' ? teTasksByDay[day.dayNumber] : undefined;
+                language === 'te_en' || language === 'hi'
+                  ? translatedTasksByKey[`${language}::${day.dayNumber}`]
+                  : undefined;
               const isCompleted = day.status === 'completed';
               const isMissed = day.status === 'missed';
               const isDayLocked = !isProMember && day.dayNumber >= 3;
@@ -756,16 +781,14 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
                             <span className="text-xs font-mono text-slate-500 tabular-nums">
                               {task.hours > 0 ? `${task.hours.toFixed(1)}h` : 'Shifted'}
                             </span>
-                            {task.noteId && task.hours > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => onOpenNote(task.noteId!)}
-                                className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-blue-50 text-xs font-semibold text-blue-700 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
-                              >
-                                <span>Notes</span>
-                                <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => onOpenNote(task)}
+                              className="min-h-[36px] px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-blue-50 text-xs font-semibold text-blue-700 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                            >
+                              <span>Notes</span>
+                              <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
                           </div>
                         </li>
                       );

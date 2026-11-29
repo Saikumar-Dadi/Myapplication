@@ -4,9 +4,11 @@ import {
   GroundingSource,
 } from '../types';
 
-export const FALLBACK_CA_BY_SUBJECT: Record<
-  CurrentAffairsSubject,
-  { items: CurrentAffairsItem[]; sources: GroundingSource[] }
+export const FALLBACK_CA_BY_SUBJECT: Partial<
+  Record<
+    CurrentAffairsSubject,
+    { items: CurrentAffairsItem[]; sources: GroundingSource[] }
+  >
 > = {
   'Polity & Governance': {
     items: [

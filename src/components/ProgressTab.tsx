@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   AlertCircle,
   Award,
-  BookCheck,
   CalendarCheck2,
   CheckCircle2,
   Crown,
@@ -25,6 +24,7 @@ import {
   grantProAccessToUserByEmail,
 } from '../lib/supabase';
 import { DailyActivity, ExamId, StudyDay, TestAttemptResult } from '../types';
+import { CircularProgressRing } from './CircularProgressRing';
 
 interface ProgressTabProps {
   selectedExam: ExamId;
@@ -423,8 +423,9 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
         <div className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 flex flex-col justify-between gap-5">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <div className="text-xs font-semibold text-slate-500">
-                Daily Study Streak
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500">
+                <Flame className="w-3.5 h-3.5 text-amber-600" aria-hidden="true" />
+                <span>Daily Study Streak</span>
               </div>
               <div className="flex items-baseline gap-2 mt-1">
                 <span className="text-4xl font-bold text-slate-900 font-mono tabular-nums">
@@ -439,9 +440,20 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
               </div>
             </div>
 
-            <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
-              <Flame className="w-6 h-6 text-amber-600" aria-hidden="true" />
-            </div>
+            <CircularProgressRing
+              percent={Math.round(
+                (weeklyActivity.filter((d) => d.active).length /
+                  Math.max(1, weeklyActivity.length)) *
+                  100
+              )}
+              size={64}
+              strokeWidth={5.5}
+              trackClassName="text-amber-100"
+              progressClassName="text-amber-500"
+              centerLabel={`${weeklyActivity.filter((d) => d.active).length}/7d`}
+              centerClassName="text-[11px] font-bold text-slate-900 font-mono tabular-nums"
+              ariaLabel="Weekly study check-in progress"
+            />
           </div>
 
           {/* 7-Day Activity Strip */}
@@ -502,9 +514,16 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
                   {overallDone} of {overallTotal} study modules & exam notes completed
                 </p>
               </div>
-              <div className="w-12 h-12 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-center shrink-0">
-                <BookCheck className="w-6 h-6 text-blue-700" aria-hidden="true" />
-              </div>
+              <CircularProgressRing
+                percent={overallPercent}
+                size={72}
+                strokeWidth={6}
+                trackClassName="text-slate-100"
+                progressClassName="text-blue-700"
+                centerLabel={`${overallPercent}%`}
+                centerClassName="text-xs font-bold text-slate-900 font-mono tabular-nums"
+                ariaLabel={`${overallPercent}% syllabus covered`}
+              />
             </div>
 
             {/* Primary Syllabus Completion Progress Bar */}
@@ -546,8 +565,21 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
             </div>
             <div>
               <div className="text-xs text-slate-500">Avg Accuracy</div>
-              <div className="text-lg font-bold text-slate-900 font-mono tabular-nums mt-0.5">
-                {testResults.length > 0 ? `${avgAccuracy}%` : '—'}
+              <div className="flex items-center gap-2 mt-0.5">
+                {testResults.length > 0 && (
+                  <CircularProgressRing
+                    percent={avgAccuracy}
+                    size={28}
+                    strokeWidth={3.5}
+                    trackClassName="text-slate-200"
+                    progressClassName={
+                      avgAccuracy >= 70 ? 'text-emerald-600' : 'text-blue-700'
+                    }
+                  />
+                )}
+                <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+                  {testResults.length > 0 ? `${avgAccuracy}%` : '—'}
+                </span>
               </div>
             </div>
           </div>
@@ -570,9 +602,9 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
           {subjectStats.map((item) => (
             <div
               key={item.subject}
-              className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2"
+              className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5"
             >
-              <div className="flex items-start justify-between gap-2 text-xs">
+              <div className="flex items-center justify-between gap-3 text-xs">
                 <div className="min-w-0 space-y-1">
                   <div className="font-semibold text-slate-900 truncate">
                     {item.subject}
@@ -594,11 +626,24 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
                     </span>
                   </div>
                 </div>
-                <span className="font-mono text-slate-600 tabular-nums shrink-0 pt-0.5">
-                  {item.completedItems}/{item.totalItems} · {item.percent}%
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono text-slate-600 tabular-nums">
+                    {item.completedItems}/{item.totalItems}
+                  </span>
+                  <CircularProgressRing
+                    percent={item.percent}
+                    size={38}
+                    strokeWidth={3.5}
+                    trackClassName="text-slate-200"
+                    progressClassName={
+                      item.percent >= 70 ? 'text-emerald-600' : 'text-blue-700'
+                    }
+                    centerLabel={`${item.percent}%`}
+                    centerClassName="text-[10px] font-bold text-slate-800 font-mono tabular-nums"
+                  />
+                </div>
               </div>
-              <div className="h-2.5 rounded-full bg-slate-200 overflow-hidden">
+              <div className="h-2 rounded-full bg-slate-200 overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all duration-300 ${
                     item.percent >= 70 ? 'bg-emerald-600' : 'bg-blue-700'

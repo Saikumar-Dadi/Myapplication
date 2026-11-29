@@ -28,33 +28,58 @@ export interface OfficialSubjectSpec {
 }
 
 export type CurrentAffairsSubject =
+  | 'All Subjects'
   | 'Polity & Governance'
   | 'Economy & Banking'
+  | 'Environment & Ecology'
   | 'Science & Tech'
-  | 'Environment & Geography'
-  | 'International Relations';
+  | 'International Relations'
+  | 'AP/TS State Affairs'
+  | 'Environment & Geography';
+
+export type MonthlyCompilationSubject =
+  | 'Polity & Governance'
+  | 'Economy & Banking'
+  | 'Environment & Ecology'
+  | 'Science & Tech'
+  | 'International Relations'
+  | 'AP/TS State Affairs';
+
+export type AnyCurrentAffairsSubject =
+  | CurrentAffairsSubject
+  | MonthlyCompilationSubject;
 
 export interface CurrentAffairsItem {
   id: string;
   headline: string;
+  headlineTeEn?: string;
+  headlineHi?: string;
   date: string;
+  subject?: string;
   sourceName?: string;
   sourceUrl?: string;
   sourceTitle?: string;
   staticSyllabusLink: string;
+  staticSyllabusLinkTeEn?: string;
+  staticSyllabusLinkHi?: string;
   coreEventEn: string[];
   coreEventTeEn: string[];
+  coreEventHi?: string[];
   prelimsFactSheetEn: string[];
   prelimsFactSheetTeEn: string[];
+  prelimsFactSheetHi?: string[];
   prelimsTrapsEn?: string[];
   prelimsTrapsTeEn?: string[];
+  prelimsTrapsHi?: string[];
   examTakeawayEn: string;
   examTakeawayTeEn: string;
+  examTakeawayHi?: string;
   mainsPointsEn?: string[];
   mainsPointsTeEn?: string[];
+  mainsPointsHi?: string[];
 }
 
-export type NoteLanguage = 'en' | 'te_en';
+export type NoteLanguage = 'en' | 'te_en' | 'hi';
 
 export type DayStatus = 'completed' | 'missed' | 'pending';
 
@@ -81,6 +106,15 @@ export interface StudyTask {
   weightagePercent?: number;
   priorityTier?: WeightageTier;
   priorityBadge?: PriorityBadge;
+}
+
+export interface PlanTopicNoteRequest {
+  requestId: number;
+  examId: ExamId;
+  subject: string;
+  title: string;
+  description?: string;
+  noteId?: string;
 }
 
 export interface StudyDay {
@@ -154,6 +188,7 @@ export interface DeepStudyNote {
   referenceBook: string;
   en: DeepStudyNoteSections;
   te_en: DeepStudyNoteSections;
+  hi?: DeepStudyNoteSections;
   sources?: GroundingSource[];
 }
 
@@ -170,6 +205,7 @@ export interface StudyNoteTopic {
   highYieldTag: string;
   en: ExamNoteContent;
   te_en: ExamNoteContent;
+  hi?: ExamNoteContent;
 }
 
 export interface GroundingSource {
@@ -224,3 +260,84 @@ export interface DailyActivity {
   active: boolean;
   minutesStudied: number;
 }
+
+export type EbookCategory =
+  | 'NCERT Compilation'
+  | 'Standard Reference'
+  | 'Monthly Magazine'
+  | 'State Special'
+  | 'Quant & Practice';
+
+export interface NcertChapterEntry {
+  number: string;
+  title: string;
+  pdfUrl: string;
+  pdfUrlHi?: string;
+}
+
+export interface EbookItem {
+  id: string;
+  title: string;
+  authorOrSource: string;
+  category: EbookCategory;
+  subject: string;
+  classLevel?: string;
+  bookCode?: string;
+  zipUrl?: string;
+  zipUrlHi?: string;
+  chapters?: NcertChapterEntry[];
+  exams: ExamId[];
+  pages: number;
+  editionYear: string;
+  pdfUrl: string;
+  pdfUrlHi?: string;
+  summary: string;
+  highlights: string[];
+  uploadedByOwner?: boolean;
+}
+
+export interface VideoLectureItem {
+  id: string;
+  title: string;
+  channelName: string;
+  examId: ExamId;
+  subject: string;
+  topicTag: string;
+  durationLabel: string;
+  youtubeUrl: string;
+  youtubeId?: string;
+  playlistQuery?: string;
+  languageTag: 'EN' | 'Bilingual' | 'HI' | 'TE';
+  uploadedByOwner?: boolean;
+}
+
+export interface PyqPaperItem {
+  id: string;
+  title: string;
+  examId: ExamId;
+  year: number;
+  stage: 'Prelims' | 'Mains' | 'Tier I' | 'Tier II' | 'CBT-1' | 'CBT-2';
+  subject: string;
+  totalQuestions: number;
+  officialPdfUrl?: string;
+  uploadedByOwner?: boolean;
+}
+
+export type QuizCategoryType =
+  | 'Daily CA Quizzes'
+  | 'Subject-Wise Sectional Tests'
+  | 'Topic Micro-Quizzes'
+  | 'PYQ Practice (1996-2026)'
+  | 'Full-Length Prelims Mock Tests';
+
+export interface ExpandedQuizCatalogItem {
+  id: string;
+  title: string;
+  category: QuizCategoryType;
+  examId: ExamId;
+  subject: string;
+  questionCount: number;
+  durationMinutes: number;
+  difficulty: 'Foundation' | 'Exam-Level' | 'Hardcore PYQ';
+}
+

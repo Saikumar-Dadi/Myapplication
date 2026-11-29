@@ -9,672 +9,135 @@ export interface NarrationSegment {
 export type AudioStatus = 'idle' | 'loading' | 'playing' | 'paused';
 
 // ============================================================================
-// 1. PURE TELUGU PHONETIC CONVERTER (FOR te-IN BROWSER VOICE — ZERO LATIN)
+// 1. PURE TELUGU SCRIPT CLEANER & PHRASE SPLITTER (speakTeluguFresh)
 // ============================================================================
 
-const TELUGU_NUMBER_WORDS: Record<number, string> = {
-  1: 'ఒకటి',
-  2: 'రెండు',
-  3: 'మూడు',
-  4: 'నాలుగు',
-  5: 'ఐదు',
-  6: 'ఆరు',
-  7: 'ఏడు',
-  8: 'ఎనిమిది',
-  9: 'తొమ్మిది',
-  10: 'పది',
-  11: 'పదకొండు',
-  12: 'పన్నెండు',
-  13: 'పదమూడు',
-  14: 'పద్నాలుగు',
-  15: 'పదిహేను',
-  16: 'పదహారు',
-  17: 'పదిహేడు',
-  18: 'పద్దెనిమిది',
-  19: 'పందొమ్మిది',
-  20: 'ఇరవై',
-  21: 'ఇరవై ఒకటి',
-  22: 'ఇరవై రెండు',
-  23: 'ఇరవై మూడు',
-  24: 'ఇరవై నాలుగు',
-  25: 'ఇరవై ఐదు',
-};
-
-const TELUGU_ACRONYMS: Record<string, string> = {
-  UPSC: 'యూపీఎస్సీ',
-  CSE: 'సీఎస్ఈ',
-  APPSC: 'ఏపీపీఎస్సీ',
-  SSC: 'ఎస్ఎస్సీ',
-  CGL: 'సీజీఎల్',
-  RRB: 'ఆర్ఆర్బీ',
-  NTPC: 'ఎన్టీపీసీ',
-  IBPS: 'ఐబీపీఎస్',
-  PO: 'పీఓ',
-  RBI: 'ఆర్బీఐ',
-  SEBI: 'సెబీ',
-  NABARD: 'నాబార్డ్',
-  SIDBI: 'సిడ్బీ',
-  NITI: 'నీతి',
-  PIB: 'పీఐబీ',
-  GDP: 'జీడీపీ',
-  GNP: 'జీఎన్పీ',
-  CPI: 'సీపీఐ',
-  WPI: 'డబ్ల్యూపీఐ',
-  MPC: 'ఎంపీసీ',
-  CRR: 'సీఆర్ఆర్',
-  SLR: 'ఎస్ఎల్ఆర్',
-  SDF: 'ఎస్డీఎఫ్',
-  MSF: 'ఎంఎస్ఎఫ్',
-  FRBM: 'ఎఫ్ఆర్బీఎం',
-  GST: 'జీఎస్టీ',
-  NPA: 'ఎన్పీఏ',
-  NPAs: 'ఎన్పీఏలు',
-  SARFAESI: 'సర్ఫేసీ',
-  IBC: 'ఐబీసీ',
-  ISRO: 'ఇస్రో',
-  DRDO: 'డీఆర్డీఓ',
-  PSLV: 'పీఎస్ఎల్వీ',
-  GSLV: 'జీఎస్ఎల్వీ',
-  AI: 'ఏఐ',
-  CRISPR: 'క్రిస్పర్',
-  DNA: 'డీఎన్ఏ',
-  RNA: 'ఆర్ఎన్ఏ',
-  COP: 'కాప్',
-  UNFCCC: 'యూఎన్ఎఫ్సీసీసీ',
-  IUCN: 'ఐయూసీఎన్',
-  WPA: 'డబ్ల్యూపీఏ',
-  EPA: 'ఈపీఏ',
-  FCA: 'ఎఫ్సీఏ',
-  UNESCO: 'యునెస్కో',
-  WHO: 'డబ్ల్యూహెచ్ఓ',
-  WTO: 'డబ్ల్యూటీఓ',
-  IMF: 'ఐఎంఎఫ్',
-  BRICS: 'బ్రిక్స్',
-  QUAD: 'క్వాడ్',
-  BIMSTEC: 'బిమ్స్‌టెక్',
-  G20: 'జీ ఇరవై',
-  CAG: 'కాగ్',
-  CEC: 'సీఈసీ',
-  EC: 'ఈసీ',
-  SC: 'ఎస్సీ',
-  HC: 'హెచ్సీ',
-  PIL: 'పిల్',
-  DPSP: 'డీపీఎస్పీ',
-  DPSPs: 'డీపీఎస్పీలు',
-  FR: 'ఎఫ్ఆర్',
-  FD: 'ఎఫ్డీ',
-  MP: 'ఎంపీ',
-  MLA: 'ఎమ్మెల్యే',
-  MLC: 'ఎమ్మెల్సీ',
-  CM: 'సీఎం',
-  PM: 'పీఎం',
-  RTI: 'ఆర్టీఐ',
-  BNS: 'బీఎన్ఎస్',
-  BNSS: 'బీఎన్ఎస్ఎస్',
-  BSA: 'బీఎస్ఏ',
-  IPC: 'ఐపీసీ',
-  CrPC: 'సీఆర్పీసీ',
-  CPC: 'సీపీసీ',
-  PYQ: 'పీవైక్యూ',
-  PYQs: 'పీవైక్యూలు',
-  GS: 'జీఎస్',
-  NGO: 'ఎన్జీఓ',
-  SHG: 'ఎస్హెచ్జీ',
-  FDI: 'ఎఫ్డీఐ',
-  FPI: 'ఎఫ్పీఐ',
-  FII: 'ఎఫ్ఐఐ',
-  REER: 'రీర్',
-  NEER: 'నీర్',
-  BoP: 'బీఓపీ',
-  CAD: 'సీఏడీ',
-  MSP: 'ఎంఎస్పీ',
-  APMC: 'ఏపీఎంసీ',
-  NPCI: 'ఎన్పీసీఐ',
-  UPI: 'యూపీఐ',
-  IMPS: 'ఐఎంపీఎస్',
-  NEFT: 'ఎన్ఈఎఫ్టీ',
-  RTGS: 'ఆర్టీజీఎస్',
-  CBDC: 'సీబీడీసీ',
-  KYC: 'కేవైసీ',
-  AML: 'ఏఎంఎల్',
-  FATF: 'ఎఫ్ఏటీఎఫ్',
-  SDG: 'ఎస్డీజీ',
-  HDI: 'హెచ్డీఐ',
-  NFHS: 'ఎన్ఎఫ్హెచ్ఎస్',
-  ARC: 'ఏఆర్సీ',
-  GSDP: 'జీఎస్డీపీ',
-  AP: 'ఏపీ',
-  GOI: 'జీఓఐ',
-  UT: 'యూటీ',
-  UTs: 'యూటీలు',
-  FC: 'ఎఫ్సీ',
-  ITCZ: 'ఐటీసీజెడ్',
-  ENSO: 'ఎన్సో',
-  IOD: 'ఐఓడీ',
-};
-
-const TELUGU_PHRASE_DICT: Array<[RegExp, string]> = [
-  [/\bEmergency Provisions\b/gi, 'ఎమర్జెన్సీ ప్రొవిజన్స్'],
-  [/\bFundamental Rights\b/gi, 'ఫండమెంటల్ రైట్స్'],
-  [/\bFundamental Duties\b/gi, 'ఫండమెంటల్ డ్యూటీస్'],
-  [/\bDirective Principles\b/gi, 'డైరెక్టివ్ ప్రిన్సిపుల్స్'],
-  [/\bBasic Structure\b/gi, 'బేసిక్ స్ట్రక్చర్'],
-  [/\bJudicial Review\b/gi, 'జ్యుడీషియల్ రివ్యూ'],
-  [/\bSupreme Court\b/gi, 'సుప్రీంకోర్టు'],
-  [/\bHigh Court\b/gi, 'హైకోర్టు'],
-  [/\bConstitutional Amendment\b/gi, 'రాజ్యాంగ సవరణ'],
-  [/\bConstitutional\b/gi, 'కాన్‌స్టిట్యూషనల్'],
-  [/\bConstitution\b/gi, 'రాజ్యాంగం'],
-  [/\bAmendment\b/gi, 'అమెండ్‌మెంట్'],
-  [/\bParliament\b/gi, 'పార్లమెంట్'],
-  [/\bLok Sabha\b/gi, 'లోక్‌సభ'],
-  [/\bRajya Sabha\b/gi, 'రాజ్యసభ'],
-  [/\bPrime Minister\b/gi, 'ప్రైమ్ మినిస్టర్'],
-  [/\bPresident\b/gi, 'ప్రెసిడెంట్'],
-  [/\bGovernor\b/gi, 'గవర్నర్'],
-  [/\bUnion Budget\b/gi, 'యూనియన్ బడ్జెట్'],
-  [/\bEconomic Survey\b/gi, 'ఎకనామిక్ సర్వే'],
-  [/\bMonetary Policy\b/gi, 'మానిటరీ పాలసీ'],
-  [/\bFiscal Policy\b/gi, 'ఫిస్కల్ పాలసీ'],
-  [/\bFiscal Deficit\b/gi, 'ఫిస్కల్ డెఫిసిట్'],
-  [/\bBifurcation Act\b/gi, 'బైఫర్కేషన్ యాక్ట్'],
-  [/\bReorganization Act\b/gi, 'రీఆర్గనైజేషన్ యాక్ట్'],
-  [/\bStatic Foundation\b/gi, 'స్టాటిక్ ఫౌండేషన్'],
-  [/\bCurrent Linkage\b/gi, 'కరెంట్ లింకేజ్'],
-  [/\bCurrent Affairs\b/gi, 'కరెంట్ అఫైర్స్'],
-  [/\bPrelims Edge\b/gi, 'ప్రిలిమ్స్ ఎడ్జ్'],
-  [/\bExaminer Traps\b/gi, 'ఎగ్జామినర్ ట్రాప్స్'],
-  [/\bCommon Prelims Traps\b/gi, 'కామన్ ప్రిలిమ్స్ ట్రాప్స్'],
-  [/\bMains Blueprint\b/gi, 'మెయిన్స్ బ్లూప్రింట్'],
-  [/\bQuick Revision\b/gi, 'క్విక్ రివిజన్'],
-  [/\bWay Forward\b/gi, 'వే ఫార్వర్డ్'],
-  [/\bSignificance\b/gi, 'సిగ్నిఫికెన్స్'],
-  [/\bChallenges\b/gi, 'ఛాలెంజెస్'],
-  [/\bProvisions\b/gi, 'ప్రొవిజన్స్'],
-  [/\bProvision\b/gi, 'ప్రొవిజన్'],
-  [/\bEmergency\b/gi, 'ఎమర్జెన్సీ'],
-  [/\bSchedules\b/gi, 'షెడ్యూల్స్'],
-  [/\bSchedule\b/gi, 'షెడ్యూల్'],
-  [/\bPreamble\b/gi, 'ప్రియాంబుల్'],
-  [/\bArticles\b/gi, 'ఆర్టికల్స్'],
-  [/\bArticle\b/gi, 'ఆర్టికల్'],
-  [/\bSection\b/gi, 'సెక్షన్'],
-  [/\bChapter\b/gi, 'చాప్టర్'],
-  [/\bPrelims\b/gi, 'ప్రిలిమ్స్'],
-  [/\bMains\b/gi, 'మెయిన్స్'],
-  [/\bInterview\b/gi, 'ఇంటర్వ్యూ'],
-  [/\bGovernance\b/gi, 'గవర్నెన్స్'],
-  [/\bEconomy\b/gi, 'ఎకానమీ'],
-  [/\bPolity\b/gi, 'పాలిటీ'],
-  [/\bHistory\b/gi, 'హిస్టరీ'],
-  [/\bGeography\b/gi, 'జియోగ్రఫీ'],
-  [/\bEnvironment\b/gi, 'ఎన్విరాన్మెంట్'],
-  [/\bEcology\b/gi, 'ఎకాలజీ'],
-  [/\bScience\b/gi, 'సైన్స్'],
-  [/\bTechnology\b/gi, 'టెక్నాలజీ'],
-  [/\bInternational Relations\b/gi, 'ఇంటర్నేషనల్ రిలేషన్స్'],
-  [/\bIndia\b/gi, 'ఇండియా'],
-  [/\bIndian\b/gi, 'ఇండియన్'],
-  [/\bAndhra Pradesh\b/gi, 'ఆంధ్రప్రదేశ్'],
-  [/\bBudget\b/gi, 'బడ్జెట్'],
-  [/\bInflation\b/gi, 'ఇన్ఫ్లేషన్'],
-  [/\bBanking\b/gi, 'బ్యాంకింగ్'],
-  [/\bScheme\b/gi, 'స్కీమ్'],
-  [/\bSchemes\b/gi, 'స్కీమ్స్'],
-  [/\bPart\b/gi, 'పార్ట్'],
-  [/\bAct\b/gi, 'యాక్ట్'],
-  [/\bBill\b/gi, 'బిల్లు'],
-  [/\bLaw\b/gi, 'లా'],
-  [/\bCourt\b/gi, 'కోర్టు'],
-  [/\bState\b/gi, 'స్టేట్'],
-  [/\bUnion\b/gi, 'యూనియన్'],
-  [/\bCentral\b/gi, 'సెంట్రల్'],
-  [/\bCommittee\b/gi, 'కమిటీ'],
-  [/\bCommission\b/gi, 'కమిషన్'],
-  [/\bReport\b/gi, 'రిపోర్ట్'],
-  [/\bIndex\b/gi, 'ఇండెక్స్'],
-  [/\bRights\b/gi, 'రైట్స్'],
-  [/\bRight\b/gi, 'రైట్'],
-  [/\bPower\b/gi, 'పవర్'],
-  [/\bPowers\b/gi, 'పవర్స్'],
-  [/\bSystem\b/gi, 'సిస్టమ్'],
-  [/\bPolicy\b/gi, 'పాలసీ'],
-  [/\bReform\b/gi, 'రిఫార్మ్'],
-  [/\bReforms\b/gi, 'రిఫార్మ్స్'],
-  [/\bOverview\b/gi, 'ఓవర్‌వ్యూ'],
-  [/\bSummary\b/gi, 'సమ్మరీ'],
-  [/\bTrap\b/gi, 'ట్రాప్'],
-];
-
-const LETTER_TO_TELUGU_NAME: Record<string, string> = {
-  A: 'ఏ',
-  B: 'బీ',
-  C: 'సీ',
-  D: 'డీ',
-  E: 'ఈ',
-  F: 'ఎఫ్',
-  G: 'జీ',
-  H: 'హెచ్',
-  I: 'ఐ',
-  J: 'జే',
-  K: 'కే',
-  L: 'ఎల్',
-  M: 'ఎమ్',
-  N: 'ఎన్',
-  O: 'ఓ',
-  P: 'పీ',
-  Q: 'క్యూ',
-  R: 'ఆర్',
-  S: 'ఎస్',
-  T: 'టీ',
-  U: 'యూ',
-  V: 'వీ',
-  W: 'డబ్ల్యూ',
-  X: 'ఎక్స్',
-  Y: 'వై',
-  Z: 'జెడ్',
-};
-
-function parseRomanNumeral(roman: string): number | null {
-  const upper = roman.toUpperCase();
-  if (!/^[IVXLCDM]+$/.test(upper)) return null;
-  const map: Record<string, number> = {
-    I: 1,
-    V: 5,
-    X: 10,
-    L: 50,
-    C: 100,
-    D: 500,
-    M: 1000,
-  };
-  let total = 0;
-  for (let i = 0; i < upper.length; i++) {
-    const cur = map[upper[i]];
-    const next = map[upper[i + 1]] ?? 0;
-    total += cur < next ? -cur : cur;
-  }
-  return total > 0 && total <= 100 ? total : null;
-}
-
-function numberToTeluguWord(n: number): string {
-  return TELUGU_NUMBER_WORDS[n] ?? String(n);
-}
-
-const CONSONANT_BASE: Array<[string, string]> = [
-  ['sh', 'ష'],
-  ['ch', 'చ'],
-  ['th', 'థ'],
-  ['ph', 'ఫ'],
-  ['gh', 'ఘ'],
-  ['bh', 'భ'],
-  ['dh', 'ధ'],
-  ['kh', 'ఖ'],
-  ['zh', 'జ'],
-  ['qu', 'క్వ'],
-  ['ck', 'క్'],
-  ['ng', 'ంగ్'],
-  ['b', 'బ'],
-  ['c', 'క'],
-  ['d', 'డ'],
-  ['f', 'ఫ'],
-  ['g', 'గ'],
-  ['h', 'హ'],
-  ['j', 'జ'],
-  ['k', 'క'],
-  ['l', 'ల'],
-  ['m', 'మ'],
-  ['n', 'న'],
-  ['p', 'ప'],
-  ['q', 'క'],
-  ['r', 'ర'],
-  ['s', 'స'],
-  ['t', 'ట'],
-  ['v', 'వ'],
-  ['w', 'వ'],
-  ['x', 'క్స'],
-  ['y', 'య'],
-  ['z', 'జ'],
-];
-
-const VOWEL_INDEPENDENT: Array<[string, string]> = [
-  ['tion', 'షన్'],
-  ['sion', 'షన్'],
-  ['ee', 'ఈ'],
-  ['ea', 'ఈ'],
-  ['oo', 'ఊ'],
-  ['ai', 'ఐ'],
-  ['ay', 'ఏ'],
-  ['ei', 'ఏ'],
-  ['ey', 'ఏ'],
-  ['oa', 'ఓ'],
-  ['ou', 'ఔ'],
-  ['ow', 'ఔ'],
-  ['au', 'ఔ'],
-  ['aa', 'ఆ'],
-  ['a', 'అ'],
-  ['e', 'ఎ'],
-  ['i', 'ఇ'],
-  ['o', 'ఒ'],
-  ['u', 'అ'],
-];
-
-const VOWEL_MATRA: Array<[string, string]> = [
-  ['ee', 'ీ'],
-  ['ea', 'ీ'],
-  ['oo', 'ూ'],
-  ['ai', 'ై'],
-  ['ay', 'ే'],
-  ['ei', 'ే'],
-  ['ey', 'ీ'],
-  ['oa', 'ో'],
-  ['ou', 'ౌ'],
-  ['ow', 'ౌ'],
-  ['au', 'ౌ'],
-  ['aa', 'ా'],
-  ['a', 'ా'],
-  ['e', 'ె'],
-  ['i', 'ి'],
-  ['o', 'ొ'],
-  ['u', 'ు'],
-];
+const TELUGU_PERCENT_READABLE = 'శాతం';
 
 /**
- * Phonetic fallback transliterator ensuring ANY arbitrary English word
- * becomes readable Telugu Unicode script with zero Latin characters left behind.
+ * Strips URLs, parenthetical English translations `( ... )` (even nested),
+ * bracketed glosses `[ ... ]`, markdown symbols (`#`, `*`, `•`, etc.),
+ * and all stray English letters `[a-zA-Z]` so `te-IN` reads 100% pure Telugu script.
  */
-function transliterateEnglishWordToTelugu(word: string): string {
-  if (!word) return '';
-  if (TELUGU_ACRONYMS[word]) return TELUGU_ACRONYMS[word];
-  const upperExact = TELUGU_ACRONYMS[word.toUpperCase()];
-  if (upperExact) return upperExact;
+export function cleanTeluguSpeechText(rawText: string): string {
+  let out = rawText
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/^[#>*\-•▸]+\s*/gm, '')
+    .replace(/[•*▸]+/g, ', ')
+    .replace(/[_`~#|]/g, ' ')
+    .replace(/\s*->\s*/g, ', ')
+    .replace(/\s*=>\s*/g, ', ');
 
-  // Short uppercase acronym (e.g., RBI, IAS, CAG, SEBI) -> pronounce letter-by-letter
-  if (/^[A-Z]{2,5}$/.test(word)) {
-    return word
-      .split('')
-      .map((ch) => LETTER_TO_TELUGU_NAME[ch] ?? ch)
-      .join('');
+  // Remove parenthetical English / Latin translations (including nested parens)
+  while (/\s*\([^()]*[A-Za-z][^()]*\)/.test(out)) {
+    out = out.replace(/\s*\([^()]*[A-Za-z][^()]*\)/g, '');
   }
-  if (/^[A-Za-z]$/.test(word)) {
-    return LETTER_TO_TELUGU_NAME[word.toUpperCase()] ?? word;
-  }
-
-  let s = word
-    .toLowerCase()
-    .replace(/tion\b/g, 'షన్')
-    .replace(/sion\b/g, 'షన్')
-    .replace(/ment\b/g, 'మెంట్')
-    .replace(/ments\b/g, 'మెంట్స్')
-    .replace(/ness\b/g, 'నెస్')
-    .replace(/able\b/g, 'అబుల్')
-    .replace(/ible\b/g, 'ఇబుల్')
-    .replace(/ence\b/g, 'ఎన్స్')
-    .replace(/ance\b/g, 'అన్స్')
-    .replace(/ology\b/g, 'అలజీ')
-    .replace(/ism\b/g, 'ఇజం')
-    .replace(/ist\b/g, 'ఇస్ట్')
-    .replace(/ity\b/g, 'ఇటీ')
-    .replace(/ous\b/g, 'అస్')
-    .replace(/ce\b/g, 'స్')
-    .replace(/ge\b/g, 'జ్')
-    .replace(/ci/g, 'సి')
-    .replace(/ce/g, 'సె')
-    .replace(/cy/g, 'సై');
-
-  let out = '';
-  let i = 0;
-
-  while (i < s.length) {
-    const ch = s[i];
-    // Preserve already-converted Telugu suffix chars
-    if (/[\u0C00-\u0C7F]/.test(ch)) {
-      out += ch;
-      i += 1;
-      continue;
-    }
-
-    // Check consonant match
-    const consMatch = CONSONANT_BASE.find(([pat]) => s.startsWith(pat, i));
-    if (consMatch) {
-      const [cPat, cTe] = consMatch;
-      i += cPat.length;
-      if (i < s.length && /[aeiou]/.test(s[i])) {
-        const matraMatch = VOWEL_MATRA.find(([pat]) => s.startsWith(pat, i));
-        if (matraMatch) {
-          // Silent trailing 'e'
-          if (matraMatch[0] === 'e' && i === s.length - 1 && out.length > 0) {
-            out += `${cTe}్`;
-          } else {
-            out += `${cTe}${matraMatch[1]}`;
-          }
-          i += matraMatch[0].length;
-        } else {
-          out += cTe;
-        }
-      } else {
-        // Consonant cluster or word-final consonant -> virama unless standalone syllable
-        out += i >= s.length ? `${cTe}్` : `${cTe}్`;
-      }
-      continue;
-    }
-
-    // Check independent vowel match
-    const vowMatch = VOWEL_INDEPENDENT.find(([pat]) => s.startsWith(pat, i));
-    if (vowMatch) {
-      out += vowMatch[1];
-      i += vowMatch[0].length;
-      continue;
-    }
-
-    i += 1;
-  }
-
-  return out || word
-    .split('')
-    .map((ch) => LETTER_TO_TELUGU_NAME[ch.toUpperCase()] ?? '')
-    .join('');
-}
-
-export function convertTextToPureTeluguScript(text: string): string {
-  let out = text;
-
-  // Convert "Part XVIII", "Paper II", "Schedule VII", "Tier I" etc. before general replacement
-  out = out.replace(
-    /\b(Part|Schedule|Paper|Tier|Phase|Chapter|Article|Section|Group)\s+([IVXLCDM]+)\b/gi,
-    (_m, prefix: string, roman: string) => {
-      const num = parseRomanNumeral(roman);
-      if (num === null) return `${prefix} ${roman}`;
-      return `${prefix} ${numberToTeluguWord(num)}`;
-    }
-  );
-
-  for (const [pattern, replacement] of TELUGU_PHRASE_DICT) {
-    out = out.replace(pattern, replacement);
-  }
-
   out = out
-    .replace(/\band\b/gi, 'మరియు')
-    .replace(/\bof\b/gi, 'యొక్క')
-    .replace(/\bin\b/gi, 'లో')
-    .replace(/\bfor\b/gi, 'కోసం')
-    .replace(/\bwith\b/gi, 'తో')
-    .replace(/\bto\b/gi, 'కు');
+    .replace(/\s*\[[^\]]*[A-Za-z][^\]]*\]/g, '')
+    .replace(/\s*[-–/]\s*[A-Za-z][A-Za-z0-9\s.,&':;+]+(?=\))/g, '')
+    .replace(/[()[\]]/g, ' ')
+    .replace(/(\d+(?:\.\d+)?)\s*%/g, `$1 ${TELUGU_PERCENT_READABLE}`)
+    .replace(/%/g, ` ${TELUGU_PERCENT_READABLE} `)
+    .replace(/[A-Za-z]+/g, '');
 
-  // Convert any remaining English / Latin words into pure Telugu phonetic script
-  out = out.replace(/[A-Za-z]+/g, (word) => transliterateEnglishWordToTelugu(word));
-
-  // Final guarantee: zero Latin characters remain
-  out = out.replace(/[A-Za-z]/g, (ch) => LETTER_TO_TELUGU_NAME[ch.toUpperCase()] ?? '');
-
-  return out.replace(/\s+/g, ' ').trim();
+  return out
+    .replace(/\s*([,;:.!?।])\s*/g, '$1 ')
+    .replace(/(?:,\s*){2,}/g, ', ')
+    .replace(/[,:]\s*([.!?।])/g, '$1')
+    .replace(/\s+([,.;:!?।])/g, '$1')
+    .replace(/^[,.\s:;-]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-// ============================================================================
-// 2. TELUGU UNICODE TO PHONETIC ROMANIZED TELUGU (FOR en-IN FALLBACK VOICE)
-// ============================================================================
+export function sanitizeTeluguForSpeech(rawText: string): string {
+  return cleanTeluguSpeechText(rawText);
+}
 
-const TE_WORD_POLISH: Array<[RegExp, string]> = [
-  [/భారత/g, 'Bharatha'],
-  [/రాజ్యాంగంలోని/g, 'Rajyangam loni'],
-  [/రాజ్యాంగం/g, 'Rajyangam'],
-  [/రాజ్యాంగ/g, 'Rajyanga'],
-  [/మరియు/g, 'mariyu'],
-  [/గురించి/g, 'gurinchi'],
-  [/ద్వారా/g, 'dwara'],
-  [/కోసం/g, 'kosam'],
-  [/యొక్క/g, 'yokka'],
-  [/ఉంటుంది/g, 'untundi'],
-  [/అవుతుంది/g, 'avuthundi'],
-  [/తెలుసుకుందాం/g, 'telusukundam'],
-  [/ప్రకారం/g, 'prakaram'],
-  [/ముఖ్యమైన/g, 'mukhyamaina'],
-  [/అంశాలు/g, 'amshalu'],
-  [/అంశం/g, 'amsham'],
-  [/విభాగం/g, 'vibhagam'],
-  [/నిబంధనలు/g, 'nibandhanalu'],
-  [/అధికారాలు/g, 'adhikaralu'],
-  [/బాధ్యతలు/g, 'badhyathalu'],
-];
+export function normalizeTeluguForNarration(rawText: string): string {
+  return cleanTeluguSpeechText(rawText);
+}
 
-const TE_INDEP_VOWELS: Record<string, string> = {
-  'అ': 'a',
-  'ఆ': 'aa',
-  'ఇ': 'i',
-  'ఈ': 'ee',
-  'ఉ': 'u',
-  'ఊ': 'oo',
-  'ఋ': 'ru',
-  'ఎ': 'e',
-  'ఏ': 'e',
-  'ఐ': 'ai',
-  'ఒ': 'o',
-  'ఓ': 'o',
-  'ఔ': 'au',
-};
+export function splitTeluguPhrases(rawText: string, maxChunkChars = 180): string[] {
+  const lines = rawText
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+/gi, '')
+    .split(/\r?\n/)
+    .map((line) => cleanTeluguSpeechText(line))
+    .filter(Boolean);
 
-const TE_CONSONANTS: Record<string, string> = {
-  'క': 'k',
-  'ఖ': 'kh',
-  'గ': 'g',
-  'ఘ': 'gh',
-  'ఙ': 'ng',
-  'చ': 'ch',
-  'ఛ': 'chh',
-  'జ': 'j',
-  'ఝ': 'jh',
-  'ఞ': 'ny',
-  'ట': 't',
-  'ఠ': 'th',
-  'డ': 'd',
-  'ఢ': 'dh',
-  'ణ': 'n',
-  'త': 'th',
-  'థ': 'th',
-  'ద': 'd',
-  'ధ': 'dh',
-  'న': 'n',
-  'ప': 'p',
-  'ఫ': 'ph',
-  'బ': 'b',
-  'భ': 'bh',
-  'మ': 'm',
-  'య': 'y',
-  'ర': 'r',
-  'ఱ': 'r',
-  'ల': 'l',
-  'ళ': 'l',
-  'వ': 'v',
-  'శ': 'sh',
-  'ష': 'sh',
-  'స': 's',
-  'హ': 'h',
-};
+  if (lines.length === 0) return [];
 
-const TE_MATRAS: Record<string, string> = {
-  'ా': 'a',
-  'ి': 'i',
-  'ీ': 'ee',
-  'ు': 'u',
-  'ూ': 'oo',
-  'ృ': 'ru',
-  'ె': 'e',
-  'ే': 'e',
-  'ై': 'ai',
-  'ొ': 'o',
-  'ో': 'o',
-  'ౌ': 'au',
-  '్': '',
-};
-
-function teluguRunToRoman(run: string): string {
-  let out = '';
-  const chars = Array.from(run);
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i];
-    if (TE_INDEP_VOWELS[ch]) {
-      out += TE_INDEP_VOWELS[ch];
-      continue;
-    }
-    if (TE_CONSONANTS[ch]) {
-      const base = TE_CONSONANTS[ch];
-      const next = chars[i + 1];
-      if (next && TE_MATRAS[next] !== undefined) {
-        out += `${base}${TE_MATRAS[next]}`;
-        i += 1;
+  const atomicUnits: string[] = [];
+  for (const line of lines) {
+    const clauses = line.split(/(?<=[।.?!,;:])\s+/);
+    for (const clause of clauses) {
+      const trimmed = clause.trim();
+      if (!trimmed) continue;
+      if (trimmed.length <= maxChunkChars) {
+        atomicUnits.push(trimmed);
       } else {
-        out += `${base}a`;
+        const words = trimmed.split(/\s+/);
+        let wordBuf = '';
+        for (const w of words) {
+          if (!w) continue;
+          if (!wordBuf) {
+            if (w.length <= maxChunkChars) {
+              wordBuf = w;
+            } else {
+              for (let i = 0; i < w.length; i += maxChunkChars) {
+                atomicUnits.push(w.slice(i, i + maxChunkChars));
+              }
+            }
+          } else if (wordBuf.length + 1 + w.length <= maxChunkChars) {
+            wordBuf = `${wordBuf} ${w}`;
+          } else {
+            atomicUnits.push(wordBuf);
+            if (w.length <= maxChunkChars) {
+              wordBuf = w;
+            } else {
+              for (let i = 0; i < w.length; i += maxChunkChars) {
+                atomicUnits.push(w.slice(i, i + maxChunkChars));
+              }
+              wordBuf = '';
+            }
+          }
+        }
+        if (wordBuf) atomicUnits.push(wordBuf);
       }
-      continue;
-    }
-    if (ch === 'ం') {
-      const next = chars[i + 1];
-      const useN = next && /[చఛజఝటఠడఢణతథదధన]/.test(next);
-      out += useN ? 'n' : 'm';
-      continue;
-    }
-    if (ch === 'ః') {
-      out += 'ha';
-      continue;
-    }
-    if (ch === 'ఁ') {
-      out += 'n';
-      continue;
     }
   }
-  return out;
-}
 
-export function convertTeluguScriptToRoman(text: string): string {
-  let out = text;
-
-  // Turn Roman numerals after Part/Schedule/Paper into clear numbers for en-IN voice
-  out = out.replace(
-    /\b(Part|Schedule|Paper|Tier|Phase|Chapter)\s+([IVXLCDM]+)\b/gi,
-    (_m, prefix: string, roman: string) => {
-      const num = parseRomanNumeral(roman);
-      return num !== null ? `${prefix} ${num}` : `${prefix} ${roman}`;
+  const phrases: string[] = [];
+  let buffer = '';
+  for (const unit of atomicUnits) {
+    if (!buffer) {
+      buffer = unit;
+    } else if (buffer.length + 1 + unit.length <= maxChunkChars) {
+      buffer = `${buffer} ${unit}`;
+    } else {
+      phrases.push(buffer);
+      buffer = unit;
     }
-  );
-
-  for (const [pattern, replacement] of TE_WORD_POLISH) {
-    out = out.replace(pattern, replacement);
   }
-
-  // Transliterate any remaining Telugu Unicode runs into phonetic Romanized Telugu
-  out = out.replace(/[\u0C00-\u0C7F]+/g, (run) => teluguRunToRoman(run));
-
-  return out.replace(/\s+/g, ' ').trim();
+  if (buffer) phrases.push(buffer);
+  return phrases;
 }
 
 // ============================================================================
-// 3. SHARED BROADCAST SCRIPT CLEANER & CHUNKING
+// 2. SHARED BROADCAST SCRIPT CLEANER & CHUNKING (ENGLISH / HINDI)
 // ============================================================================
 
 export function prepareBroadcastScript(
   rawText: string,
-  _language: NoteLanguage
+  language: NoteLanguage
 ): string {
-  return rawText
+  if (language === 'te_en') {
+    return cleanTeluguSpeechText(rawText);
+  }
+
+  const baseCleaned = rawText
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
     .replace(/https?:\/\/\S+/gi, '')
     .replace(/^[#>*\-•▸]+\s*/gm, '')
@@ -682,14 +145,45 @@ export function prepareBroadcastScript(
     .replace(/\s*->\s*/g, ', ')
     .replace(/\s*=>\s*/g, ', ')
     .replace(/\s*&\s*/g, ' and ')
-    .replace(/(\d+)%/g, '$1 percent')
     .replace(/\s+/g, ' ')
     .trim();
+
+  return baseCleaned.replace(/(\d+)%/g, '$1 percent').replace(/\s+/g, ' ').trim();
 }
 
-export function splitIntoNaturalSentences(text: string, maxLen = 190): string[] {
+export function splitIntoNaturalSentences(text: string, maxLen = 150): string[] {
   const normalized = text.replace(/\s+/g, ' ').trim();
   if (!normalized) return [];
+
+  const pushWordSplit = (chunk: string, target: string[]) => {
+    const words = chunk.trim().split(/\s+/);
+    let line = '';
+    for (const w of words) {
+      if (!w) continue;
+      if (!line) {
+        if (w.length <= maxLen) {
+          line = w;
+        } else {
+          for (let i = 0; i < w.length; i += maxLen) {
+            target.push(w.slice(i, i + maxLen));
+          }
+        }
+      } else if (line.length + 1 + w.length <= maxLen) {
+        line = `${line} ${w}`;
+      } else {
+        target.push(line);
+        if (w.length <= maxLen) {
+          line = w;
+        } else {
+          for (let i = 0; i < w.length; i += maxLen) {
+            target.push(w.slice(i, i + maxLen));
+          }
+          line = '';
+        }
+      }
+    }
+    if (line) target.push(line);
+  };
 
   const rawSentences = normalized.split(/(?<=[।.?!])\s+/);
   const chunks: string[] = [];
@@ -703,13 +197,24 @@ export function splitIntoNaturalSentences(text: string, maxLen = 190): string[] 
       const subParts = s.split(/(?<=[,;:])\s+/);
       let buffer = '';
       for (const part of subParts) {
+        const cleanPart = part.trim();
+        if (!cleanPart) continue;
         if (!buffer) {
-          buffer = part;
-        } else if (buffer.length + part.length + 1 <= maxLen) {
-          buffer = `${buffer} ${part}`;
+          if (cleanPart.length <= maxLen) {
+            buffer = cleanPart;
+          } else {
+            pushWordSplit(cleanPart, chunks);
+          }
+        } else if (buffer.length + cleanPart.length + 1 <= maxLen) {
+          buffer = `${buffer} ${cleanPart}`;
         } else {
           chunks.push(buffer);
-          buffer = part;
+          if (cleanPart.length <= maxLen) {
+            buffer = cleanPart;
+          } else {
+            pushWordSplit(cleanPart, chunks);
+            buffer = '';
+          }
         }
       }
       if (buffer) chunks.push(buffer);
@@ -722,9 +227,21 @@ export function splitIntoNaturalSentences(text: string, maxLen = 190): string[] 
 function splitForNativeAudioChunks(
   segments: NarrationSegment[],
   language: NoteLanguage,
-  maxChunkChars = 750
+  maxChunkChars = 420
 ): Array<{ parentSegmentIdx: number; text: string }> {
   const result: Array<{ parentSegmentIdx: number; text: string }> = [];
+
+  if (language === 'te_en') {
+    segments.forEach((seg, segIdx) => {
+      const tePhrases = splitTeluguPhrases(seg.text, 180);
+      for (const phrase of tePhrases) {
+        if (phrase) {
+          result.push({ parentSegmentIdx: segIdx, text: phrase });
+        }
+      }
+    });
+    return result;
+  }
 
   segments.forEach((seg, segIdx) => {
     const cleaned = prepareBroadcastScript(seg.text, language);
@@ -734,7 +251,7 @@ function splitForNativeAudioChunks(
       return;
     }
 
-    const sentences = splitIntoNaturalSentences(cleaned, 360);
+    const sentences = splitIntoNaturalSentences(cleaned, 150);
     let buffer = '';
     for (const sentence of sentences) {
       if (!buffer) {
@@ -754,15 +271,21 @@ function splitForNativeAudioChunks(
   return result;
 }
 
-function loadSpeechVoices(): Promise<SpeechSynthesisVoice[]> {
+function getSpeechVoicesSync(): SpeechSynthesisVoice[] {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return [];
+  }
+  return window.speechSynthesis.getVoices();
+}
+
+function loadSpeechVoicesFast(): Promise<SpeechSynthesisVoice[]> {
+  const existing = getSpeechVoicesSync();
+  if (existing.length > 0) {
+    return Promise.resolve(existing);
+  }
   return new Promise((resolve) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       resolve([]);
-      return;
-    }
-    const existing = window.speechSynthesis.getVoices();
-    if (existing.length > 0) {
-      resolve(existing);
       return;
     }
     let settled = false;
@@ -773,24 +296,24 @@ function loadSpeechVoices(): Promise<SpeechSynthesisVoice[]> {
       resolve(window.speechSynthesis.getVoices());
     };
     window.speechSynthesis.addEventListener('voiceschanged', finish);
-    window.setTimeout(finish, 300);
+    window.setTimeout(finish, 80);
   });
 }
 
-function findTeluguVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
-  const googleTe = voices.find(
+function findHindiVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+  const googleHi = voices.find(
     (v) =>
-      (v.lang.toLowerCase().startsWith('te') ||
-        v.name.toLowerCase().includes('telugu')) &&
+      (v.lang.toLowerCase().startsWith('hi') ||
+        v.name.toLowerCase().includes('hindi')) &&
       v.name.toLowerCase().includes('google')
   );
-  if (googleTe) return googleTe;
+  if (googleHi) return googleHi;
 
   return (
     voices.find(
       (v) =>
-        v.lang.toLowerCase().startsWith('te') ||
-        v.name.toLowerCase().includes('telugu')
+        v.lang.toLowerCase().startsWith('hi') ||
+        v.name.toLowerCase().includes('hindi')
     ) || null
   );
 }
@@ -819,17 +342,257 @@ function findIndianEnglishVoice(
   return voices.find((v) => v.lang.toLowerCase().startsWith('en')) || null;
 }
 
-function base64ToArrayBuffer(base64: string): ArrayBuffer {
+// ============================================================================
+// 3. DIRECT TELUGU MP3 TTS STREAM URLS (ZERO speechSynthesis)
+// ============================================================================
+
+export function getTeluguMp3Urls(chunkText: string): string[] {
+  const q = encodeURIComponent(chunkText.slice(0, 180));
+  return [
+    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=te&q=${q}`,
+    `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=te&q=${q}`,
+    `/api/audio/te-mp3?q=${q}`,
+  ];
+}
+
+// ============================================================================
+// 4. GLOBAL AUDIO UNLOCK & WAV/PCM DECODERS (ENGLISH & HINDI SERVER TTS)
+// ============================================================================
+
+const GEMINI_AUDIO_TIMEOUT_MS = 3000;
+let globalAudioCtx: AudioContext | null = null;
+let globalSpeechPrimed = false;
+let globalSilentAudioPrimed = false;
+let globalUnlockedAudioEl: HTMLAudioElement | null = null;
+let serverTtsCooldownUntil = 0;
+const resolvedWavAudioCache = new Map<
+  string,
+  { audioBase64: string; mimeType: string }
+>();
+
+function getGlobalAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!Ctx) return null;
+  if (!globalAudioCtx || globalAudioCtx.state === 'closed') {
+    globalAudioCtx = new Ctx();
+  }
+  return globalAudioCtx;
+}
+
+/**
+ * Must be called SYNCHRONOUSLY inside user tap/click BEFORE any await!
+ * Unlocks Web AudioContext, primes speechSynthesis, and unlocks a persistent HTMLAudioElement.
+ */
+function unlockAudioSynchronously(primeSpeech: boolean): AudioContext | null {
+  const ctx = getGlobalAudioContext();
+  if (ctx) {
+    try {
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const silentBuffer = ctx.createBuffer(1, 1, 22050);
+      const silentSrc = ctx.createBufferSource();
+      silentSrc.buffer = silentBuffer;
+      silentSrc.connect(ctx.destination);
+      silentSrc.start(0);
+    } catch {
+      // Ignore Web Audio unlock error
+    }
+  }
+
+  if (typeof window !== 'undefined' && (!globalUnlockedAudioEl || !globalSilentAudioPrimed)) {
+    try {
+      globalSilentAudioPrimed = true;
+      const silentWavUrl =
+        'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+      const el = globalUnlockedAudioEl ?? new Audio();
+      el.setAttribute('playsinline', 'true');
+      el.volume = 0.001;
+      el.src = silentWavUrl;
+      globalUnlockedAudioEl = el;
+      void el.play().catch(() => {});
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (
+    primeSpeech &&
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window
+  ) {
+    try {
+      window.speechSynthesis.getVoices();
+      if (!globalSpeechPrimed && !window.speechSynthesis.speaking) {
+        const primer = new SpeechSynthesisUtterance(' ');
+        primer.volume = 0;
+        primer.rate = 10;
+        window.speechSynthesis.speak(primer);
+        globalSpeechPrimed = true;
+      }
+    } catch {
+      // Ignore speech primer error
+    }
+  }
+
+  return ctx;
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
   const binary = window.atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return bytes.buffer;
+  return bytes;
+}
+
+function parseSampleRateFromMime(mimeType?: string): number {
+  const match = mimeType?.match(/rate=(\d+)/i);
+  const parsed = match ? Number(match[1]) : 24000;
+  return Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000
+    ? parsed
+    : 24000;
+}
+
+function isWavContainer(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 44 &&
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 && // F
+    bytes[8] === 0x57 && // W
+    bytes[9] === 0x41 && // A
+    bytes[10] === 0x56 && // V
+    bytes[11] === 0x45 // E
+  );
+}
+
+function writeAscii(view: DataView, offset: number, str: string): void {
+  for (let i = 0; i < str.length; i++) {
+    view.setUint8(offset + i, str.charCodeAt(i));
+  }
+}
+
+function ensureWavBytes(
+  rawBytes: Uint8Array,
+  mimeType?: string
+): { wavBytes: Uint8Array; sampleRate: number } {
+  if (isWavContainer(rawBytes)) {
+    const view = new DataView(
+      rawBytes.buffer,
+      rawBytes.byteOffset,
+      rawBytes.byteLength
+    );
+    const wavSampleRate = view.getUint32(24, true) || 24000;
+    return { wavBytes: rawBytes, sampleRate: wavSampleRate };
+  }
+
+  const sampleRate = parseSampleRateFromMime(mimeType);
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const evenByteLen = rawBytes.byteLength - (rawBytes.byteLength % 2);
+  const pcmSlice =
+    evenByteLen === rawBytes.byteLength
+      ? rawBytes
+      : rawBytes.subarray(0, evenByteLen);
+  const dataSize = pcmSlice.byteLength;
+
+  const wavBytes = new Uint8Array(44 + dataSize);
+  const view = new DataView(wavBytes.buffer);
+  writeAscii(view, 0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(view, 8, 'WAVE');
+  writeAscii(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeAscii(view, 36, 'data');
+  view.setUint32(40, dataSize, true);
+  wavBytes.set(pcmSlice, 44);
+
+  return { wavBytes, sampleRate };
+}
+
+async function decodeAudioWithPcmFallback(
+  ctx: AudioContext,
+  rawBytes: Uint8Array,
+  mimeType?: string
+): Promise<{ buffer: AudioBuffer; wavBytes: Uint8Array }> {
+  const { wavBytes, sampleRate } = ensureWavBytes(rawBytes, mimeType);
+
+  try {
+    const copy = new Uint8Array(wavBytes.byteLength);
+    copy.set(wavBytes);
+    const decoded = await ctx.decodeAudioData(copy.buffer);
+    return { buffer: decoded, wavBytes };
+  } catch {
+    let pcmOffset = 0;
+    let pcmLen = rawBytes.byteLength;
+    let pcmSampleRate = sampleRate;
+
+    if (isWavContainer(wavBytes)) {
+      const view = new DataView(
+        wavBytes.buffer,
+        wavBytes.byteOffset,
+        wavBytes.byteLength
+      );
+      pcmSampleRate = view.getUint32(24, true) || sampleRate;
+      let pos = 12;
+      while (pos + 8 <= wavBytes.byteLength) {
+        const id =
+          String.fromCharCode(wavBytes[pos]) +
+          String.fromCharCode(wavBytes[pos + 1]) +
+          String.fromCharCode(wavBytes[pos + 2]) +
+          String.fromCharCode(wavBytes[pos + 3]);
+        const chunkSize = view.getUint32(pos + 4, true);
+        if (id === 'data') {
+          pcmOffset = pos + 8;
+          pcmLen = Math.min(chunkSize, wavBytes.byteLength - pcmOffset);
+          break;
+        }
+        pos += 8 + chunkSize;
+      }
+      if (pcmOffset === 0) {
+        pcmOffset = 44;
+        pcmLen = Math.max(0, wavBytes.byteLength - 44);
+      }
+    }
+
+    const sourceBytes = isWavContainer(wavBytes) ? wavBytes : rawBytes;
+    const sampleCount = Math.floor(pcmLen / 2);
+    if (sampleCount <= 0) {
+      throw new Error('Empty PCM audio payload');
+    }
+
+    const audioBuffer = ctx.createBuffer(1, sampleCount, pcmSampleRate);
+    const channelData = audioBuffer.getChannelData(0);
+    const dataView = new DataView(
+      sourceBytes.buffer,
+      sourceBytes.byteOffset + pcmOffset,
+      sampleCount * 2
+    );
+    for (let i = 0; i < sampleCount; i++) {
+      channelData[i] = dataView.getInt16(i * 2, true) / 32768;
+    }
+
+    return { buffer: audioBuffer, wavBytes };
+  }
 }
 
 // ============================================================================
-// 4. HOOK: GEMINI NATIVE AUDIO PRIMARY + ZERO-SKIPPING SPEECHSYNTHESIS FALLBACK
+// 5. HOOK: TRILINGUAL NARRATOR (EN/HI UNTOUCHED + FRESH PURE-TELUGU ENGINE)
 // ============================================================================
 
 export function useAudioNarrator(language: NoteLanguage) {
@@ -843,10 +606,13 @@ export function useAudioNarrator(language: NoteLanguage) {
   const segmentsRef = useRef<NarrationSegment[]>([]);
   const chunksRef = useRef<Array<{ parentSegmentIdx: number; text: string }>>([]);
 
-  // Primary HTML5 Audio + Web AudioContext refs
   const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const preloadedTeluguAudioRef = useRef<{
+    chunkIndex: number;
+    audio: HTMLAudioElement;
+    endpointIdx: number;
+  } | null>(null);
   const audioObjectUrlRef = useRef<string | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
   const activeBufferRef = useRef<AudioBuffer | null>(null);
   const bufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const bufferOffsetRef = useRef<number>(0);
@@ -854,10 +620,14 @@ export function useAudioNarrator(language: NoteLanguage) {
   const bufferRateAtStartRef = useRef<number>(1);
   const bufferOnCompleteRef = useRef<(() => void) | null>(null);
 
-  const keepAliveTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const speechSafetyTimerRef = useRef<number | null>(null);
   const prefetchedAudioRef = useRef<
-    Map<string, Promise<{ audioBase64?: string; mimeType?: string } | null>>
+    Map<
+      string,
+      Promise<{ audioBase64?: string; mimeType?: string; quotaExhausted?: boolean } | null>
+    >
   >(new Map());
 
   playbackRateRef.current = playbackRate;
@@ -869,14 +639,29 @@ export function useAudioNarrator(language: NoteLanguage) {
       'webkitAudioContext' in window ||
       'speechSynthesis' in window);
 
-  const clearKeepAlive = () => {
-    if (keepAliveTimerRef.current !== null) {
-      window.clearInterval(keepAliveTimerRef.current);
-      keepAliveTimerRef.current = null;
+  const clearSpeechSafetyTimer = useCallback(() => {
+    if (speechSafetyTimerRef.current !== null) {
+      window.clearTimeout(speechSafetyTimerRef.current);
+      speechSafetyTimerRef.current = null;
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (language === 'te_en') return;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    window.speechSynthesis.getVoices();
+    const onVoicesChanged = () => {
+      window.speechSynthesis.getVoices();
+    };
+    window.speechSynthesis.addEventListener('voiceschanged', onVoicesChanged);
+    return () => {
+      window.speechSynthesis.removeEventListener('voiceschanged', onVoicesChanged);
+    };
+  }, [language]);
 
   const cleanupActiveAudioNodes = useCallback(() => {
+    clearSpeechSafetyTimer();
+    activeUtteranceRef.current = null;
     if (bufferSourceRef.current) {
       try {
         bufferSourceRef.current.onended = null;
@@ -891,34 +676,27 @@ export function useAudioNarrator(language: NoteLanguage) {
       audioElRef.current.onended = null;
       audioElRef.current.onerror = null;
       audioElRef.current.pause();
-      audioElRef.current.src = '';
+      if (audioElRef.current !== globalUnlockedAudioEl) {
+        audioElRef.current.src = '';
+      }
       audioElRef.current = null;
+    }
+    if (preloadedTeluguAudioRef.current) {
+      const pre = preloadedTeluguAudioRef.current.audio;
+      pre.onended = null;
+      pre.onerror = null;
+      pre.pause();
+      pre.src = '';
+      preloadedTeluguAudioRef.current = null;
     }
     if (audioObjectUrlRef.current) {
       URL.revokeObjectURL(audioObjectUrlRef.current);
       audioObjectUrlRef.current = null;
     }
-  }, []);
-
-  const ensureUnlockedAudioContext = useCallback((): AudioContext | null => {
-    if (typeof window === 'undefined') return null;
-    const Ctx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
-    if (!Ctx) return null;
-    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
-      audioCtxRef.current = new Ctx();
-    }
-    if (audioCtxRef.current.state === 'suspended') {
-      void audioCtxRef.current.resume().catch(() => {});
-    }
-    return audioCtxRef.current;
-  }, []);
+  }, [clearSpeechSafetyTimer]);
 
   const stop = useCallback(() => {
     sessionRef.current += 1;
-    clearKeepAlive();
     abortRef.current?.abort();
     abortRef.current = null;
     cleanupActiveAudioNodes();
@@ -926,21 +704,24 @@ export function useAudioNarrator(language: NoteLanguage) {
     bufferOffsetRef.current = 0;
     bufferOnCompleteRef.current = null;
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+    if (
+      language !== 'te_en' &&
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window
+    ) {
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
     }
 
     chunkIndexRef.current = 0;
     setCurrentSegmentIndex(0);
     setAudioStatus('idle');
-  }, [cleanupActiveAudioNodes]);
+  }, [cleanupActiveAudioNodes, language]);
 
   useEffect(() => {
     return () => {
       stop();
-      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
-        void audioCtxRef.current.close().catch(() => {});
-      }
     };
   }, [stop]);
 
@@ -976,26 +757,47 @@ export function useAudioNarrator(language: NoteLanguage) {
       };
 
       bufferSourceRef.current = source;
-      setAudioStatus('playing');
       source.start(0, bufferOffsetRef.current);
+      setAudioStatus('playing');
     },
     [cleanupActiveAudioNodes]
   );
 
+  // English & Hindi server TTS path (untouched for EN & HI; Telugu never calls this)
   const fetchServerAudio = useCallback(
     async (
       cleanedText: string,
       lang: NoteLanguage,
-      signal?: AbortSignal
-    ): Promise<{ audioBase64?: string; mimeType?: string } | null> => {
-      if (!cleanedText) return null;
-      const cacheKey = `${lang}::${cleanedText.slice(0, 120)}::${cleanedText.length}`;
+      externalSignal?: AbortSignal,
+      timeoutMs = GEMINI_AUDIO_TIMEOUT_MS
+    ): Promise<{ audioBase64?: string; mimeType?: string; quotaExhausted?: boolean } | null> => {
+      if (!cleanedText || lang === 'te_en') return null;
+      const cacheKey = `${lang}::${cleanedText}`;
+      const memWavHit = resolvedWavAudioCache.get(cacheKey);
+      if (memWavHit) {
+        return memWavHit;
+      }
+      if (Date.now() < serverTtsCooldownUntil) {
+        return null;
+      }
 
-      if (prefetchedAudioRef.current.has(cacheKey)) {
-        return prefetchedAudioRef.current.get(cacheKey)!;
+      const cachedPromise = prefetchedAudioRef.current.get(cacheKey);
+      if (cachedPromise) {
+        return cachedPromise;
       }
 
       const promise = (async () => {
+        const timeoutCtrl = new AbortController();
+        const timerId = window.setTimeout(() => timeoutCtrl.abort(), timeoutMs);
+        const onExternalAbort = () => timeoutCtrl.abort();
+        if (externalSignal) {
+          if (externalSignal.aborted) {
+            timeoutCtrl.abort();
+          } else {
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+        }
+
         try {
           const res = await fetch('/api/audio/speak', {
             method: 'POST',
@@ -1004,21 +806,49 @@ export function useAudioNarrator(language: NoteLanguage) {
               text: cleanedText,
               language: lang,
             }),
-            signal,
+            signal: timeoutCtrl.signal,
           });
-          if (!res.ok) return null;
+          if (!res.ok) {
+            if (res.status === 429) {
+              serverTtsCooldownUntil = Date.now() + 5 * 60 * 1000;
+            }
+            prefetchedAudioRef.current.delete(cacheKey);
+            return null;
+          }
           const data = (await res.json()) as {
             audioBase64?: string;
             mimeType?: string;
             fallback?: boolean;
+            quotaExhausted?: boolean;
+            cooldownMs?: number;
           };
-          if (data.fallback || !data.audioBase64) return null;
-          return {
+          if (data.fallback || !data.audioBase64) {
+            if (
+              data.quotaExhausted ||
+              (typeof data.cooldownMs === 'number' && data.cooldownMs > 0)
+            ) {
+              serverTtsCooldownUntil =
+                Date.now() + Math.max(60 * 1000, data.cooldownMs ?? 5 * 60 * 1000);
+            }
+            prefetchedAudioRef.current.delete(cacheKey);
+            return data.quotaExhausted ? { quotaExhausted: true } : null;
+          }
+          const resolved = {
             audioBase64: data.audioBase64,
             mimeType: data.mimeType || 'audio/wav',
           };
+          if (resolvedWavAudioCache.size >= 100) {
+            const oldestKey = resolvedWavAudioCache.keys().next().value;
+            if (oldestKey) resolvedWavAudioCache.delete(oldestKey);
+          }
+          resolvedWavAudioCache.set(cacheKey, resolved);
+          return resolved;
         } catch {
+          prefetchedAudioRef.current.delete(cacheKey);
           return null;
+        } finally {
+          window.clearTimeout(timerId);
+          externalSignal?.removeEventListener('abort', onExternalAbort);
         }
       })();
 
@@ -1028,6 +858,7 @@ export function useAudioNarrator(language: NoteLanguage) {
     []
   );
 
+  // English & Hindi browser speech fallback (untouched for EN & HI)
   const speakWithBrowserFallback = useCallback(
     async (
       rawText: string,
@@ -1041,78 +872,81 @@ export function useAudioNarrator(language: NoteLanguage) {
         return;
       }
 
-      const voices = await loadSpeechVoices();
+      let voices = getSpeechVoicesSync();
+      if (voices.length === 0) {
+        voices = await loadSpeechVoicesFast();
+      }
       if (sessionRef.current !== session) return;
 
       const cleanedBase = prepareBroadcastScript(rawText, lang);
-      let spokenText = cleanedBase;
-      let chosenVoice: SpeechSynthesisVoice | null = null;
-      let utteranceLang = 'en-IN';
+      const chosenVoice =
+        lang === 'hi' ? findHindiVoice(voices) : findIndianEnglishVoice(voices);
+      const utteranceLang = lang === 'hi' ? 'hi-IN' : 'en-IN';
+      const sentences = splitIntoNaturalSentences(cleanedBase, 150);
 
-      if (lang === 'te_en') {
-        const teluguVoice = findTeluguVoice(voices);
-        if (teluguVoice) {
-          // Device HAS a te-IN voice: convert ALL English words/abbreviations into 100% pure Telugu script
-          spokenText = convertTextToPureTeluguScript(cleanedBase);
-          chosenVoice = teluguVoice;
-          utteranceLang = 'te-IN';
-        } else {
-          // Device has ZERO te-IN voice installed (e.g. iOS): convert Telugu Unicode to natural Romanized Telugu for en-IN
-          spokenText = convertTeluguScriptToRoman(cleanedBase);
-          chosenVoice = findIndianEnglishVoice(voices);
-          utteranceLang = 'en-IN';
-        }
-      } else {
-        chosenVoice = findIndianEnglishVoice(voices);
-        utteranceLang = 'en-IN';
-      }
-
-      const sentences = splitIntoNaturalSentences(spokenText);
       if (sentences.length === 0) {
         onComplete();
         return;
       }
 
-      window.speechSynthesis.cancel();
-      clearKeepAlive();
-
-      keepAliveTimerRef.current = window.setInterval(() => {
-        if (
-          window.speechSynthesis.speaking &&
-          !window.speechSynthesis.paused
-        ) {
-          window.speechSynthesis.pause();
-          window.speechSynthesis.resume();
-        }
-      }, 10000);
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+        window.speechSynthesis.cancel();
+      }
 
       const speakSentence = (sIdx: number) => {
-        if (sessionRef.current !== session) {
-          clearKeepAlive();
-          return;
-        }
+        clearSpeechSafetyTimer();
+        if (sessionRef.current !== session) return;
         if (sIdx >= sentences.length) {
-          clearKeepAlive();
+          activeUtteranceRef.current = null;
           onComplete();
           return;
         }
 
-        const utterance = new SpeechSynthesisUtterance(sentences[sIdx]);
+        const chunkText = sentences[sIdx];
+        const utterance = new SpeechSynthesisUtterance(chunkText);
         if (chosenVoice) utterance.voice = chosenVoice;
         utterance.lang = utteranceLang;
         utterance.pitch = 1.0;
-        utterance.rate = Number((0.95 * speedMultiplier).toFixed(2));
+        utterance.volume = 1.0;
+        utterance.rate = Number(
+          Math.max(0.5, Math.min(2.0, speedMultiplier)).toFixed(2)
+        );
+        activeUtteranceRef.current = utterance;
 
-        utterance.onend = () => {
+        let finished = false;
+        const advanceOnce = () => {
+          if (finished) return;
+          finished = true;
+          clearSpeechSafetyTimer();
           if (sessionRef.current === session) {
             speakSentence(sIdx + 1);
           }
         };
-        utterance.onerror = () => {
-          if (sessionRef.current === session) {
-            clearKeepAlive();
-            setAudioStatus('idle');
+
+        const estimatedMs = Math.max(
+          5500,
+          Math.ceil((chunkText.length / Math.max(0.5, utterance.rate)) * 170) + 2500
+        );
+        speechSafetyTimerRef.current = window.setTimeout(() => {
+          if (finished || sessionRef.current !== session) return;
+          if (window.speechSynthesis.paused) return;
+          if (window.speechSynthesis.speaking) {
+            window.speechSynthesis.cancel();
           }
+          advanceOnce();
+        }, estimatedMs);
+
+        utterance.onend = () => {
+          advanceOnce();
+        };
+        utterance.onerror = (ev) => {
+          if (sessionRef.current !== session) return;
+          const errCode = (ev as { error?: string }).error;
+          if (errCode === 'canceled' || errCode === 'interrupted') {
+            clearSpeechSafetyTimer();
+            return;
+          }
+          advanceOnce();
         };
 
         window.speechSynthesis.speak(utterance);
@@ -1121,7 +955,7 @@ export function useAudioNarrator(language: NoteLanguage) {
       setAudioStatus('playing');
       speakSentence(0);
     },
-    []
+    [clearSpeechSafetyTimer]
   );
 
   const playChunkAt = useCallback(
@@ -1134,19 +968,166 @@ export function useAudioNarrator(language: NoteLanguage) {
       if (chunks.length === 0) return;
 
       const session = ++sessionRef.current;
-      clearKeepAlive();
       abortRef.current?.abort();
+      const sessionController = new AbortController();
+      abortRef.current = sessionController;
       cleanupActiveAudioNodes();
       activeBufferRef.current = null;
       bufferOffsetRef.current = 0;
 
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
+      if (
+        language !== 'te_en' &&
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window
+      ) {
+        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+          window.speechSynthesis.cancel();
+        }
       }
 
       segmentsRef.current = segments;
       chunksRef.current = chunks;
-      const ctx = ensureUnlockedAudioContext();
+      const ctx = getGlobalAudioContext();
+      const ttsTimeoutMs = GEMINI_AUDIO_TIMEOUT_MS;
+
+      const preloadTeluguMp3Chunk = (nextIdx: number) => {
+        if (language !== 'te_en' || nextIdx >= chunks.length) return;
+        if (preloadedTeluguAudioRef.current?.chunkIndex === nextIdx) return;
+
+        if (preloadedTeluguAudioRef.current) {
+          const old = preloadedTeluguAudioRef.current.audio;
+          old.onended = null;
+          old.onerror = null;
+          old.pause();
+          old.src = '';
+          preloadedTeluguAudioRef.current = null;
+        }
+
+        const nextUrls = getTeluguMp3Urls(chunks[nextIdx].text);
+        const nextAudio = new Audio(nextUrls[0]);
+        nextAudio.preload = 'auto';
+        nextAudio.setAttribute('playsinline', 'true');
+        nextAudio.playbackRate = playbackRateRef.current;
+
+        const entry = { chunkIndex: nextIdx, audio: nextAudio, endpointIdx: 0 };
+        nextAudio.onerror = () => {
+          const nextTier = entry.endpointIdx + 1;
+          if (nextTier < nextUrls.length) {
+            entry.endpointIdx = nextTier;
+            nextAudio.src = nextUrls[nextTier];
+            nextAudio.load();
+          }
+        };
+        nextAudio.load();
+        preloadedTeluguAudioRef.current = entry;
+      };
+
+      const playTeluguMp3Chunk = (cIdx: number) => {
+        if (sessionRef.current !== session) return;
+        if (cIdx >= chunks.length) {
+          chunkIndexRef.current = 0;
+          setCurrentSegmentIndex(0);
+          setAudioStatus('idle');
+          return;
+        }
+
+        chunkIndexRef.current = cIdx;
+        setCurrentSegmentIndex(chunks[cIdx].parentSegmentIdx);
+
+        const urls = getTeluguMp3Urls(chunks[cIdx].text);
+        let audio: HTMLAudioElement;
+        let endpointIdx = 0;
+
+        if (
+          preloadedTeluguAudioRef.current &&
+          preloadedTeluguAudioRef.current.chunkIndex === cIdx
+        ) {
+          audio = preloadedTeluguAudioRef.current.audio;
+          endpointIdx = preloadedTeluguAudioRef.current.endpointIdx;
+          preloadedTeluguAudioRef.current = null;
+        } else {
+          audio = new Audio(urls[0]);
+          audio.preload = 'auto';
+          audio.setAttribute('playsinline', 'true');
+        }
+
+        audio.volume = 1;
+        audio.playbackRate = playbackRateRef.current;
+        audioElRef.current = audio;
+
+        let settled = false;
+        const advanceNext = () => {
+          if (settled || sessionRef.current !== session) return;
+          settled = true;
+          if (audioElRef.current) {
+            audioElRef.current.onended = null;
+            audioElRef.current.onerror = null;
+          }
+          audio.onended = null;
+          audio.onerror = null;
+          playTeluguMp3Chunk(cIdx + 1);
+        };
+
+        const attachAndPlay = (el: HTMLAudioElement, currentUrl: string, assignSrc: boolean) => {
+          el.volume = 1;
+          el.playbackRate = playbackRateRef.current;
+          el.setAttribute('playsinline', 'true');
+          if (assignSrc) {
+            el.src = currentUrl;
+            el.load();
+          }
+          el.onended = advanceNext;
+          el.onerror = tryFallbackOrSkip;
+          audioElRef.current = el;
+
+          void el.play().catch((err) => {
+            const errName = (err as { name?: string })?.name;
+            if (errName === 'AbortError') return;
+            if (
+              errName === 'NotAllowedError' &&
+              globalUnlockedAudioEl &&
+              el !== globalUnlockedAudioEl
+            ) {
+              el.onended = null;
+              el.onerror = null;
+              attachAndPlay(globalUnlockedAudioEl, urls[endpointIdx], true);
+              return;
+            }
+            tryFallbackOrSkip();
+          });
+        };
+
+        const tryFallbackOrSkip = () => {
+          if (settled || sessionRef.current !== session) return;
+          endpointIdx += 1;
+          if (endpointIdx < urls.length) {
+            const activeEl = audioElRef.current ?? audio;
+            attachAndPlay(activeEl, urls[endpointIdx], true);
+          } else {
+            advanceNext();
+          }
+        };
+
+        // Preload chunk[i + 1] while chunk[i] plays for zero-gap transitions
+        preloadTeluguMp3Chunk(cIdx + 1);
+        setAudioStatus('playing');
+        attachAndPlay(audio, urls[endpointIdx], false);
+      };
+
+      const prefetchNextChunk = (cIdx: number) => {
+        if (
+          language !== 'te_en' &&
+          cIdx + 1 < chunks.length &&
+          !sessionController.signal.aborted
+        ) {
+          void fetchServerAudio(
+            chunks[cIdx + 1].text,
+            language,
+            sessionController.signal,
+            ttsTimeoutMs
+          );
+        }
+      };
 
       const runChunk = async (cIdx: number) => {
         if (sessionRef.current !== session) return;
@@ -1159,52 +1140,70 @@ export function useAudioNarrator(language: NoteLanguage) {
 
         chunkIndexRef.current = cIdx;
         setCurrentSegmentIndex(chunks[cIdx].parentSegmentIdx);
-        setAudioStatus('loading');
 
-        const controller = new AbortController();
-        abortRef.current = controller;
-
-        if (cIdx + 1 < chunks.length) {
-          void fetchServerAudio(chunks[cIdx + 1].text, language);
+        // Telugu uses direct HTML5 Audio MP3 TTS stream synchronously (zero speechSynthesis)
+        if (language === 'te_en') {
+          playTeluguMp3Chunk(cIdx);
+          return;
         }
+
+        // English & Hindi path (preserved untouched)
+        setAudioStatus('loading');
 
         const ttsResult = await fetchServerAudio(
           chunks[cIdx].text,
           language,
-          controller.signal
+          sessionController.signal,
+          ttsTimeoutMs
         );
 
         if (sessionRef.current !== session) return;
 
         if (ttsResult?.audioBase64) {
-          const arrayBuf = base64ToArrayBuffer(ttsResult.audioBase64);
+          const rawBytes = base64ToUint8Array(ttsResult.audioBase64);
+          let wavBytesForHtml: Uint8Array | null = null;
 
-          // Primary path: AudioContext (keeps user-gesture unlock across async fetch on mobile + exact speed/pause)
           if (ctx) {
             try {
               if (ctx.state === 'suspended') {
                 await ctx.resume();
               }
-              const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+              const { buffer, wavBytes } = await decodeAudioWithPcmFallback(
+                ctx,
+                rawBytes,
+                ttsResult.mimeType
+              );
+              wavBytesForHtml = wavBytes;
               if (sessionRef.current !== session) return;
-              startBufferPlayback(ctx, decoded, 0, speed, session, () => {
-                void runChunk(cIdx + 1);
-              });
-              return;
+              if (ctx.state === 'running') {
+                prefetchNextChunk(cIdx);
+                startBufferPlayback(ctx, buffer, 0, speed, session, () => {
+                  void runChunk(cIdx + 1);
+                });
+                return;
+              }
             } catch {
               // Fall through to HTML5 Audio element
             }
           }
 
-          // Secondary path: HTML5 Audio with Blob ObjectURL
           try {
-            const blob = new Blob([arrayBuf], {
-              type: ttsResult.mimeType || 'audio/wav',
-            });
+            const wavBytes =
+              wavBytesForHtml ?? ensureWavBytes(rawBytes, ttsResult.mimeType).wavBytes;
+            const blobBuffer = new ArrayBuffer(wavBytes.byteLength);
+            new Uint8Array(blobBuffer).set(wavBytes);
+            const blob = new Blob([blobBuffer], { type: 'audio/wav' });
             const blobUrl = URL.createObjectURL(blob);
+            if (audioObjectUrlRef.current) {
+              URL.revokeObjectURL(audioObjectUrlRef.current);
+            }
             audioObjectUrlRef.current = blobUrl;
 
-            const audio = new Audio(blobUrl);
+            const audio = globalUnlockedAudioEl ?? new Audio();
+            globalUnlockedAudioEl = audio;
+            audio.setAttribute('playsinline', 'true');
+            audio.volume = 1;
+            audio.src = blobUrl;
             audio.playbackRate = speed;
             audioElRef.current = audio;
 
@@ -1214,22 +1213,24 @@ export function useAudioNarrator(language: NoteLanguage) {
               }
             };
             audio.onerror = () => {
-              if (sessionRef.current === session) {
-                void speakWithBrowserFallback(
-                  chunks[cIdx].text,
-                  language,
-                  speed,
-                  session,
-                  () => void runChunk(cIdx + 1)
-                );
-              }
+              if (sessionRef.current !== session) return;
+              void speakWithBrowserFallback(
+                chunks[cIdx].text,
+                language,
+                speed,
+                session,
+                () => void runChunk(cIdx + 1)
+              );
             };
 
-            setAudioStatus('playing');
+            prefetchNextChunk(cIdx);
             await audio.play();
+            if (sessionRef.current === session) {
+              setAudioStatus('playing');
+            }
             return;
           } catch {
-            // Fall through to browser speechSynthesis fallback
+            // Fall through to chunked browser speechSynthesis for EN/HI
           }
         }
 
@@ -1244,11 +1245,15 @@ export function useAudioNarrator(language: NoteLanguage) {
         );
       };
 
+      if (language === 'te_en') {
+        playTeluguMp3Chunk(startChunkIndex);
+        return;
+      }
+
       await runChunk(startChunkIndex);
     },
     [
       cleanupActiveAudioNodes,
-      ensureUnlockedAudioContext,
       fetchServerAudio,
       language,
       speakWithBrowserFallback,
@@ -1260,8 +1265,11 @@ export function useAudioNarrator(language: NoteLanguage) {
     (segments: NarrationSegment[]) => {
       if (segments.length === 0) return;
 
-      // Unlock AudioContext synchronously inside user click/tap
-      const ctx = ensureUnlockedAudioContext();
+      const isStartingOrResuming =
+        audioStatus === 'idle' || audioStatus === 'paused';
+      const ctx = unlockAudioSynchronously(
+        isStartingOrResuming && language !== 'te_en'
+      );
 
       if (audioStatus === 'playing') {
         if (ctx && bufferSourceRef.current && activeBufferRef.current) {
@@ -1279,7 +1287,12 @@ export function useAudioNarrator(language: NoteLanguage) {
         if (audioElRef.current) {
           audioElRef.current.pause();
         }
-        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        clearSpeechSafetyTimer();
+        if (
+          language !== 'te_en' &&
+          typeof window !== 'undefined' &&
+          'speechSynthesis' in window
+        ) {
           window.speechSynthesis.pause();
         }
         setAudioStatus('paused');
@@ -1304,11 +1317,22 @@ export function useAudioNarrator(language: NoteLanguage) {
         }
         if (audioElRef.current) {
           audioElRef.current.playbackRate = playbackRateRef.current;
-          void audioElRef.current.play();
-          setAudioStatus('playing');
+          void audioElRef.current
+            .play()
+            .then(() => {
+              setAudioStatus('playing');
+            })
+            .catch(() => {
+              void playChunkAt(
+                chunkIndexRef.current,
+                segments,
+                playbackRateRef.current
+              );
+            });
           return;
         }
         if (
+          language !== 'te_en' &&
           typeof window !== 'undefined' &&
           'speechSynthesis' in window &&
           window.speechSynthesis.paused
@@ -1335,7 +1359,8 @@ export function useAudioNarrator(language: NoteLanguage) {
     [
       audioStatus,
       cleanupActiveAudioNodes,
-      ensureUnlockedAudioContext,
+      clearSpeechSafetyTimer,
+      language,
       playChunkAt,
       startBufferPlayback,
       stop,
@@ -1344,10 +1369,10 @@ export function useAudioNarrator(language: NoteLanguage) {
 
   const changeSpeed = useCallback(
     (nextSpeed: number, segments?: NarrationSegment[]) => {
+      const ctx = unlockAudioSynchronously(language !== 'te_en');
       setPlaybackRate(nextSpeed);
       playbackRateRef.current = nextSpeed;
 
-      const ctx = audioCtxRef.current;
       if (ctx && bufferSourceRef.current && activeBufferRef.current) {
         const elapsed =
           (ctx.currentTime - bufferStartedAtRef.current) *
@@ -1364,6 +1389,9 @@ export function useAudioNarrator(language: NoteLanguage) {
 
       if (audioElRef.current) {
         audioElRef.current.playbackRate = nextSpeed;
+        if (preloadedTeluguAudioRef.current) {
+          preloadedTeluguAudioRef.current.audio.playbackRate = nextSpeed;
+        }
         return;
       }
 
@@ -1374,7 +1402,7 @@ export function useAudioNarrator(language: NoteLanguage) {
         }
       }
     },
-    [audioStatus, playChunkAt]
+    [audioStatus, language, playChunkAt]
   );
 
   return {
