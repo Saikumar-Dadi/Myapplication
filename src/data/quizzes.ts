@@ -95,67 +95,137 @@ export const FALLBACK_TEST_PACKS: Record<QuizPackId, QuizPack> = {
     id: 'full_mock',
     title: 'Full Exam-Level Mock Test',
     subtitle: 'Comprehensive practice across Polity, History, Geography, Science & Economy',
-    durationSeconds: 12 * 60,
+    durationSeconds: 120 * 60,
     questions: [
       {
         id: 'fb-fm-1',
-        category: 'Indian Polity',
+        category: 'Indian Polity & Constitution',
         question:
-          'Which Schedule of the Indian Constitution deals with Anti-Defection disqualification provisions?',
-        options: [
-          'Eighth Schedule',
-          'Ninth Schedule',
-          'Tenth Schedule',
-          'Eleventh Schedule',
-        ],
-        correctIndex: 2,
+          'Consider the following statements regarding the Tenth Schedule (Anti-Defection Law) of the Constitution of India:\n1. The Constitution specifies a mandatory 90-day time limit within which the Presiding Officer must decide a disqualification petition.\n2. An independent member elected to a House becomes disqualified if they join any political party after election.\n3. A nominated member is disqualified if they join any political party within six months from the date on which they take their seat.\n\nHow many of the above statements are correct?',
+        options: ['Only one', 'Only two', 'All three', 'None'],
+        correctIndex: 0,
         explanation:
-          'The Tenth Schedule was inserted by the 52nd Constitutional Amendment Act, 1985.',
+          'Only statement 2 is correct. Trap analysis: (1) The Tenth Schedule prescribes NO fixed time limit for the Speaker/Chairman (Kihoto Hollohan & Keisham Meghachandra Singh judgments). (3) A nominated member is disqualified ONLY if they join a political party AFTER the expiry of six months, not within six months.',
       },
       {
         id: 'fb-fm-2',
-        category: 'Modern History',
+        category: 'History, Art & Culture',
         question:
-          'After which incident did Mahatma Gandhi withdraw the Non-Cooperation Movement in 1922?',
+          'Consider the following pairs of Social Reform Movements and their associated Founders/Organizations:\n1. Satyashodhak Samaj — Jyotirao Phule\n2. Self-Respect Movement — E.V. Ramasamy Naicker\n3. Tattvabodhini Sabha — Keshub Chandra Sen\n\nHow many of the above pairs are correctly matched?',
         options: [
-          'Jallianwala Bagh Massacre',
-          'Chauri Chaura Incident',
-          'Kakori Conspiracy',
-          'Simon Commission Protests',
+          'Only one pair',
+          'Only two pairs',
+          'All three pairs',
+          'None of the pairs',
         ],
         correctIndex: 1,
         explanation:
-          'Following the Chauri Chaura incident in Gorakhpur in February 1922, Gandhiji halted the movement.',
+          'Pairs 1 and 2 are correctly matched. Trap analysis: Pair 3 is incorrect because Tattvabodhini Sabha (1839) was founded by Debendranath Tagore, whereas Keshub Chandra Sen later founded the Brahmo Samaj of India (1866).',
       },
       {
         id: 'fb-fm-3',
-        category: 'Indian Geography',
+        category: 'Environment, Ecology & Geography',
         question:
-          'Which Indian river crosses the Tropic of Cancer twice during its course?',
-        options: ['Narmada', 'Mahi', 'Chambal', 'Sabarmati'],
-        correctIndex: 1,
+          'Assertion (A): The eastern coast of India receives more cyclones than the western coast.\nReason (R): The Bay of Bengal has higher average sea-surface temperatures and receives constant freshwater inflow from major peninsular and Himalayan rivers.\n\nSelect the correct answer:',
+        options: [
+          'Both A and R are true, and R is the correct explanation of A',
+          'Both A and R are true, but R is NOT the correct explanation of A',
+          'A is true, but R is false',
+          'A is false, but R is true',
+        ],
+        correctIndex: 0,
         explanation:
-          'Mahi originates in Madhya Pradesh, enters Rajasthan, and flows back into Gujarat across the Tropic of Cancer.',
+          'Both Assertion and Reason are true and R explains A. Higher SST (>27°C), weaker vertical wind shear, and sluggish water mixing due to freshwater discharge make the Bay of Bengal far more conducive to cyclogenesis than the Arabian Sea.',
       },
       {
         id: 'fb-fm-4',
-        category: 'General Science',
+        category: 'Indian Economy',
         question:
-          'Deficiency of Vitamin B12 (Cyanocobalamin) primarily causes which condition?',
-        options: ['Scurvy', 'Rickets', 'Pernicious Anaemia', 'Pellagra'],
-        correctIndex: 2,
+          'Consider the following instruments in the Indian Financial System:\n1. Standing Deposit Facility (SDF) requires the Reserve Bank of India to provide government securities as collateral to banks.\n2. Marginal Standing Facility (MSF) allows scheduled commercial banks to borrow overnight against their SLR quota in emergency situations.\n\nWhich of the statements given above is/are correct?',
+        options: ['1 only', '2 only', 'Both 1 and 2', 'Neither 1 nor 2'],
+        correctIndex: 1,
         explanation:
-          'Vitamin B12 contains Cobalt and is essential for RBC formation; deficiency leads to Pernicious Anaemia.',
+          'Only statement 2 is correct. Trap analysis: SDF (introduced in 2022) is specifically a COLLATERAL-FREE liquidity absorption tool where RBI does NOT provide G-Secs as collateral (unlike reverse repo).',
       },
       {
         id: 'fb-fm-5',
-        category: 'AP State & Polity',
+        category: 'Polity & State Bifurcation',
         question:
-          'Under the AP Reorganization Act, 2014, which section declared Polavaram a National Project?',
-        options: ['Section 8', 'Section 46', 'Section 90', 'Section 102'],
+          'With reference to the Andhra Pradesh Reorganisation Act, 2014, consider the following statements:\n1. Section 90 declared the Polavaram Irrigation Project to be a National Project.\n2. Under Section 8, the Governor of the common High Court was entrusted with law and order of Hyderabad.\n\nWhich of the statements given above is/are correct?',
+        options: ['1 only', '2 only', 'Both 1 and 2', 'Neither 1 nor 2'],
+        correctIndex: 0,
+        explanation:
+          'Only statement 1 is correct. Trap analysis: Under Section 8 of the AP Reorganisation Act, 2014, special responsibility for law and order in the common capital area (Hyderabad) was vested in the common Governor of the two States (not the High Court).',
+      },
+    ],
+  },
+  upsc_csat: {
+    id: 'upsc_csat',
+    title: 'UPSC CSE Prelims — CSAT Paper II',
+    subtitle: '80 Questions · 200 Marks (+2.5 / -0.83) · 120 Mins',
+    durationSeconds: 120 * 60,
+    positiveMarks: 2.5,
+    negativeMarks: 0.83,
+    maxMarks: 200,
+    blueprintId: 'upsc_csat',
+    questions: [
+      {
+        id: 'fb-csat-1',
+        category: 'Reading Comprehension (Inference & Assumption)',
+        question:
+          'Passage: "Agricultural subsidies designed solely around input price suppression—such as free power and under-priced urea—accelerate groundwater depletion and soil nutrient imbalance while disproportionately benefiting large landholders. Direct income support decoupled from crop choice, paired with targeted soil-health monitoring, realigns farmer incentives toward sustainable cropping."\n\nWhich one of the following statements best reflects the crux of the passage?',
+        options: [
+          'Input subsidies should be replaced entirely with higher minimum support prices for water-intensive crops.',
+          'Reorienting farm support from distorted input subsidies to decoupled transfers promotes ecological and equity outcomes.',
+          'Small landholders are unable to adopt soil-health monitoring without free electricity.',
+          'Urea pricing has no impact on crop diversification or groundwater tables.',
+        ],
+        correctIndex: 1,
+        explanation:
+          'Option B captures the core logical link: distorted input subsidies harm groundwater/soil and favour large farmers, whereas decoupled direct support aligns incentives sustainably. Trap analysis: (A) contradicts sustainability by favouring water-intensive crops; (C) and (D) introduce unsupported claims.',
+      },
+      {
+        id: 'fb-csat-2',
+        category: 'Logical Reasoning & Data Sufficiency',
+        question:
+          'Question: Is the positive integer N divisible by 12?\nStatement-I: N is divisible by 6.\nStatement-II: N is divisible by 4.\n\nWhich one of the following is correct in respect of the Question and the Statements?',
+        options: [
+          'The Question can be answered by using one of the Statements alone, but cannot be answered using the other Statement alone.',
+          'The Question can be answered by using either Statement alone.',
+          'The Question can be answered by using both the Statements together, but cannot be answered using either Statement alone.',
+          'The Question cannot be answered even by using both the Statements together.',
+        ],
         correctIndex: 2,
         explanation:
-          'Section 90 of the AP Reorganization Act, 2014 designated Polavaram Irrigation Project as a National Project.',
+          'LCM(6, 4) = 12. Neither 6 alone (e.g., N=18) nor 4 alone (e.g., N=8) guarantees divisibility by 12, but together N must be a multiple of LCM(6,4) = 12. Trap analysis: Many candidates assume 6×4=24 is needed or pick D forgetting LCM logic.',
+      },
+      {
+        id: 'fb-csat-3',
+        category: 'Basic Numeracy & Data Interpretation',
+        question:
+          'How many distinct 4-digit even numbers can be formed using the digits {1, 2, 3, 4, 5, 6} if repetition of digits is NOT allowed?',
+        options: ['120', '180', '240', '360'],
+        correctIndex: 1,
+        explanation:
+          'For an even 4-digit number, the units digit must be one of {2, 4, 6} -> 3 choices. The remaining 3 positions are filled from the remaining 5 digits in 5 × 4 × 3 = 60 ways. Total = 60 × 3 = 180. Trap analysis: 360 forgets the even restriction; 120 uses only 2 even digits.',
+      },
+    ],
+  },
+  sectional_mini: {
+    id: 'sectional_mini',
+    title: 'Subject / Sectional Mini-Test (25 Qs)',
+    subtitle: '25 Questions · 30 Mins · Exam-level subject drill',
+    durationSeconds: 30 * 60,
+    questions: [
+      {
+        id: 'fb-sec-1',
+        category: 'Indian Polity & Constitution',
+        question:
+          'Consider the following statements regarding Money Bills under Article 110 of the Constitution of India:\n1. A Money Bill can be introduced in either House of Parliament with the prior recommendation of the President.\n2. The Rajya Sabha cannot amend or reject a Money Bill and must return it within 14 days.\n\nWhich of the statements given above is/are correct?',
+        options: ['1 only', '2 only', 'Both 1 and 2', 'Neither 1 nor 2'],
+        correctIndex: 1,
+        explanation:
+          'Only statement 2 is correct. Trap analysis: Statement 1 is wrong because a Money Bill can ONLY be introduced in the Lok Sabha (never in Rajya Sabha), though prior Presidential recommendation is required.',
       },
     ],
   },

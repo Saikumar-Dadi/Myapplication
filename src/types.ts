@@ -1,4 +1,4 @@
-export type TabId = 'home' | 'plan' | 'learn' | 'ca' | 'tests' | 'progress';
+export type TabId = 'home' | 'plan' | 'learn' | 'ca' | 'tests' | 'progress' | 'account';
 
 export type ExamId =
   | 'UPSC'
@@ -222,13 +222,54 @@ export interface QuizQuestion {
   explanation: string;
 }
 
-export type QuizPackId = 'current_affairs' | 'full_mock';
+export type QuizPackId =
+  | 'current_affairs'
+  | 'full_mock'
+  | 'upsc_csat'
+  | 'sectional_mini';
+
+export type MockBlueprintId =
+  | 'upsc_gs1'
+  | 'upsc_csat'
+  | 'appsc_g1'
+  | 'appsc_g2'
+  | 'tgpsc_g12'
+  | 'ssc_cgl_t1'
+  | 'ibps_po_pre'
+  | 'rrb_ntpc_cbt1';
+
+export interface MockSectionAllocation {
+  section: string;
+  count: number;
+  focusNote?: string;
+}
+
+export interface ExamMockBlueprint {
+  id: MockBlueprintId;
+  examId: ExamId;
+  packId: QuizPackId;
+  title: string;
+  shortLabel: string;
+  subtitle: string;
+  totalQuestions: number;
+  maxMarks: number;
+  positiveMarks: number;
+  negativeMarks: number;
+  markingLabel: string;
+  durationMinutes: number;
+  isCivilServicesFormat: boolean;
+  sections: MockSectionAllocation[];
+}
 
 export interface QuizPack {
   id: QuizPackId;
   title: string;
   subtitle: string;
   durationSeconds: number;
+  positiveMarks?: number;
+  negativeMarks?: number;
+  maxMarks?: number;
+  blueprintId?: MockBlueprintId | string;
   questions: QuizQuestion[];
   sources?: GroundingSource[];
 }

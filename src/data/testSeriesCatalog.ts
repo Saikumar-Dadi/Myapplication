@@ -1,5 +1,6 @@
 import { ExpandedQuizCatalogItem, ExamId, QuizCategoryType } from '../types';
 import { EXAM_CONFIGS } from './exams';
+import { getDefaultBlueprintForExam } from './mockBlueprints';
 
 export const QUIZ_CATEGORY_TABS: Array<'All' | QuizCategoryType> = [
   'All',
@@ -15,10 +16,10 @@ let cachedQuizCatalog: ExpandedQuizCatalogItem[] | null = null;
 /**
  * Generates 900+ categorized quizzes across all 7 exams:
  *  - Daily CA Quizzes
- *  - Subject-Wise Sectional Tests
+ *  - Subject-Wise Sectional Tests (25 Questions · 30 Mins)
  *  - Topic Micro-Quizzes
  *  - PYQ Practice (1996-2026)
- *  - Full-Length Prelims Mock Tests
+ *  - Full-Length Prelims Mock Tests (Exact Official Blueprint 80/100/120/150 Qs)
  */
 export function getExpandedTestSeriesCatalog(): ExpandedQuizCatalogItem[] {
   if (cachedQuizCatalog) return cachedQuizCatalog;
@@ -27,6 +28,7 @@ export function getExpandedTestSeriesCatalog(): ExpandedQuizCatalogItem[] {
   const exams = Object.values(EXAM_CONFIGS);
 
   for (const examCfg of exams) {
+    const bp = getDefaultBlueprintForExam(examCfg.id);
     let seq = 1;
 
     // 1. 25 Daily CA Quizzes per exam (175 total)
@@ -38,23 +40,23 @@ export function getExpandedTestSeriesCatalog(): ExpandedQuizCatalogItem[] {
         examId: examCfg.id,
         subject: 'Current Affairs 2026',
         questionCount: 10,
-        durationMinutes: 10,
+        durationMinutes: 12,
         difficulty: i % 2 === 0 ? 'Exam-Level' : 'Foundation',
       });
     }
 
-    // 2. 45 Subject-Wise Sectional Tests per exam (315 total)
+    // 2. 45 Subject-Wise Sectional Tests per exam (25 Questions · 30 Mins)
     for (const subj of examCfg.officialSubjects) {
       for (let setNo = 1; setNo <= 9; setNo++) {
         if (seq > 45) break;
         catalog.push({
           id: `qcat-${examCfg.id.toLowerCase()}-sec-${subj.id}-${setNo}`,
-          title: `${subj.name} Sectional Test #${setNo}`,
+          title: `${subj.name} Sectional Mini-Test #${setNo}`,
           category: 'Subject-Wise Sectional Tests',
           examId: examCfg.id,
           subject: subj.name,
-          questionCount: 15,
-          durationMinutes: 15,
+          questionCount: 25,
+          durationMinutes: 30,
           difficulty: setNo > 6 ? 'Hardcore PYQ' : 'Exam-Level',
         });
         seq++;
@@ -83,8 +85,8 @@ export function getExpandedTestSeriesCatalog(): ExpandedQuizCatalogItem[] {
         category: 'Topic Micro-Quizzes',
         examId: examCfg.id,
         subject: subj.name,
-        questionCount: 8,
-        durationMinutes: 8,
+        questionCount: 10,
+        durationMinutes: 12,
         difficulty: m % 3 === 0 ? 'Hardcore PYQ' : 'Foundation',
       });
     }
@@ -101,21 +103,21 @@ export function getExpandedTestSeriesCatalog(): ExpandedQuizCatalogItem[] {
         examId: examCfg.id,
         subject: subj.name,
         questionCount: 12,
-        durationMinutes: 12,
+        durationMinutes: 15,
         difficulty: 'Hardcore PYQ',
       });
     }
 
-    // 5. 12 Full-Length Prelims Mock Tests per exam (84 total) -> Grand total: 924 tests!
+    // 5. 12 Full-Length Prelims Mock Tests per exam matching Official Commission Blueprint
     for (let f = 1; f <= 12; f++) {
       catalog.push({
         id: `qcat-${examCfg.id.toLowerCase()}-full-${f}`,
-        title: `${examCfg.label} All-India Full Mock #${String(f).padStart(2, '0')}`,
+        title: `${bp.title} #${String(f).padStart(2, '0')}`,
         category: 'Full-Length Prelims Mock Tests',
         examId: examCfg.id,
         subject: 'Full Official Syllabus',
-        questionCount: 12,
-        durationMinutes: 15,
+        questionCount: bp.totalQuestions,
+        durationMinutes: bp.durationMinutes,
         difficulty: f > 8 ? 'Hardcore PYQ' : 'Exam-Level',
       });
     }

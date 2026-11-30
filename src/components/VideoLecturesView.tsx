@@ -108,6 +108,7 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
   const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [page, setPage] = useState<number>(1);
+  const [expandedEmbedId, setExpandedEmbedId] = useState<string | null>(null);
   const [activeVideo, setActiveVideo] = useState<VideoLectureItem | null>(null);
 
   const [notesByKey, setNotesByKey] = useState<Record<string, GeneratedVideoNotes>>({});
@@ -150,12 +151,14 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
   useEffect(() => {
     setSelectedSubject('All');
     setPage(1);
+    setExpandedEmbedId(null);
     setActiveVideo(null);
     stopSpeech();
   }, [selectedExam, stopSpeech]);
 
   useEffect(() => {
     setPage(1);
+    setExpandedEmbedId(null);
   }, [selectedSubject, searchQuery]);
 
   useEffect(() => {
@@ -314,7 +317,7 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
   // PLAYER & AI NOTES VIEW
   if (activeVideo) {
     return (
-      <div className="space-y-4">
+      <div className="space-y-4 pb-28">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <button
             type="button"
@@ -529,7 +532,7 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 pb-28">
       <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
@@ -651,7 +654,7 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
           />
         </div>
 
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
           <button
             type="button"
             onClick={() => setSelectedSubject('All')}
@@ -684,65 +687,150 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
         </div>
       </section>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-        {pagedVideos.map((vid) => (
-          <article
-            key={vid.id}
-            className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 flex flex-col justify-between gap-3 transition-colors"
-          >
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">
-                <span className="font-semibold text-indigo-700 truncate">
-                  {vid.channelName}
-                </span>
-                <span className="shrink-0">
-                  {vid.durationLabel} · {vid.languageTag}
-                </span>
-              </div>
-              <h3 className="text-sm font-bold text-slate-900 leading-snug">
-                {vid.title}
-              </h3>
-              <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                <span className="truncate">{vid.subject}</span>
-                <span
-                  className={`shrink-0 font-semibold ${
-                    vid.youtubeId ? 'text-emerald-700' : 'text-slate-500'
-                  }`}
-                >
-                  {vid.youtubeId ? 'Verified Video' : 'YouTube Search'}
-                </span>
-              </div>
-            </div>
+      <div className="grid grid-cols-1 gap-4">
+        {pagedVideos.map((vid) => {
+          const isEmbedOpen = expandedEmbedId === vid.id && Boolean(vid.youtubeId);
+          const ytSearchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
+            `${examConfig.label} ${vid.subject} ${vid.topicTag} lecture`
+          )}`;
 
-            <button
-              type="button"
-              onClick={() => setActiveVideo(vid)}
-              className="w-full min-h-[40px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+          return (
+            <article
+              key={vid.id}
+              className="bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4 transition-colors"
             >
-              <Play className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>
-                {vid.youtubeId
-                  ? 'Watch Video & AI Notes'
-                  : 'YouTube Search & AI Notes'}
-              </span>
-            </button>
-          </article>
-        ))}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-500 tabular-nums">
+                  <span className="font-semibold text-indigo-700 truncate">
+                    {vid.channelName}
+                  </span>
+                  <span className="shrink-0 font-mono">
+                    {vid.durationLabel} · {vid.languageTag}
+                  </span>
+                </div>
+                <h3 className="text-base font-bold text-slate-900 leading-snug">
+                  {vid.title}
+                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                  <span className="truncate">{vid.subject}</span>
+                  <span
+                    className={`shrink-0 font-semibold ${
+                      vid.youtubeId ? 'text-emerald-700' : 'text-slate-500'
+                    }`}
+                  >
+                    {vid.youtubeId ? 'Verified Video' : 'YouTube Search'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Lazy-Loaded Video Embed on Tap (zero iframes mounted until user taps) */}
+              {vid.youtubeId &&
+                (isEmbedOpen ? (
+                  <div className="aspect-video w-full rounded-xl overflow-hidden bg-slate-950 border border-slate-200">
+                    <iframe
+                      title={vid.title}
+                      src={`https://www.youtube-nocookie.com/embed/${vid.youtubeId}?autoplay=1&rel=0`}
+                      loading="lazy"
+                      className="w-full h-full"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                    />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setExpandedEmbedId(vid.id)}
+                    aria-label={`Play ${vid.title}`}
+                    className="group relative aspect-video w-full rounded-xl overflow-hidden bg-slate-900 border border-slate-200 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+                  >
+                    <img
+                      src={`https://i.ytimg.com/vi/${vid.youtubeId}/hqdefault.jpg`}
+                      alt={vid.title}
+                      loading="lazy"
+                      className="w-full h-full object-cover opacity-85 group-hover:opacity-95 transition-opacity"
+                    />
+                    <div className="absolute inset-0 bg-slate-950/30 group-hover:bg-slate-950/20 flex flex-col items-center justify-center gap-2 transition-colors">
+                      <span className="w-12 h-12 rounded-full bg-white/95 text-slate-900 shadow-md flex items-center justify-center group-hover:scale-105 transition-transform">
+                        <Play className="w-5 h-5 fill-current ml-0.5" aria-hidden="true" />
+                      </span>
+                      <span className="px-3 py-1 rounded-lg bg-slate-950/80 text-white text-xs font-semibold">
+                        Tap to Play Video
+                      </span>
+                    </div>
+                  </button>
+                ))}
+
+              {/* Well-Spaced 2-Column Action Buttons */}
+              <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-slate-100">
+                {vid.youtubeId ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedEmbedId((curr) => (curr === vid.id ? null : vid.id))
+                    }
+                    className={`min-h-[44px] px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors ${
+                      isEmbedOpen
+                        ? 'bg-slate-200 hover:bg-slate-300 text-slate-900'
+                        : 'bg-slate-900 hover:bg-indigo-700 text-white'
+                    }`}
+                  >
+                    {isEmbedOpen ? (
+                      <>
+                        <Square className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true" />
+                        <span>Hide Player</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Play Video</span>
+                      </>
+                    )}
+                  </button>
+                ) : (
+                  <a
+                    href={ytSearchUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Watch on YouTube</span>
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveVideo(vid);
+                    void handleGenerateVideoNotes(vid, false);
+                  }}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>AI Lecture Notes</span>
+                </button>
+              </div>
+            </article>
+          );
+        })}
       </div>
 
       {totalPages > 1 && (
-        <div className="flex items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-4 py-3 text-xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl p-4 text-xs">
           <span className="text-slate-600 tabular-nums">
             Showing {(page - 1) * PAGE_SIZE + 1}–
             {Math.min(page * PAGE_SIZE, filteredVideos.length)} of{' '}
             {filteredVideos.length} lectures
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-between sm:justify-end gap-2">
             <button
               type="button"
               disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 disabled:opacity-40 font-semibold text-slate-700 inline-flex items-center gap-1"
+              onClick={() => {
+                setPage((p) => Math.max(1, p - 1));
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 disabled:opacity-40 font-semibold text-slate-700 inline-flex items-center gap-1"
             >
               <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Prev</span>
@@ -753,8 +841,11 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
             <button
               type="button"
               disabled={page >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 disabled:opacity-40 font-semibold text-slate-700 inline-flex items-center gap-1"
+              onClick={() => {
+                setPage((p) => Math.min(totalPages, p + 1));
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="min-h-[40px] px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 disabled:opacity-40 font-semibold text-slate-700 inline-flex items-center gap-1"
             >
               <span>Next</span>
               <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />

@@ -10,16 +10,16 @@ import {
   BookOpenText,
   CalendarDays,
   CheckCircle2,
-  Crown,
   Flame,
   Home,
   Loader2,
   LogIn,
-  LogOut,
   Newspaper,
+  UserCircle2,
   X,
 } from 'lucide-react';
-import { AuthScreen } from './components/AuthScreen';
+import { AccountView } from './components/AccountView';
+import { AuthScreen, SessionAlertBanner } from './components/AuthScreen';
 import { CurrentAffairsTab } from './components/CurrentAffairsTab';
 import { DashboardHome } from './components/DashboardHome';
 import { LearnTab } from './components/LearnTab';
@@ -30,15 +30,39 @@ import { StudyPlanTab } from './components/StudyPlanTab';
 import { TestSeriesTab } from './components/TestSeriesTab';
 import {
   activateGuestTrial,
+  clearGuestTrial,
+  clearStoredSessionState,
+  computeStreakMetrics,
+  consumePendingFreshSessionToken,
+  EMPTY_USER_PROGRESS,
+  fetchActiveSessionIdFromCloud,
+  fetchActiveUserSubscription,
   fetchOrCreateUserProfile,
   getGuestTrialStatus,
+  getLastActivityTimestamp,
+  getStoredSessionToken,
   getSupabaseClient,
+  getTodayISTISO,
   GuestTrialStatus,
   isOwnerEmail,
+  isSessionIdleExpired,
+  loadLocalAccountMeta,
+  loadLocalUserProgress,
   loadStudyPlanFromCloud,
+  loadUserProgressFromCloud,
+  mergeUserProgressRecords,
+  prepareFreshSessionToken,
+  recordLastActivity,
+  registerActiveSessionInCloud,
+  saveLocalAccountMeta,
+  saveLocalUserProgress,
   saveStudyPlanToCloud,
+  saveUserProgressToCloud,
+  updateUserAccountDetails,
   updateUserProfileSettings,
   UserProfile,
+  UserProgressRecord,
+  UserSubscription,
 } from './lib/supabase';
 import {
   EXAM_CONFIGS,
@@ -55,7 +79,7 @@ import {
   TabId,
   TestAttemptResult,
 } from './types';
-import { getCached, setCached } from './utils/cache';
+import { setCached } from './utils/cache';
 import { generateReliableAI, PROD_CACHE_VERSION } from './utils/geminiService';
 
 function detectVerificationRedirect(): boolean {
@@ -78,38 +102,13 @@ function detectRecoveryRedirect(): boolean {
   return `${hash}&${search}`.includes('type=recovery');
 }
 
-function getTodayISTISO(): string {
-  return new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
-}
-
-const TODAY_ISO = getTodayISTISO();
 const DEFAULT_EXAM_DATE_ISO = '2027-01-15';
 const LANG_STORAGE_KEY = 'sankalp_lang_v16';
-
-function buildInitialWeeklyActivity(todayISO: string): DailyActivity[] {
-  const [y, m, d] = todayISO.split('-').map(Number);
-  const sampleMins = [240, 300, 210, 360, 270, 320, 0];
-  return [-6, -5, -4, -3, -2, -1, 0].map((offset, idx) => {
-    const dt = new Date(Date.UTC(y, m - 1, d + offset));
-    const dateISO = dt.toISOString().slice(0, 10);
-    const label = dt.toLocaleDateString('en-IN', {
-      weekday: 'short',
-      timeZone: 'UTC',
-    });
-    return {
-      dateISO,
-      label,
-      active: offset < 0,
-      minutesStudied: sampleMins[idx],
-    };
-  });
-}
-
-const INITIAL_WEEKLY_ACTIVITY: DailyActivity[] = buildInitialWeeklyActivity(TODAY_ISO);
-
-const COMPLETED_NOTES_KEY = 'sankalp_progress_completed_notes_v1';
-const TEST_RESULTS_KEY = 'sankalp_progress_test_results_v1';
-const STREAK_KEY = 'sankalp_progress_streak_v1';
+const LEGACY_DUMMY_PROGRESS_KEYS = [
+  'sankalp_progress_completed_notes_v1',
+  'sankalp_progress_test_results_v1',
+  'sankalp_progress_streak_v1',
+];
 
 function getPlanStorageKey(
   exam: ExamId,
@@ -123,10 +122,16 @@ export default function App() {
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [userSession, setUserSession] = useState<Session | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [activeSubscription, setActiveSubscription] =
+    useState<UserSubscription | null>(null);
+  const [guestUsername, setGuestUsername] = useState<string | null>(
+    () => loadLocalAccountMeta(null).username ?? null
+  );
   const [guestTrial, setGuestTrial] = useState<GuestTrialStatus>(() =>
     getGuestTrialStatus()
   );
   const [showAuthOverlay, setShowAuthOverlay] = useState<boolean>(false);
+  const [sessionAlert, setSessionAlert] = useState<SessionAlertBanner | null>(null);
   const [previewAsFreeUser, setPreviewAsFreeUser] = useState<boolean>(false);
   const [showUpgradeModal, setShowUpgradeModal] = useState<boolean>(false);
   const [emailVerifiedToast, setEmailVerifiedToast] = useState<boolean>(false);
@@ -157,6 +162,9 @@ export default function App() {
     detectVerificationRedirect()
   );
   const activePlanRequestRef = useRef<AbortController | null>(null);
+  const isForcingLogoutRef = useRef<boolean>(false);
+  const sessionRegistrationPromiseRef = useRef<Promise<void> | null>(null);
+  const lastActivityWriteRef = useRef<number>(0);
   const userSessionRef = useRef<Session | null>(null);
   userSessionRef.current = userSession;
   const selectedExamRef = useRef<ExamId>(selectedExam);
@@ -180,42 +188,61 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
+    const activeUserId = userSessionRef.current?.user?.id;
+    saveLocalAccountMeta(activeUserId ?? null, { preferred_language: lang });
+    if (activeUserId) {
+      void getSupabaseClient().then((client) => {
+        if (client) {
+          void updateUserProfileSettings(client, activeUserId, {
+            preferred_language: lang,
+          });
+        }
+      });
+    }
   }, []);
 
+  const [todayISO, setTodayISO] = useState<string>(() => getTodayISTISO());
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [planTopicRequest, setPlanTopicRequest] =
     useState<PlanTopicNoteRequest | null>(null);
-  const [completedNoteIds, setCompletedNoteIds] = useState<string[]>(() => {
-    const cached = getCached<string[]>(COMPLETED_NOTES_KEY);
-    return cached?.data ?? ['polity-schedules', 'history-gandhi', 'current-affairs-2026'];
-  });
 
-  // Test Series results persisted in localStorage
-  const [testResults, setTestResults] = useState<TestAttemptResult[]>(() => {
-    const cached = getCached<TestAttemptResult[]>(TEST_RESULTS_KEY);
-    return cached?.data ?? [];
-  });
+  // Real Per-User Progress & Streak state (starts at 0 Days, 0 Best, 0/7d, 0% Syllabus)
+  const [progressRecord, setProgressRecord] = useState<UserProgressRecord>(() =>
+    getGuestTrialStatus().active ? loadLocalUserProgress(null) : { ...EMPTY_USER_PROGRESS }
+  );
+  const progressRecordRef = useRef<UserProgressRecord>(progressRecord);
+  progressRecordRef.current = progressRecord;
 
-  // Progress & Streak state persisted in localStorage
-  const initialStreak = getCached<{
-    streakDays: number;
-    bestStreak: number;
-    checkedInToday: boolean;
-    weeklyActivity: DailyActivity[];
-  }>(STREAK_KEY)?.data;
+  const streakMetrics = computeStreakMetrics(
+    progressRecord.activeDates,
+    progressRecord.bestStreak,
+    todayISO
+  );
+  const streakDays = streakMetrics.streakDays;
+  const bestStreak = streakMetrics.bestStreak;
+  const checkedInToday = streakMetrics.checkedInToday;
+  const weeklyActivity: DailyActivity[] = streakMetrics.weeklyActivity;
+  const completedNoteIds = progressRecord.completedNoteIds;
+  const testResults = progressRecord.testResults;
 
-  const [streakDays, setStreakDays] = useState<number>(
-    initialStreak?.streakDays ?? 12
-  );
-  const [bestStreak, setBestStreak] = useState<number>(
-    initialStreak?.bestStreak ?? 18
-  );
-  const [checkedInToday, setCheckedInToday] = useState<boolean>(
-    initialStreak?.checkedInToday ?? false
-  );
-  const [weeklyActivity, setWeeklyActivity] = useState<DailyActivity[]>(
-    initialStreak?.weeklyActivity ?? INITIAL_WEEKLY_ACTIVITY
-  );
+  // Purge legacy hardcoded dummy v1 localStorage keys & refresh IST date across midnight
+  useEffect(() => {
+    try {
+      LEGACY_DUMMY_PROGRESS_KEYS.forEach((k) => window.localStorage.removeItem(k));
+    } catch {
+      // Ignore storage errors
+    }
+    const syncDate = () => {
+      const current = getTodayISTISO();
+      setTodayISO((prev) => (prev !== current ? current : prev));
+    };
+    const timer = window.setInterval(syncDate, 60 * 1000);
+    window.addEventListener('focus', syncDate);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', syncDate);
+    };
+  }, []);
 
   const fetchAiStudyPlan = useCallback(
     async (
@@ -225,8 +252,9 @@ export default function App() {
       forceRefresh = false,
       syncUserId?: string
     ) => {
+      const currentToday = getTodayISTISO();
       const storageKey = getPlanStorageKey(exam, targetDate, hours);
-      const cloudCacheKey = `plan_v8_${exam}_${TODAY_ISO}_${targetDate}_${hours.toFixed(1)}_${PROD_CACHE_VERSION}`;
+      const cloudCacheKey = `plan_v8_${exam}_${currentToday}_${targetDate}_${hours.toFixed(1)}_${PROD_CACHE_VERSION}`;
       const effectiveUserId = syncUserId ?? userSessionRef.current?.user?.id;
       const accessToken = userSessionRef.current?.access_token ?? null;
 
@@ -246,7 +274,7 @@ export default function App() {
           endpoint: '/api/study-plan/generate',
           body: {
             examId: exam,
-            startDateISO: TODAY_ISO,
+            startDateISO: currentToday,
             examDateISO: targetDate,
             dailyHours: hours,
           },
@@ -262,13 +290,13 @@ export default function App() {
             return null;
           },
           fallbackValue: () => ({
-            schedule: generateStudySchedule(exam, TODAY_ISO, targetDate, hours, true),
+            schedule: generateStudySchedule(exam, currentToday, targetDate, hours, false),
           }),
         });
 
         const safeSchedule = Array.isArray(result.data.schedule)
           ? result.data.schedule
-          : generateStudySchedule(exam, TODAY_ISO, targetDate, hours, true);
+          : generateStudySchedule(exam, currentToday, targetDate, hours, false);
 
         setSchedule(safeSchedule);
         setPlanTimestamp(result.timestamp);
@@ -298,7 +326,7 @@ export default function App() {
         setSchedule((prev) =>
           Array.isArray(prev) && prev.length > 0
             ? prev
-            : generateStudySchedule(exam, TODAY_ISO, targetDate, hours, true)
+            : generateStudySchedule(exam, currentToday, targetDate, hours, false)
         );
       } finally {
         if (activePlanRequestRef.current === controller) {
@@ -310,12 +338,34 @@ export default function App() {
   );
 
   const syncFromCloud = useCallback(
-    async (client: SupabaseClient, userId: string, email: string | undefined) => {
-      const profile = await fetchOrCreateUserProfile(client, userId, email, {
-        selectedExam: selectedExamRef.current,
-        targetDate: examDateRef.current,
-        dailyHours: dailyHoursRef.current,
-      });
+    async (
+      client: SupabaseClient,
+      userId: string,
+      email: string | undefined,
+      metadataUsername?: string
+    ) => {
+      // Immediately load this specific user's local progress (or clean 0s for a new user)
+      const localProgress = loadLocalUserProgress(userId);
+      progressRecordRef.current = localProgress;
+      setProgressRecord(localProgress);
+
+      const [profile, activeSub, cloudProgress] = await Promise.all([
+        fetchOrCreateUserProfile(client, userId, email, {
+          selectedExam: selectedExamRef.current,
+          targetDate: examDateRef.current,
+          dailyHours: dailyHoursRef.current,
+          username: metadataUsername,
+        }),
+        fetchActiveUserSubscription(client, userId),
+        loadUserProgressFromCloud(client, userId),
+      ]);
+
+      setActiveSubscription(activeSub);
+
+      const mergedProgress = mergeUserProgressRecords(localProgress, cloudProgress);
+      progressRecordRef.current = mergedProgress;
+      setProgressRecord(mergedProgress);
+      saveLocalUserProgress(userId, mergedProgress);
 
       const targetExam = profile?.selected_exam ?? selectedExamRef.current;
       const targetDate = profile?.target_date ?? examDateRef.current;
@@ -326,6 +376,17 @@ export default function App() {
         setSelectedExam(targetExam);
         setExamDateISO(targetDate);
         setDailyHours(targetHours);
+        if (profile.preferred_language) {
+          setNoteLanguage(profile.preferred_language);
+          try {
+            window.localStorage.setItem(
+              LANG_STORAGE_KEY,
+              profile.preferred_language
+            );
+          } catch {
+            // Ignore storage quota errors
+          }
+        }
       }
 
       const cloudPlan = await loadStudyPlanFromCloud(client, userId, targetExam);
@@ -344,6 +405,104 @@ export default function App() {
       }
     },
     [fetchAiStudyPlan]
+  );
+
+  const forceLogoutWithReason = useCallback(
+    async (reason: 'other_device' | 'idle_timeout') => {
+      if (isForcingLogoutRef.current) return;
+      isForcingLogoutRef.current = true;
+      try {
+        clearStoredSessionState();
+        const client = await getSupabaseClient();
+        if (client) {
+          await client.auth.signOut({ scope: 'local' });
+        }
+        setUserSession(null);
+        setUserProfile(null);
+        setActiveSubscription(null);
+        setPreviewAsFreeUser(false);
+        setActiveTab('home');
+        setGuestUsername(loadLocalAccountMeta(null).username ?? null);
+        const guestProgress = loadLocalUserProgress(null);
+        progressRecordRef.current = guestProgress;
+        setProgressRecord(guestProgress);
+        setGuestTrial(getGuestTrialStatus());
+        setSessionAlert({
+          type: reason,
+          message:
+            reason === 'other_device'
+              ? 'Logged out because your account was signed in on another device.'
+              : 'Session expired due to 30 minutes of inactivity. Please log in again.',
+        });
+        setShowAuthOverlay(true);
+      } finally {
+        window.setTimeout(() => {
+          isForcingLogoutRef.current = false;
+        }, 500);
+      }
+    },
+    []
+  );
+
+  const ensureOrVerifyDeviceSession = useCallback(
+    async (
+      client: SupabaseClient,
+      userId: string,
+      freshTokenOverride?: string | null
+    ): Promise<boolean> => {
+      if (freshTokenOverride) {
+        const reg = registerActiveSessionInCloud(
+          client,
+          userId,
+          freshTokenOverride
+        ).then(() => undefined);
+        sessionRegistrationPromiseRef.current = reg;
+        await reg;
+        if (sessionRegistrationPromiseRef.current === reg) {
+          sessionRegistrationPromiseRef.current = null;
+        }
+        return true;
+      }
+
+      if (sessionRegistrationPromiseRef.current) {
+        await sessionRegistrationPromiseRef.current;
+      }
+
+      if (isSessionIdleExpired()) {
+        await forceLogoutWithReason('idle_timeout');
+        return false;
+      }
+      if (!getLastActivityTimestamp()) {
+        recordLastActivity(Date.now());
+      }
+
+      const { activeSessionId } = await fetchActiveSessionIdFromCloud(
+        client,
+        userId
+      );
+      const localToken = getStoredSessionToken();
+
+      if (activeSessionId && activeSessionId !== localToken) {
+        await forceLogoutWithReason('other_device');
+        return false;
+      }
+
+      if (!activeSessionId) {
+        const claimed = localToken || prepareFreshSessionToken();
+        consumePendingFreshSessionToken();
+        const reg = registerActiveSessionInCloud(client, userId, claimed).then(
+          () => undefined
+        );
+        sessionRegistrationPromiseRef.current = reg;
+        await reg;
+        if (sessionRegistrationPromiseRef.current === reg) {
+          sessionRegistrationPromiseRef.current = null;
+        }
+      }
+
+      return true;
+    },
+    [forceLogoutWithReason]
   );
 
   // Initialize Supabase Auth listener & hydrate user or active guest session
@@ -367,35 +526,24 @@ export default function App() {
       if (!mounted) return;
 
       if (data.session?.user) {
-        setUserSession(data.session);
-        setShowAuthOverlay(false);
-        if (detectRecoveryRedirect()) {
-          setShowRecoveryModal(true);
-        } else if (hadVerificationRedirectRef.current) {
-          hadVerificationRedirectRef.current = false;
-          setEmailVerifiedToast(true);
-          window.history.replaceState(
-            {},
-            document.title,
-            window.location.pathname
-          );
+        const isRedirectLogin =
+          detectRecoveryRedirect() || hadVerificationRedirectRef.current;
+        const freshToken = isRedirectLogin ? prepareFreshSessionToken() : null;
+        if (isRedirectLogin) {
+          consumePendingFreshSessionToken();
         }
-        await syncFromCloud(client, data.session.user.id, data.session.user.email);
-      } else if (getGuestTrialStatus().active) {
-        void fetchAiStudyPlan('UPSC', DEFAULT_EXAM_DATE_ISO, 6, false);
-      }
 
-      if (mounted) {
-        setAuthReady(true);
-      }
-
-      const { data: sub } = client.auth.onAuthStateChange((event, nextSession) => {
+        const sessionValid = await ensureOrVerifyDeviceSession(
+          client,
+          data.session.user.id,
+          freshToken
+        );
         if (!mounted) return;
-        setUserSession(nextSession);
-        if (event === 'PASSWORD_RECOVERY') {
-          setShowAuthOverlay(false);
-          setShowRecoveryModal(true);
-        } else if (event === 'SIGNED_IN' && nextSession?.user) {
+
+        if (sessionValid) {
+          clearGuestTrial();
+          setGuestTrial(getGuestTrialStatus());
+          setUserSession(data.session);
           setShowAuthOverlay(false);
           if (detectRecoveryRedirect()) {
             setShowRecoveryModal(true);
@@ -408,10 +556,99 @@ export default function App() {
               window.location.pathname
             );
           }
-          void syncFromCloud(client, nextSession.user.id, nextSession.user.email);
-        } else if (event === 'SIGNED_OUT') {
-          setUserProfile(null);
+          const metaUsername =
+            typeof data.session.user.user_metadata?.username === 'string'
+              ? data.session.user.user_metadata.username
+              : undefined;
+          await syncFromCloud(
+            client,
+            data.session.user.id,
+            data.session.user.email,
+            metaUsername
+          );
+        }
+      } else if (getGuestTrialStatus().active) {
+        void fetchAiStudyPlan('UPSC', DEFAULT_EXAM_DATE_ISO, 6, false);
+      }
+
+      if (mounted) {
+        setAuthReady(true);
+      }
+
+      const { data: sub } = client.auth.onAuthStateChange((event, nextSession) => {
+        if (!mounted) return;
+        if (isForcingLogoutRef.current) return;
+
+        if (event === 'PASSWORD_RECOVERY' && nextSession?.user) {
+          const freshToken = prepareFreshSessionToken();
+          consumePendingFreshSessionToken();
+          setUserSession(nextSession);
+          setSessionAlert(null);
+          setShowAuthOverlay(false);
+          setShowRecoveryModal(true);
+          void ensureOrVerifyDeviceSession(
+            client,
+            nextSession.user.id,
+            freshToken
+          );
+        } else if (event === 'SIGNED_IN' && nextSession?.user) {
+          const pendingToken = consumePendingFreshSessionToken();
+          const isRedirectLogin =
+            detectRecoveryRedirect() || hadVerificationRedirectRef.current;
+          const freshToken =
+            pendingToken || (isRedirectLogin ? prepareFreshSessionToken() : null);
+          if (isRedirectLogin && !pendingToken) {
+            consumePendingFreshSessionToken();
+          }
+
+          clearGuestTrial();
           setGuestTrial(getGuestTrialStatus());
+          setUserSession(nextSession);
+          setSessionAlert(null);
+          setShowAuthOverlay(false);
+
+          if (detectRecoveryRedirect()) {
+            setShowRecoveryModal(true);
+          } else if (hadVerificationRedirectRef.current) {
+            hadVerificationRedirectRef.current = false;
+            setEmailVerifiedToast(true);
+            window.history.replaceState(
+              {},
+              document.title,
+              window.location.pathname
+            );
+          }
+
+          const metaUsername =
+            typeof nextSession.user.user_metadata?.username === 'string'
+              ? nextSession.user.user_metadata.username
+              : undefined;
+
+          void ensureOrVerifyDeviceSession(
+            client,
+            nextSession.user.id,
+            freshToken
+          ).then((valid) => {
+            if (valid && mounted) {
+              void syncFromCloud(
+                client,
+                nextSession.user.id,
+                nextSession.user.email,
+                metaUsername
+              );
+            }
+          });
+        } else if (event === 'SIGNED_OUT') {
+          setUserSession(null);
+          setUserProfile(null);
+          setActiveSubscription(null);
+          setGuestUsername(loadLocalAccountMeta(null).username ?? null);
+          const guestProgress = loadLocalUserProgress(null);
+          progressRecordRef.current = guestProgress;
+          setProgressRecord(guestProgress);
+          setGuestTrial(getGuestTrialStatus());
+        } else if (nextSession) {
+          setUserSession(nextSession);
         }
       });
 
@@ -425,7 +662,125 @@ export default function App() {
       unsubscribe?.();
       activePlanRequestRef.current?.abort();
     };
-  }, [fetchAiStudyPlan, syncFromCloud]);
+  }, [ensureOrVerifyDeviceSession, fetchAiStudyPlan, syncFromCloud]);
+
+  // Single Active Session Enforcement (Realtime + visibilitychange) & 30-Minute Idle Timeout
+  useEffect(() => {
+    const userId = userSession?.user?.id;
+    if (!userId) return;
+
+    let cancelled = false;
+    let channel: ReturnType<SupabaseClient['channel']> | null = null;
+
+    if (!getLastActivityTimestamp()) {
+      const now = Date.now();
+      lastActivityWriteRef.current = now;
+      recordLastActivity(now);
+    }
+
+    const updateActivityThrottled = () => {
+      const now = Date.now();
+      if (now - lastActivityWriteRef.current >= 10_000) {
+        lastActivityWriteRef.current = now;
+        recordLastActivity(now);
+      }
+    };
+
+    const runSessionChecks = async () => {
+      if (cancelled || isForcingLogoutRef.current) return;
+      if (isSessionIdleExpired()) {
+        await forceLogoutWithReason('idle_timeout');
+        return;
+      }
+      const client = await getSupabaseClient();
+      if (!client || cancelled) return;
+      if (sessionRegistrationPromiseRef.current) {
+        await sessionRegistrationPromiseRef.current;
+      }
+      const { activeSessionId } = await fetchActiveSessionIdFromCloud(
+        client,
+        userId
+      );
+      if (cancelled) return;
+      const localToken = getStoredSessionToken();
+      if (activeSessionId && activeSessionId !== localToken) {
+        await forceLogoutWithReason('other_device');
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      void runSessionChecks();
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'click',
+    ];
+    activityEvents.forEach((evt) =>
+      window.addEventListener(evt, updateActivityThrottled, { passive: true })
+    );
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    const intervalId = window.setInterval(() => {
+      if (isSessionIdleExpired()) {
+        void forceLogoutWithReason('idle_timeout');
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        void runSessionChecks();
+      }
+    }, 30 * 1000);
+
+    void getSupabaseClient().then((client) => {
+      if (!client || cancelled) return;
+      channel = client
+        .channel(`profile-session-${userId}`)
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'profiles',
+            filter: `id=eq.${userId}`,
+          },
+          (payload) => {
+            if (cancelled || isForcingLogoutRef.current) return;
+            const nextRow = (payload.new || {}) as Record<string, unknown>;
+            const remoteId =
+              typeof nextRow.active_session_id === 'string'
+                ? nextRow.active_session_id.trim()
+                : '';
+            const localToken = getStoredSessionToken();
+            if (remoteId && remoteId !== localToken) {
+              void forceLogoutWithReason('other_device');
+            }
+          }
+        )
+        .subscribe();
+    });
+
+    return () => {
+      cancelled = true;
+      activityEvents.forEach((evt) =>
+        window.removeEventListener(evt, updateActivityThrottled)
+      );
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.clearInterval(intervalId);
+      if (channel) {
+        void getSupabaseClient().then((client) => {
+          if (client && channel) {
+            void client.removeChannel(channel);
+          }
+        });
+      }
+    };
+  }, [userSession?.user?.id, forceLogoutWithReason]);
 
   // Persist schedule status edits back into localStorage + Supabase study_plans
   const persistSchedule = (nextSchedule: StudyDay[]) => {
@@ -458,35 +813,49 @@ export default function App() {
     }
   };
 
-  const persistStreakState = (
-    nextStreak: number,
-    nextBest: number,
-    nextCheckedIn: boolean,
-    nextActivity: DailyActivity[]
-  ) => {
-    setCached(STREAK_KEY, {
-      streakDays: nextStreak,
-      bestStreak: nextBest,
-      checkedInToday: nextCheckedIn,
-      weeklyActivity: nextActivity,
-    });
-  };
+  const commitProgressUpdate = useCallback(
+    (updater: (prev: UserProgressRecord) => UserProgressRecord) => {
+      const currentToday = getTodayISTISO();
+      setTodayISO((prev) => (prev !== currentToday ? currentToday : prev));
+      const prev = progressRecordRef.current;
+      const draft = updater(prev);
+      const metrics = computeStreakMetrics(
+        draft.activeDates,
+        draft.bestStreak,
+        currentToday
+      );
+      const next: UserProgressRecord = {
+        ...draft,
+        activeDates: metrics.cleanDates,
+        bestStreak: metrics.bestStreak,
+        updatedAt: new Date().toISOString(),
+      };
+      progressRecordRef.current = next;
+      setProgressRecord(next);
 
-  const markTodayActive = () => {
-    if (checkedInToday) return;
-    const nextStreak = streakDays + 1;
-    const nextBest = Math.max(bestStreak, nextStreak);
-    const nextActivity = weeklyActivity.map((d) =>
-      d.dateISO === TODAY_ISO
-        ? { ...d, active: true, minutesStudied: Math.round(dailyHours * 60) }
-        : d
-    );
-    setCheckedInToday(true);
-    setStreakDays(nextStreak);
-    setBestStreak(nextBest);
-    setWeeklyActivity(nextActivity);
-    persistStreakState(nextStreak, nextBest, true, nextActivity);
-  };
+      const activeUserId = userSessionRef.current?.user?.id ?? null;
+      saveLocalUserProgress(activeUserId, next);
+      if (activeUserId) {
+        void getSupabaseClient().then((client) => {
+          if (client) {
+            void saveUserProgressToCloud(client, activeUserId, next);
+          }
+        });
+      }
+    },
+    []
+  );
+
+  const markTodayActive = useCallback(() => {
+    const currentToday = getTodayISTISO();
+    commitProgressUpdate((prev) => {
+      if (prev.activeDates.includes(currentToday)) return prev;
+      return {
+        ...prev,
+        activeDates: [...prev.activeDates, currentToday],
+      };
+    });
+  }, [commitProgressUpdate]);
 
   const handleSelectExam = (exam: ExamId) => {
     setSelectedExam(exam);
@@ -558,14 +927,83 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    clearStoredSessionState();
+    setSessionAlert(null);
     const client = await getSupabaseClient();
     if (client) {
-      await client.auth.signOut();
+      await client.auth.signOut({ scope: 'local' });
     }
     setUserSession(null);
     setUserProfile(null);
+    setActiveSubscription(null);
     setPreviewAsFreeUser(false);
+    setActiveTab('home');
+    setGuestUsername(loadLocalAccountMeta(null).username ?? null);
+    const guestProgress = loadLocalUserProgress(null);
+    progressRecordRef.current = guestProgress;
+    setProgressRecord(guestProgress);
     setGuestTrial(getGuestTrialStatus());
+  };
+
+  const handleSaveProfileDetails = async (details: {
+    username: string;
+    selectedExam: ExamId;
+    language: NoteLanguage;
+  }): Promise<{ success: boolean; error?: string }> => {
+    const cleanUsername = details.username.trim();
+    const activeUserId = userSessionRef.current?.user?.id;
+
+    handleChangeLanguage(details.language);
+    if (details.selectedExam !== selectedExam) {
+      handleSelectExam(details.selectedExam);
+    }
+
+    if (!activeUserId) {
+      saveLocalAccountMeta(null, {
+        username: cleanUsername,
+        preferred_language: details.language,
+      });
+      setGuestUsername(cleanUsername);
+      return { success: true };
+    }
+
+    const client = await getSupabaseClient();
+    if (!client) {
+      return {
+        success: false,
+        error: 'Cloud account service is currently unavailable.',
+      };
+    }
+
+    const res = await updateUserAccountDetails(client, activeUserId, {
+      username: cleanUsername,
+      selected_exam: details.selectedExam,
+      preferred_language: details.language,
+    });
+
+    if (res.success) {
+      setUserProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              username: cleanUsername,
+              selected_exam: details.selectedExam,
+              preferred_language: details.language,
+            }
+          : {
+              id: activeUserId,
+              email: userSessionRef.current?.user?.email,
+              username: cleanUsername,
+              selected_exam: details.selectedExam,
+              target_date: examDateRef.current,
+              daily_hours: dailyHoursRef.current,
+              preferred_language: details.language,
+              is_pro: isOwnerEmail(userSessionRef.current?.user?.email),
+            }
+      );
+    }
+
+    return res;
   };
 
   const handleCompletePasswordRecovery = async (e: React.FormEvent) => {
@@ -614,16 +1052,21 @@ export default function App() {
     const client = await getSupabaseClient();
     if (!client) return false;
 
-    const freshProfile = await fetchOrCreateUserProfile(
-      client,
-      activeUser.id,
-      activeUser.email,
-      {
+    const metaUsername =
+      typeof activeUser.user_metadata?.username === 'string'
+        ? activeUser.user_metadata.username
+        : undefined;
+
+    const [freshProfile, freshSub] = await Promise.all([
+      fetchOrCreateUserProfile(client, activeUser.id, activeUser.email, {
         selectedExam: selectedExamRef.current,
         targetDate: examDateRef.current,
         dailyHours: dailyHoursRef.current,
-      }
-    );
+        username: metaUsername,
+      }),
+      fetchActiveUserSubscription(client, activeUser.id),
+    ]);
+    setActiveSubscription(freshSub);
     if (freshProfile) {
       setUserProfile(freshProfile);
       return freshProfile.is_pro;
@@ -671,26 +1114,36 @@ export default function App() {
   };
 
   const handleToggleCompleteNote = (noteId: string) => {
-    setCompletedNoteIds((prev) => {
-      const exists = prev.includes(noteId);
-      const next = exists
-        ? prev.filter((id) => id !== noteId)
-        : [...prev, noteId];
-      if (!exists) {
-        markTodayActive();
-      }
-      setCached(COMPLETED_NOTES_KEY, next);
-      return next;
+    const currentToday = getTodayISTISO();
+    commitProgressUpdate((prev) => {
+      const exists = prev.completedNoteIds.includes(noteId);
+      const nextNotes = exists
+        ? prev.completedNoteIds.filter((id) => id !== noteId)
+        : [...prev.completedNoteIds, noteId];
+      const nextDates =
+        !exists && !prev.activeDates.includes(currentToday)
+          ? [...prev.activeDates, currentToday]
+          : prev.activeDates;
+      return {
+        ...prev,
+        completedNoteIds: nextNotes,
+        activeDates: nextDates,
+      };
     });
   };
 
   const handleSaveTestResult = (result: TestAttemptResult) => {
-    setTestResults((prev) => {
-      const next = [result, ...prev];
-      setCached(TEST_RESULTS_KEY, next);
-      return next;
+    const currentToday = getTodayISTISO();
+    commitProgressUpdate((prev) => {
+      const nextDates = prev.activeDates.includes(currentToday)
+        ? prev.activeDates
+        : [...prev.activeDates, currentToday];
+      return {
+        ...prev,
+        testResults: [result, ...prev.testResults],
+        activeDates: nextDates,
+      };
     });
-    markTodayActive();
   };
 
   const navItems: {
@@ -708,6 +1161,16 @@ export default function App() {
   const activeExamLabel = EXAM_CONFIGS[selectedExam].label;
   const accessToken = userSession?.access_token ?? null;
   const userEmail = userSession?.user?.email ?? null;
+  const metaUsername =
+    typeof userSession?.user?.user_metadata?.username === 'string'
+      ? userSession.user.user_metadata.username.trim()
+      : '';
+  const resolvedUsername = userSession
+    ? userProfile?.username ||
+      metaUsername ||
+      loadLocalAccountMeta(userSession.user.id).username ||
+      null
+    : guestUsername;
   const isOwner = isOwnerEmail(userEmail);
   const isProMember = isOwner ? !previewAsFreeUser : Boolean(userProfile?.is_pro);
 
@@ -726,10 +1189,23 @@ export default function App() {
     return (
       <AuthScreen
         guestTrialExpired={guestTrial.expired}
-        onAuthSuccess={() => setShowAuthOverlay(false)}
-        onContinueAsGuest={handleContinueAsGuest}
+        sessionAlert={sessionAlert}
+        onDismissSessionAlert={() => setSessionAlert(null)}
+        onAuthSuccess={(session) => {
+          if (session) {
+            setUserSession(session);
+          }
+          setSessionAlert(null);
+          setShowAuthOverlay(false);
+        }}
+        onContinueAsGuest={() => {
+          setSessionAlert(null);
+          handleContinueAsGuest();
+        }}
         onCancelModal={
-          guestTrial.active ? () => setShowAuthOverlay(false) : undefined
+          guestTrial.active && !sessionAlert
+            ? () => setShowAuthOverlay(false)
+            : undefined
         }
       />
     );
@@ -813,7 +1289,7 @@ export default function App() {
 
             {userSession ? (
               <div className="flex items-center gap-1.5">
-                {isOwner && previewAsFreeUser ? (
+                {isOwner && previewAsFreeUser && (
                   <button
                     type="button"
                     onClick={() => setPreviewAsFreeUser(false)}
@@ -822,38 +1298,48 @@ export default function App() {
                   >
                     <span>Preview: Free</span>
                   </button>
-                ) : isProMember ? (
-                  <span
-                    title={userEmail || 'Signed in'}
-                    className="hidden sm:inline-flex px-2 py-1 rounded-lg border bg-amber-50 border-amber-300 text-amber-900 text-[11px] font-bold items-center gap-1 whitespace-nowrap"
-                  >
-                    <Crown className="w-3 h-3 text-amber-600" aria-hidden="true" />
-                    <span>{isOwner ? 'Owner Pro' : 'Pro'}</span>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setShowUpgradeModal(true)}
-                    className="min-h-[30px] px-2 py-1 rounded-lg border bg-slate-100 border-slate-200 hover:bg-amber-50 hover:border-amber-200 text-slate-700 hover:text-amber-900 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
-                  >
-                    <span>Pro</span>
-                  </button>
                 )}
                 <button
                   type="button"
-                  onClick={() => void handleSignOut()}
-                  aria-label="Sign out"
-                  className="min-h-[34px] px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                  onClick={() => {
+                    setActiveTab('account');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  aria-label="Open Account and Profile settings"
+                  aria-current={activeTab === 'account' ? 'page' : undefined}
+                  className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                    activeTab === 'account'
+                      ? 'bg-blue-700 border-blue-700 text-white'
+                      : 'bg-slate-100 border-slate-200 hover:bg-slate-200 text-slate-800'
+                  }`}
                 >
-                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span className="hidden md:inline">Sign Out</span>
+                  <UserCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline max-w-[96px] truncate">
+                    {resolvedUsername && !resolvedUsername.includes('@')
+                      ? resolvedUsername
+                      : 'Account'}
+                  </span>
                 </button>
               </div>
             ) : (
               <div className="flex items-center gap-1.5">
-                <span className="hidden lg:inline-flex px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-900 whitespace-nowrap tabular-nums">
-                  Trial · {guestTrial.daysRemaining}d
-                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('account');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  aria-label="Open Account and Profile settings"
+                  aria-current={activeTab === 'account' ? 'page' : undefined}
+                  className={`min-h-[34px] px-2 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                    activeTab === 'account'
+                      ? 'bg-blue-700 border-blue-700 text-white'
+                      : 'bg-slate-100 border-slate-200 hover:bg-slate-200 text-slate-800'
+                  }`}
+                >
+                  <UserCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline">Account</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowAuthOverlay(true)}
@@ -869,7 +1355,7 @@ export default function App() {
       </header>
 
       {/* Main Content Canvas */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-24 space-y-5">
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-28 space-y-5">
         {emailVerifiedToast && (
           <div
             role="status"
@@ -913,10 +1399,10 @@ export default function App() {
         {activeTab === 'home' && (
           <DashboardHome
             selectedExam={selectedExam}
-            todayISO={TODAY_ISO}
+            todayISO={todayISO}
             examDateISO={examDateISO}
             streakDays={streakDays}
-            userEmail={userEmail}
+            username={resolvedUsername}
             isProMember={isProMember}
             language={noteLanguage}
             onChangeLanguage={handleChangeLanguage}
@@ -932,7 +1418,7 @@ export default function App() {
           <StudyPlanTab
             selectedExam={selectedExam}
             onSelectExam={handleSelectExam}
-            todayISO={TODAY_ISO}
+            todayISO={todayISO}
             examDateISO={examDateISO}
             onChangeExamDate={handleChangeExamDate}
             dailyHours={dailyHours}
@@ -967,6 +1453,8 @@ export default function App() {
             onChangeLanguage={handleChangeLanguage}
             completedNoteIds={completedNoteIds}
             onToggleCompleteNote={handleToggleCompleteNote}
+            pastResults={testResults}
+            onSaveResult={handleSaveTestResult}
             accessToken={accessToken}
             isOwner={isOwner}
           />
@@ -999,6 +1487,7 @@ export default function App() {
         {activeTab === 'progress' && (
           <ProgressTab
             selectedExam={selectedExam}
+            todayISO={todayISO}
             streakDays={streakDays}
             bestStreak={bestStreak}
             checkedInToday={checkedInToday}
@@ -1007,14 +1496,32 @@ export default function App() {
             completedNoteIds={completedNoteIds}
             schedule={Array.isArray(schedule) ? schedule : []}
             testResults={testResults}
+          />
+        )}
+
+        {activeTab === 'account' && (
+          <AccountView
+            username={resolvedUsername}
             userEmail={userEmail}
+            selectedExam={selectedExam}
+            language={noteLanguage}
+            isSignedIn={Boolean(userSession)}
             isOwner={isOwner}
             isProMember={isProMember}
+            activeSubscription={activeSubscription}
+            guestTrial={guestTrial}
             previewAsFreeUser={previewAsFreeUser}
             onTogglePreviewAsFreeUser={() =>
               setPreviewAsFreeUser((prev) => !prev)
             }
+            onSaveProfileDetails={handleSaveProfileDetails}
             onOpenUpgradeModal={() => setShowUpgradeModal(true)}
+            onSignOut={handleSignOut}
+            onOpenAuth={() => setShowAuthOverlay(true)}
+            onBackHome={() => {
+              setActiveTab('home');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
           />
         )}
       </main>
@@ -1120,6 +1627,7 @@ export default function App() {
         isOpen={showUpgradeModal}
         onClose={() => setShowUpgradeModal(false)}
         userEmail={userEmail}
+        accessToken={accessToken}
         isGuest={!userSession}
         onSignInClick={() => setShowAuthOverlay(true)}
         onRefreshProStatus={handleRefreshProStatus}

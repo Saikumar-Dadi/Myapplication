@@ -586,7 +586,7 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
                   Free Preview: Days 1–2 Unlocked · Day 3+ Locked
                 </div>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Upgrade to Sankalp Prep Pro (starting at ₹499 · 50% OFF Annual Pass) to unlock your full multi-day schedule and smart missed-day recovery.
+                  Upgrade to Sankalp Prep Pro (₹99/month or ₹999/year · Save ₹189 · 2 Months Free) to unlock your full multi-day schedule and smart missed-day recovery.
                 </p>
               </div>
             </div>

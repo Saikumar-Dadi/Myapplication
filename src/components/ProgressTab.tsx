@@ -1,16 +1,9 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
-  AlertCircle,
   Award,
   CalendarCheck2,
   CheckCircle2,
-  Crown,
-  Eye,
   Flame,
-  KeyRound,
-  Loader2,
-  Lock,
-  ShieldCheck,
   TrendingUp,
 } from 'lucide-react';
 import { EXAM_CONFIGS } from '../data/exams';
@@ -19,15 +12,12 @@ import {
   isTopicAllowedForExam,
   STUDY_NOTE_TOPICS,
 } from '../data/notes';
-import {
-  getSupabaseClient,
-  grantProAccessToUserByEmail,
-} from '../lib/supabase';
 import { DailyActivity, ExamId, StudyDay, TestAttemptResult } from '../types';
 import { CircularProgressRing } from './CircularProgressRing';
 
 interface ProgressTabProps {
   selectedExam: ExamId;
+  todayISO?: string;
   streakDays: number;
   bestStreak: number;
   checkedInToday: boolean;
@@ -36,16 +26,11 @@ interface ProgressTabProps {
   completedNoteIds: string[];
   schedule: StudyDay[];
   testResults: TestAttemptResult[];
-  userEmail?: string | null;
-  isOwner: boolean;
-  isProMember: boolean;
-  previewAsFreeUser: boolean;
-  onTogglePreviewAsFreeUser: () => void;
-  onOpenUpgradeModal: () => void;
 }
 
 export const ProgressTab: React.FC<ProgressTabProps> = ({
   selectedExam,
+  todayISO,
   streakDays,
   bestStreak,
   checkedInToday,
@@ -54,126 +39,8 @@ export const ProgressTab: React.FC<ProgressTabProps> = ({
   completedNoteIds,
   schedule,
   testResults,
-  userEmail,
-  isOwner,
-  isProMember,
-  previewAsFreeUser,
-  onTogglePreviewAsFreeUser,
-  onOpenUpgradeModal,
 }) => {
   const examConfig = EXAM_CONFIGS[selectedExam];
-
-  // Owner Admin Panel state (only used when isOwner === true)
-  const [studentEmail, setStudentEmail] = useState<string>('');
-  const [isGrantingPro, setIsGrantingPro] = useState<boolean>(false);
-  const [grantResult, setGrantResult] = useState<{
-    type: 'success' | 'error';
-    message: string;
-    needsRlsPolicy?: boolean;
-  } | null>(null);
-
-  const [newPassword, setNewPassword] = useState<string>('');
-  const [confirmNewPassword, setConfirmNewPassword] = useState<string>('');
-  const [isChangingPassword, setIsChangingPassword] = useState<boolean>(false);
-  const [passwordChangeFeedback, setPasswordChangeFeedback] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
-
-  const handleChangePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPasswordChangeFeedback(null);
-    if (newPassword.length < 6) {
-      setPasswordChangeFeedback({
-        type: 'error',
-        message: 'New password must be at least 6 characters long.',
-      });
-      return;
-    }
-    if (newPassword !== confirmNewPassword) {
-      setPasswordChangeFeedback({
-        type: 'error',
-        message: 'Passwords do not match. Please check and try again.',
-      });
-      return;
-    }
-
-    setIsChangingPassword(true);
-    try {
-      const client = await getSupabaseClient();
-      if (!client) {
-        setPasswordChangeFeedback({
-          type: 'error',
-          message: 'Authentication service is currently unavailable.',
-        });
-        return;
-      }
-      const { error } = await client.auth.updateUser({ password: newPassword });
-      if (error) {
-        setPasswordChangeFeedback({
-          type: 'error',
-          message: error.message,
-        });
-        return;
-      }
-      setNewPassword('');
-      setConfirmNewPassword('');
-      setPasswordChangeFeedback({
-        type: 'success',
-        message: '✅ Password updated successfully!',
-      });
-    } catch {
-      setPasswordChangeFeedback({
-        type: 'error',
-        message: 'Unable to update password right now. Please try again.',
-      });
-    } finally {
-      setIsChangingPassword(false);
-    }
-  };
-
-  const handleGrantProAccess = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = studentEmail.trim().toLowerCase();
-    if (!cleaned || !cleaned.includes('@')) {
-      setGrantResult({
-        type: 'error',
-        message: 'Please enter a valid student email address.',
-      });
-      return;
-    }
-
-    setIsGrantingPro(true);
-    setGrantResult(null);
-
-    try {
-      const client = await getSupabaseClient();
-      if (!client) {
-        setGrantResult({
-          type: 'error',
-          message: 'Supabase client is not configured.',
-        });
-        return;
-      }
-
-      const result = await grantProAccessToUserByEmail(client, cleaned);
-      setGrantResult({
-        type: result.success ? 'success' : 'error',
-        message: result.message,
-        needsRlsPolicy: result.needsRlsPolicy,
-      });
-      if (result.success) {
-        setStudentEmail('');
-      }
-    } catch {
-      setGrantResult({
-        type: 'error',
-        message: 'Network error while updating student Pro access.',
-      });
-    } finally {
-      setIsGrantingPro(false);
-    }
-  };
 
   const safeSchedule = Array.isArray(schedule) ? schedule : [];
   const safeCompletedIds = Array.isArray(completedNoteIds) ? completedNoteIds : [];
@@ -248,175 +115,6 @@ export const ProgressTab: React.FC<ProgressTabProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Hidden Owner Admin Panel — rendered ONLY for saikumardadi082@gmail.com */}
-      {isOwner && (
-        <section
-          aria-label="Owner Admin Panel"
-          className="bg-slate-900 text-white border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5 shadow-sm"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-800">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
-                <ShieldCheck className="w-5 h-5 text-amber-400" aria-hidden="true" />
-              </div>
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-base sm:text-lg font-bold text-white">
-                    Owner Admin Panel
-                  </h2>
-                  <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/40 text-[11px] font-bold text-amber-300">
-                    Permanent Owner Bypass
-                  </span>
-                </div>
-                <p className="text-xs text-slate-300 mt-0.5">
-                  Signed in as {userEmail} · Manage student Pro activations and test paywall views without coding.
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* 1. Grant Free Pro Access to Any Student */}
-            <form
-              onSubmit={(e) => void handleGrantProAccess(e)}
-              className="p-4 rounded-xl bg-slate-800/80 border border-slate-700 space-y-3"
-            >
-              <div className="flex items-center gap-2 text-sm font-bold text-white">
-                <KeyRound className="w-4 h-4 text-amber-400" aria-hidden="true" />
-                <span>Grant Free Pro Access to User</span>
-              </div>
-              <p className="text-xs text-slate-300">
-                Enter any student&apos;s email ID to set <code className="font-mono text-amber-300">is_pro = true</code> in Supabase immediately.
-              </p>
-
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="email"
-                  required
-                  value={studentEmail}
-                  onChange={(e) => setStudentEmail(e.target.value)}
-                  placeholder="student@example.com"
-                  aria-label="Student email address"
-                  className="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-400"
-                />
-                <button
-                  type="submit"
-                  disabled={isGrantingPro}
-                  className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-                >
-                  {isGrantingPro ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                      <span>Activating...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Crown className="w-4 h-4" aria-hidden="true" />
-                      <span>Activate Pro</span>
-                    </>
-                  )}
-                </button>
-              </div>
-
-              {grantResult && (
-                <div
-                  role="status"
-                  className={`p-3 rounded-xl text-xs space-y-1.5 border ${
-                    grantResult.type === 'success'
-                      ? 'bg-emerald-950/70 border-emerald-700 text-emerald-200'
-                      : 'bg-red-950/70 border-red-800 text-red-200'
-                  }`}
-                >
-                  <div className="flex items-start gap-2">
-                    {grantResult.type === 'success' ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
-                    ) : (
-                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" aria-hidden="true" />
-                    )}
-                    <span>{grantResult.message}</span>
-                  </div>
-                  {grantResult.needsRlsPolicy && (
-                    <pre className="p-2 rounded-lg bg-slate-950 text-[10px] font-mono text-amber-200 overflow-x-auto">
-{`CREATE POLICY "Owner can update any profile" ON public.profiles
-FOR UPDATE TO authenticated
-USING ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com')
-WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
-                    </pre>
-                  )}
-                </div>
-              )}
-            </form>
-
-            {/* 2. Preview App as Free User / Full Owner Mode Toggle */}
-            <div className="p-4 rounded-xl bg-slate-800/80 border border-slate-700 flex flex-col justify-between gap-4">
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-2 text-sm font-bold text-white">
-                  <Eye className="w-4 h-4 text-blue-400" aria-hidden="true" />
-                  <span>Preview App as Free User / Full Owner Mode</span>
-                </div>
-                <p className="text-xs text-slate-300 leading-relaxed">
-                  Switch temporarily to Free User mode to inspect the Day 3+ locks and Pro pricing paywall, then flip back to Full Owner Mode anytime.
-                </p>
-              </div>
-
-              <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/80 border border-slate-700">
-                <div>
-                  <div className="text-xs font-bold text-white">
-                    {previewAsFreeUser
-                      ? 'Previewing as Free User'
-                      : 'Full Owner Mode Active'}
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {previewAsFreeUser
-                      ? 'Day 3+ locks & Pro paywall visible'
-                      : 'All Pro features & unlimited access unlocked'}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={previewAsFreeUser}
-                  onClick={onTogglePreviewAsFreeUser}
-                  className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition-colors ${
-                    previewAsFreeUser
-                      ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
-                      : 'bg-emerald-600 text-white hover:bg-emerald-500'
-                  }`}
-                >
-                  {previewAsFreeUser ? 'Switch to Full Owner Mode' : 'Preview as Free User'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* Paywall Upgrade Prompt for non-Pro users (or Owner in Free Preview mode) */}
-      {!isProMember && (
-        <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="w-9 h-9 rounded-xl bg-amber-100 border border-amber-300 flex items-center justify-center shrink-0">
-              <Crown className="w-4 h-4 text-amber-700" aria-hidden="true" />
-            </div>
-            <div>
-              <div className="text-sm font-bold text-slate-900">
-                Free Plan · Unlock Full Pro Access (From ₹499)
-              </div>
-              <p className="text-xs text-slate-700 mt-0.5">
-                Get unlimited Day 3+ adaptive schedules, missed-day rebalancing, and priority cloud sync — 50% OFF Annual Pass.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenUpgradeModal}
-            className="min-h-[42px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 transition-colors"
-          >
-            Unlock Pro Pass
-          </button>
-        </section>
-      )}
-
       {/* Top Hero Metrics: Streak Counter + Overall Syllabus Completion */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Streak Counter Card */}
@@ -436,7 +134,7 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
                 </span>
               </div>
               <div className="text-xs text-slate-500 mt-1 tabular-nums">
-                Personal best: {bestStreak} days · {examConfig.label}
+                Personal best: {bestStreak} {bestStreak === 1 ? 'Day' : 'Days'} · {examConfig.label}
               </div>
             </div>
 
@@ -462,23 +160,28 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
               Last 7 Days Check-ins
             </div>
             <div className="grid grid-cols-7 gap-1.5">
-              {weeklyActivity.map((day) => (
-                <div
-                  key={day.dateISO}
-                  className={`py-2 px-1 rounded-xl border text-center flex flex-col items-center justify-center gap-1 ${
-                    day.active
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                      : 'bg-slate-50 border-slate-200 text-slate-400'
-                  }`}
-                >
-                  <span className="text-[11px] font-semibold">{day.label}</span>
-                  {day.active ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-700" aria-hidden="true" />
-                  ) : (
-                    <span className="w-4 h-4 rounded-full border border-slate-300" />
-                  )}
-                </div>
-              ))}
+              {weeklyActivity.map((day) => {
+                const isToday = Boolean(todayISO && day.dateISO === todayISO);
+                return (
+                  <div
+                    key={day.dateISO}
+                    className={`py-2 px-1 rounded-xl border text-center flex flex-col items-center justify-center gap-1 ${
+                      day.active
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : isToday
+                        ? 'bg-blue-50/40 border-blue-300 text-slate-700'
+                        : 'bg-slate-50 border-slate-200 text-slate-400'
+                    }`}
+                  >
+                    <span className="text-[11px] font-semibold">{day.label}</span>
+                    {day.active ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700" aria-hidden="true" />
+                    ) : (
+                      <span className="w-4 h-4 rounded-full border border-slate-300" />
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
 
@@ -697,101 +400,6 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
           </div>
         )}
       </section>
-
-      {/* Account Settings: Change Password (visible for signed-in users) */}
-      {userEmail && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-4">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
-              <Lock className="w-5 h-5 text-slate-700" aria-hidden="true" />
-            </div>
-            <div>
-              <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                Account Settings · Change Password
-              </h2>
-              <p className="text-xs text-slate-600 mt-0.5">
-                Signed in as <span className="font-semibold text-slate-800">{userEmail}</span> · Update your account password anytime.
-              </p>
-            </div>
-          </div>
-
-          <form
-            onSubmit={(e) => void handleChangePassword(e)}
-            className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
-          >
-            <div className="space-y-1">
-              <label
-                htmlFor="profile-new-password"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                New Password
-              </label>
-              <input
-                id="profile-new-password"
-                type="password"
-                required
-                minLength={6}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Min 6 characters"
-                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label
-                htmlFor="profile-confirm-password"
-                className="block text-xs font-semibold text-slate-700"
-              >
-                Confirm New Password
-              </label>
-              <input
-                id="profile-confirm-password"
-                type="password"
-                required
-                minLength={6}
-                value={confirmNewPassword}
-                onChange={(e) => setConfirmNewPassword(e.target.value)}
-                placeholder="Re-enter password"
-                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={isChangingPassword}
-              className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-            >
-              {isChangingPassword ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                  <span>Updating...</span>
-                </>
-              ) : (
-                <span>Update Password</span>
-              )}
-            </button>
-          </form>
-
-          {passwordChangeFeedback && (
-            <div
-              role="status"
-              className={`p-3 rounded-xl text-xs font-medium border flex items-center gap-2 ${
-                passwordChangeFeedback.type === 'success'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  : 'bg-red-50 border-red-200 text-red-800'
-              }`}
-            >
-              {passwordChangeFeedback.type === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
-              ) : (
-                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
-              )}
-              <span>{passwordChangeFeedback.message}</span>
-            </div>
-          )}
-        </section>
-      )}
     </div>
   );
 };

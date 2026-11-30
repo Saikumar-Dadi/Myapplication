@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo } from 'react';
 import {
+  ArrowRight,
+  Award,
   BarChart3,
   BookOpenText,
   CalendarDays,
@@ -15,6 +17,7 @@ import {
   Square,
 } from 'lucide-react';
 import { EXAM_CONFIGS, diffDaysISO } from '../data/exams';
+import { getDefaultBlueprintForExam } from '../data/mockBlueprints';
 import {
   CurrentAffairsItem,
   ExamId,
@@ -34,7 +37,7 @@ interface DashboardHomeProps {
   todayISO: string;
   examDateISO: string;
   streakDays: number;
-  userEmail?: string | null;
+  username?: string | null;
   isProMember: boolean;
   language: NoteLanguage;
   onChangeLanguage: (lang: NoteLanguage) => void;
@@ -59,16 +62,10 @@ function getGreeting(lang: NoteLanguage): string {
   return 'Good evening';
 }
 
-function getDisplayName(email?: string | null): string {
-  if (!email) return 'Aspirant';
-  const local = email.split('@')[0] || 'Aspirant';
-  const cleaned = local.replace(/[._0-9]+/g, ' ').trim();
-  if (!cleaned) return 'Aspirant';
-  return cleaned
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(' ');
+function getDisplayName(username?: string | null): string {
+  const cleaned = typeof username === 'string' ? username.trim() : '';
+  if (!cleaned || cleaned.includes('@')) return 'Aspirant';
+  return cleaned;
 }
 
 export const DashboardHome: React.FC<DashboardHomeProps> = ({
@@ -76,7 +73,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   todayISO,
   examDateISO,
   streakDays,
-  userEmail,
+  username,
   isProMember,
   language,
   onChangeLanguage,
@@ -84,9 +81,10 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
   onOpenUpgradeModal,
 }) => {
   const examConfig = EXAM_CONFIGS[selectedExam];
+  const defaultBlueprint = getDefaultBlueprintForExam(selectedExam);
   const daysRemaining = diffDaysISO(todayISO, examDateISO);
   const greeting = getGreeting(language);
-  const displayName = getDisplayName(userEmail);
+  const displayName = getDisplayName(username);
 
   const {
     audioStatus,
@@ -213,10 +211,10 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
       id: 'tests',
       title:
         language === 'te_en'
-          ? 'మాక్ టెస్ట్స్ · 30-Yr PYQs'
+          ? 'టెస్ట్ సిరీస్ · 30-Yr PYQs'
           : language === 'hi'
-          ? 'मॉक टेस्ट · 30-वर्षीय PYQ'
-          : 'Mock Tests · 30-Yr PYQs',
+          ? 'टेस्ट सीरीज़ · 30-Yr PYQ'
+          : 'Test Series · 30-Yr PYQs',
       icon: ClipboardCheck,
       tone: 'gold',
       onClick: () => onNavigateTab('tests'),
@@ -250,7 +248,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
       tone: 'gold',
       onClick: () => {
         if (isProMember) {
-          onNavigateTab('progress');
+          onNavigateTab('account');
         } else {
           onOpenUpgradeModal();
         }
@@ -370,6 +368,55 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
             </div>
           </div>
         </div>
+      </section>
+
+      {/* Prominent Full-Length Exam Test Series Quick-Launch Card */}
+      <section aria-label="Full-Length Exam Test Series quick launch">
+        <button
+          type="button"
+          onClick={() => onNavigateTab('tests')}
+          className="w-full text-left group bg-gradient-to-br from-slate-900 via-indigo-950 to-blue-950 text-white rounded-2xl p-5 sm:p-6 border border-indigo-800/70 hover:border-amber-400/70 shadow-sm transition-all active:scale-[0.995] flex flex-col sm:flex-row sm:items-center justify-between gap-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600"
+        >
+          <div className="space-y-2 min-w-0">
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+              <Award className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>
+                {language === 'te_en'
+                  ? `పూర్తి-నిడివి మాక్ టెస్ట్ సిరీస్ · ${examConfig.label}`
+                  : language === 'hi'
+                  ? `फुल-लेंथ परीक्षा टेस्ट सीरीज़ · ${examConfig.label}`
+                  : `Full-Length Exam Test Series · ${examConfig.label}`}
+              </span>
+            </div>
+            <h2 className="text-lg sm:text-xl font-bold tracking-tight text-white">
+              {language === 'te_en'
+                ? 'Full-Length Exam Test Series & 25Q Sectional Tests'
+                : language === 'hi'
+                ? 'Full-Length Exam Test Series और 25Q सेक्शनल टेस्ट'
+                : 'Full-Length Exam Test Series'}
+            </h2>
+            <p className="text-xs sm:text-sm text-indigo-100/90 tabular-nums">
+              {defaultBlueprint.title} · {defaultBlueprint.totalQuestions} Questions ·{' '}
+              {defaultBlueprint.maxMarks} Marks · {defaultBlueprint.durationMinutes} Mins (
+              {defaultBlueprint.markingLabel}) + 25Q Sectional Tests
+            </p>
+          </div>
+
+          <span className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400 group-hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors">
+            <ClipboardCheck className="w-4 h-4" aria-hidden="true" />
+            <span>
+              {language === 'te_en'
+                ? 'టెస్ట్ సిరీస్ ప్రారంభించండి'
+                : language === 'hi'
+                ? 'टेस्ट सीरीज़ खोलें'
+                : 'Open Test Series'}
+            </span>
+            <ArrowRight
+              className="w-4 h-4 group-hover:translate-x-0.5 transition-transform"
+              aria-hidden="true"
+            />
+          </span>
+        </button>
       </section>
 
       {/* Spacious 2-Column Conceptual Card Grid (Icon + 2–3 Word Title + Chevron ONLY) */}

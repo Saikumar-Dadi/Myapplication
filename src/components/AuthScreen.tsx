@@ -9,25 +9,45 @@ import {
   Loader2,
   Lock,
   Mail,
+  ShieldAlert,
   Sparkles,
+  User,
   UserPlus,
+  X,
 } from 'lucide-react';
-import { getSupabaseClient } from '../lib/supabase';
+import type { Session } from '@supabase/supabase-js';
+import {
+  clearPendingFreshSessionToken,
+  clearStoredSessionState,
+  getSupabaseClient,
+  prepareFreshSessionToken,
+  updateUserProfileSettings,
+} from '../lib/supabase';
+
+export interface SessionAlertBanner {
+  type: 'other_device' | 'idle_timeout';
+  message: string;
+}
 
 interface AuthScreenProps {
   guestTrialExpired: boolean;
-  onAuthSuccess: () => void;
+  sessionAlert?: SessionAlertBanner | null;
+  onDismissSessionAlert?: () => void;
+  onAuthSuccess: (session?: Session | null) => void;
   onContinueAsGuest: () => void;
   onCancelModal?: () => void;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   guestTrialExpired,
+  sessionAlert,
+  onDismissSessionAlert,
   onAuthSuccess,
   onContinueAsGuest,
   onCancelModal,
 }) => {
   const [mode, setMode] = useState<'signin' | 'signup' | 'forgot'>('signin');
+  const [username, setUsername] = useState<string>('');
   const [email, setEmail] = useState<string>('');
   const [password, setPassword] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
@@ -40,7 +60,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     setErrorMsg(null);
     setInfoMsg(null);
 
+    const trimmedUsername = username.trim();
     const trimmedEmail = email.trim();
+    if (mode === 'signup') {
+      if (trimmedUsername.length < 2) {
+        setErrorMsg('Please enter a username (at least 2 characters).');
+        return;
+      }
+      if (trimmedUsername.includes('@')) {
+        setErrorMsg('Please choose a display username rather than an email address.');
+        return;
+      }
+    }
     if (!trimmedEmail || !trimmedEmail.includes('@')) {
       setErrorMsg('Please enter a valid email address.');
       return;
@@ -66,7 +97,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           { redirectTo: window.location.origin }
         );
         if (error) {
-          setErrorMsg(error.message);
+          const lowerErr = error.message.toLowerCase();
+          if (lowerErr.includes('rate limit') || lowerErr.includes('too many') || error.status === 429) {
+            setErrorMsg(
+              'Too many email requests right now. Please wait a few minutes and try again, or use Continue as Guest.'
+            );
+          } else {
+            setErrorMsg(error.message);
+          }
           return;
         }
         setInfoMsg(
@@ -76,29 +114,68 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
 
       if (mode === 'signin') {
+        prepareFreshSessionToken();
         const { data, error } = await supabase.auth.signInWithPassword({
           email: trimmedEmail,
           password,
         });
         if (error) {
-          setErrorMsg(error.message);
+          clearPendingFreshSessionToken();
+          clearStoredSessionState();
+          const lowerErr = error.message.toLowerCase();
+          if (lowerErr.includes('rate limit') || lowerErr.includes('too many') || error.status === 429) {
+            setErrorMsg(
+              'Too many sign-in attempts right now. Please wait a few minutes or use Continue as Guest.'
+            );
+          } else {
+            setErrorMsg(error.message);
+          }
           return;
         }
         if (data.session) {
-          onAuthSuccess();
+          onDismissSessionAlert?.();
+          onAuthSuccess(data.session);
+        } else {
+          clearPendingFreshSessionToken();
         }
       } else {
+        prepareFreshSessionToken();
         const { data, error } = await supabase.auth.signUp({
           email: trimmedEmail,
           password,
+          options: {
+            data: {
+              username: trimmedUsername,
+            },
+          },
         });
         if (error) {
-          setErrorMsg(error.message);
+          clearPendingFreshSessionToken();
+          clearStoredSessionState();
+          const lowerErr = error.message.toLowerCase();
+          if (
+            lowerErr.includes('rate limit') ||
+            lowerErr.includes('rate_limit') ||
+            lowerErr.includes('too many') ||
+            error.status === 429
+          ) {
+            setErrorMsg(
+              'Too many signup attempts right now. Please sign in with an existing account, use Continue as Guest, or try again in a few minutes.'
+            );
+          } else {
+            setErrorMsg(error.message);
+          }
           return;
         }
-        if (data.session) {
-          onAuthSuccess();
+        if (data.session?.user) {
+          await updateUserProfileSettings(supabase, data.session.user.id, {
+            username: trimmedUsername,
+          });
+          onDismissSessionAlert?.();
+          onAuthSuccess(data.session);
         } else {
+          clearPendingFreshSessionToken();
+          clearStoredSessionState();
           setInfoMsg(
             'Account created! Please check your email inbox to confirm your address, then sign in.'
           );
@@ -106,11 +183,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         }
       }
     } catch (err: unknown) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Unable to complete authentication. Please try again.'
-      );
+      clearPendingFreshSessionToken();
+      clearStoredSessionState();
+      const msg = err instanceof Error ? err.message : '';
+      const lower = msg.toLowerCase();
+      if (mode === 'signup' && (lower.includes('rate limit') || lower.includes('too many'))) {
+        setErrorMsg(
+          'Too many signup attempts right now. Please sign in with an existing account, use Continue as Guest, or try again in a few minutes.'
+        );
+      } else {
+        setErrorMsg(
+          msg || 'Unable to complete authentication. Please try again.'
+        );
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -134,6 +219,49 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
         {/* Auth Card */}
         <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs space-y-5">
+          {sessionAlert && (
+            <div
+              role="alert"
+              className={`p-3.5 rounded-xl border text-xs flex items-start justify-between gap-2.5 ${
+                sessionAlert.type === 'other_device'
+                  ? 'bg-red-50 border-red-200 text-red-950'
+                  : 'bg-amber-50 border-amber-200 text-amber-950'
+              }`}
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                {sessionAlert.type === 'other_device' ? (
+                  <ShieldAlert
+                    className="w-4 h-4 text-red-700 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Clock
+                    className="w-4 h-4 text-amber-700 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                )}
+                <div className="space-y-0.5">
+                  <div className="font-bold">
+                    {sessionAlert.type === 'other_device'
+                      ? 'Signed Out on This Device'
+                      : 'Session Expired'}
+                  </div>
+                  <p className="leading-relaxed">{sessionAlert.message}</p>
+                </div>
+              </div>
+              {onDismissSessionAlert && (
+                <button
+                  type="button"
+                  onClick={onDismissSessionAlert}
+                  aria-label="Dismiss session alert"
+                  className="p-1 rounded-lg hover:bg-black/5 shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+
           {guestTrialExpired && (
             <div
               role="alert"
@@ -204,6 +332,38 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           )}
 
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+            {mode === 'signup' && (
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="auth-username"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Username
+                </label>
+                <div className="relative">
+                  <User
+                    className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="auth-username"
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={40}
+                    autoComplete="username"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="e.g. Sai Kumar or Aspirant26"
+                    className="w-full min-h-[46px] pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Shown in your daily greeting instead of your email address.
+                </p>
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <label
                 htmlFor="auth-email"

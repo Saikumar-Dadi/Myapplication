@@ -1,13 +1,103 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
   <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0f172a" />
-      <stop offset="100%" stop-color="#1e3a8a" />
+    <radialGradient id="bgGrad" cx="50%" cy="44%" r="68%">
+      <stop offset="0%" stop-color="#0D3B82" />
+      <stop offset="55%" stop-color="#071C42" />
+      <stop offset="100%" stop-color="#040B1C" />
+    </radialGradient>
+    <radialGradient id="amberGlow" cx="52%" cy="44%" r="36%">
+      <stop offset="0%" stop-color="#FF8C1A" stop-opacity="0.45" />
+      <stop offset="60%" stop-color="#FF5E00" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#040B1C" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="pageLeft" x1="150" y1="168" x2="252" y2="306" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="45%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#1E3A8A" />
     </linearGradient>
+    <linearGradient id="pageRight" x1="260" y1="168" x2="362" y2="306" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD" />
+      <stop offset="50%" stop-color="#1D4ED8" />
+      <stop offset="100%" stop-color="#172554" />
+    </linearGradient>
+    <linearGradient id="goldCheck" x1="258" y1="268" x2="380" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA580C" />
+      <stop offset="45%" stop-color="#FB923C" />
+      <stop offset="100%" stop-color="#FDE047" />
+    </linearGradient>
+    <linearGradient id="falconGold" x1="214" y1="100" x2="296" y2="252" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEF08A" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#EA580C" />
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#020617" flood-opacity="0.7" />
+    </filter>
+    <filter id="warmGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="0" stdDeviation="7" flood-color="#FF7A00" flood-opacity="0.75" />
+    </filter>
   </defs>
+
+  <!-- Full-bleed midnight navy to sapphire canvas -->
   <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
-  <circle cx="256" cy="256" r="172" stroke="#f59e0b" stroke-width="24" />
-  <circle cx="256" cy="256" r="136" stroke="#fde68a" stroke-width="4" stroke-dasharray="14 21" />
-  <circle cx="256" cy="256" r="56" fill="#ffffff" />
-  <circle cx="256" cy="256" r="34" fill="#f59e0b" />
+  <rect width="512" height="512" rx="112" fill="url(#amberGlow)" />
+
+  <!-- Concentric tech rings & crosshairs inside 15% safe zone -->
+  <g stroke="#38BDF8" stroke-opacity="0.22" stroke-width="1.6">
+    <circle cx="256" cy="238" r="176" />
+    <circle cx="256" cy="238" r="144" />
+    <circle cx="256" cy="238" r="112" />
+    <circle cx="256" cy="238" r="80" />
+    <line x1="76" y1="238" x2="436" y2="238" />
+    <line x1="256" y1="74" x2="256" y2="394" />
+  </g>
+
+  <!-- Glowing warm embers -->
+  <g fill="#FBBF24" opacity="0.9">
+    <circle cx="144" cy="196" r="3" />
+    <circle cx="132" cy="242" r="2.2" />
+    <circle cx="172" cy="146" r="2.5" />
+    <circle cx="348" cy="150" r="2.8" />
+    <circle cx="378" cy="236" r="3.2" />
+    <circle cx="364" cy="284" r="2.2" />
+    <circle cx="212" cy="318" r="2.4" />
+    <circle cx="308" cy="316" r="2.6" />
+  </g>
+
+  <!-- 3D Open Book Centerpiece -->
+  <g filter="url(#warmGlow)">
+    <!-- Outer cover base -->
+    <path d="M142 182 L256 202 L370 182 L370 296 L256 318 L142 296 Z" fill="#0F172A" stroke="#F59E0B" stroke-opacity="0.55" stroke-width="2" />
+    <!-- Left blue pages -->
+    <path d="M150 174 C188 168 228 178 254 198 L254 304 C224 286 188 280 150 286 Z" fill="url(#pageLeft)" stroke="#BAE6FD" stroke-opacity="0.65" stroke-width="1.5" />
+    <!-- Right blue pages -->
+    <path d="M362 174 C324 168 284 178 258 198 L258 304 C288 286 324 280 362 286 Z" fill="url(#pageRight)" stroke="#BAE6FD" stroke-opacity="0.55" stroke-width="1.5" />
+    <!-- Page stack thickness bottom -->
+    <path d="M150 286 C188 280 224 286 254 304 L254 312 C222 296 186 290 146 295 Z" fill="#CBD5E1" />
+    <path d="M362 286 C324 280 288 286 258 304 L258 312 C290 296 326 290 366 295 Z" fill="#F59E0B" />
+    <!-- Spine badge -->
+    <ellipse cx="256" cy="314" rx="14" ry="7" fill="#1E3A8A" stroke="#FBBF24" stroke-width="2" />
+  </g>
+
+  <!-- Rising Golden Falcon / Spark from Spine -->
+  <path
+    d="M224 252 C228 214 242 192 260 174 C244 162 224 134 218 106 C234 122 246 138 254 150 C246 130 242 114 240 100 C252 118 262 134 270 148 C280 142 294 142 304 150 C294 154 288 158 284 164 C274 186 252 212 224 252 Z"
+    fill="url(#falconGold)"
+    filter="url(#softShadow)"
+  />
+
+  <!-- Overlapping Metallic Orange-Gold Checkmark -->
+  <path
+    d="M260 228 L294 264 L378 160 L388 170 L294 294 L244 242 Z"
+    fill="url(#goldCheck)"
+    stroke="#FEF08A"
+    stroke-width="2"
+    stroke-linejoin="round"
+    filter="url(#softShadow)"
+  />
+
+  <!-- Integrated Launcher Typography inside Safe Zone -->
+  <text x="256" y="378" text-anchor="middle" filter="url(#softShadow)" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-weight="800" font-size="40" letter-spacing="1.2">
+    <tspan fill="#FFFFFF">SANKALP </tspan><tspan fill="#FF5E00">PREP</tspan>
+  </text>
 </svg>

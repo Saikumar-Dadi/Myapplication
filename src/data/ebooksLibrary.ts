@@ -786,7 +786,7 @@ export const CURATED_EBOOKS_LIBRARY: EbookItem[] = [
     exams: ['SSC_CGL', 'RRB_NTPC', 'IBPS_PO'],
     pages: 152,
     editionYear: '2026',
-    pdfUrl: 'https://ssc.gov.in/',
+    pdfUrl: 'https://ssc.gov.in',
     summary:
       'All high-speed formulas for Percentage, Ratio, CI/SI, Time & Work, Algebra, Geometry Circle Theorems, Trigonometry & Mensuration.',
     highlights: [
@@ -804,7 +804,7 @@ export const CURATED_EBOOKS_LIBRARY: EbookItem[] = [
     exams: ['SSC_CGL', 'IBPS_PO'],
     pages: 174,
     editionYear: '2026',
-    pdfUrl: 'https://ssc.gov.in/',
+    pdfUrl: 'https://ssc.gov.in',
     summary:
       '100 Golden Error-Spotting rules, Active-Passive & Narration conversions, Phrasal Verbs, Idioms & Reading Comprehension strategy.',
     highlights: [
@@ -822,7 +822,7 @@ export const CURATED_EBOOKS_LIBRARY: EbookItem[] = [
     exams: ['SSC_CGL', 'RRB_NTPC', 'IBPS_PO', 'APPSC_G1'],
     pages: 144,
     editionYear: '2026',
-    pdfUrl: 'https://ibps.in/',
+    pdfUrl: 'https://www.ibps.in',
     summary:
       'Floor/Box/Circular seating arrangements, Only-a-few syllogisms, Machine Input-Output, Dice, Cubes & Coded Inequalities.',
     highlights: [
@@ -966,7 +966,7 @@ export const CURATED_EBOOKS_LIBRARY: EbookItem[] = [
     exams: ['UPSC', 'APPSC_G1', 'TGPSC'],
     pages: 204,
     editionYear: '2026',
-    pdfUrl: 'https://upsc.gov.in/',
+    pdfUrl: 'https://upsc.gov.in',
     summary:
       'Directive-word decoding (Critically Examine, Elucidate, Discuss), Data-Article Intros, Flowcharts & 150-word/250-word blueprints.',
     highlights: [

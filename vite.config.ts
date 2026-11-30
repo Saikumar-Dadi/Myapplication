@@ -12,28 +12,37 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png'],
+        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'favicon-48x48.png'],
         manifest: {
+          id: '/',
           name: 'Sankalp Prep — Indian Exam Prep',
           short_name: 'Sankalp Prep',
           description:
             'Trilingual EN / Telugu / Hindi preparation suite for UPSC, APPSC, TGPSC, SSC, Railways & Banking with 1,200+ notes, eBooks, 2,000+ videos, 1996-2026 PYQs, and 900+ tests.',
-          theme_color: '#1e3a8a',
-          background_color: '#f8fafc',
+          theme_color: '#071C42',
+          background_color: '#060D21',
           display: 'standalone',
           orientation: 'portrait-primary',
           scope: '/',
           start_url: '/',
           icons: [
             {
+              src: 'favicon-48x48.png',
+              sizes: '48x48',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
               src: 'pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
+              purpose: 'any',
             },
             {
               src: 'pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
+              purpose: 'any',
             },
             {
               src: 'pwa-maskable-512x512.png',

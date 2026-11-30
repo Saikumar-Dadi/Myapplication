@@ -263,12 +263,12 @@ export const EXAM_CONFIGS: Record<ExamId, ExamConfig> = {
     id: 'TGPSC',
     label: 'TGPSC Group 1 & 2',
     fullName: 'TGPSC Group I & II (Telangana State Public Service Commission)',
-    cycleNote: 'Telangana Movement, History, Economy & GS · Official Pattern',
+    cycleNote: 'Telangana Movement, History, Economy & GS · 1/3rd Negative Marking',
     strictSyllabusNote:
       'Strictly TGPSC Group 1 & 2 syllabus (Telangana History & Statehood Movement 1948–2014, Telangana Economy & Schemes, Geography, Indian Polity & Society).',
     positiveMarks: 1,
-    negativeMarks: 0,
-    negativeRatioLabel: '+1.0 / 0',
+    negativeMarks: 0.33,
+    negativeRatioLabel: '+1.0 / -0.33',
     coreSubjects: [
       'Telangana History & Statehood Movement',
       'Telangana Economy, Budget & Schemes',

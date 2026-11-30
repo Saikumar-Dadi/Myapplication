@@ -379,7 +379,7 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
     eb.category === 'NCERT Compilation' || /ncert/i.test(eb.authorOrSource);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 pb-28">
       <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
@@ -529,7 +529,7 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
           />
         </div>
 
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
           {EBOOK_CATEGORIES.map((cat) => {
             const active = categoryFilter === cat;
             return (
@@ -550,7 +550,7 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
         </div>
       </section>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 gap-4">
         {filteredEbooks.map((eb) => {
           const ncert = isNcertBook(eb);
           const hasChapters = Boolean(eb.chapters && eb.chapters.length > 0);
@@ -585,70 +585,54 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+              <div className="grid grid-cols-2 gap-2.5 pt-3 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => handleOpenEbookSummary(eb)}
-                  className="flex-1 min-h-[42px] px-3 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 text-center"
                 >
                   <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span className="truncate">
-                    Instant AI Chapter Summary &amp; Notes ({activeLangBadge})
-                  </span>
+                  <span>AI Chapter Notes ({activeLangBadge})</span>
                 </button>
+
                 {hasChapters ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setChapterPickerBook(eb)}
-                      className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <BookOpen className="w-3.5 h-3.5 text-indigo-700" aria-hidden="true" />
-                      <span>Open Chapters &amp; PDFs</span>
-                    </button>
-                    {resolvedZipUrl && (
-                      <a
-                        href={resolvedZipUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-label={`Download complete ${eb.title} ZIP`}
-                        title="Download Complete Book (.ZIP)"
-                        className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap"
-                      >
-                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                      </a>
-                    )}
-                  </>
+                  <button
+                    type="button"
+                    onClick={() => setChapterPickerBook(eb)}
+                    className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 text-center"
+                  >
+                    <BookOpen className="w-3.5 h-3.5 text-indigo-700 shrink-0" aria-hidden="true" />
+                    <span>Chapters &amp; PDFs</span>
+                  </button>
                 ) : (
-                  <>
-                    <a
-                      href={bookUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <span>
-                        {eb.uploadedByOwner
-                          ? 'Open Uploaded PDF'
-                          : ncert
-                          ? 'Open NCERT PDF'
-                          : 'Open Official Portal'}
-                      </span>
-                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                    </a>
-                    {(ncert || eb.uploadedByOwner) && (
-                      <a
-                        href={bookUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        aria-label={`Open or download ${eb.title} PDF`}
-                        title="Open uploaded PDF"
-                        className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap"
-                      >
-                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                      </a>
-                    )}
-                  </>
+                  <a
+                    href={bookUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 text-center"
+                  >
+                    <span>
+                      {eb.uploadedByOwner
+                        ? 'Open Uploaded PDF'
+                        : ncert
+                        ? 'Open NCERT PDF'
+                        : 'Open Portal'}
+                    </span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  </a>
+                )}
+
+                {hasChapters && resolvedZipUrl && (
+                  <a
+                    href={resolvedZipUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={`Download complete ${eb.title} ZIP`}
+                    className="col-span-2 min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5 text-indigo-700 shrink-0" aria-hidden="true" />
+                    <span>Download Complete Book (.ZIP)</span>
+                  </a>
                 )}
               </div>
             </article>
@@ -859,11 +843,11 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
               </>
             )}
 
-            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-slate-100">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-100">
               <button
                 type="button"
                 onClick={() => handleDownloadStudySheet(activeEbook)}
-                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5"
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5"
               >
                 <Download className="w-4 h-4" aria-hidden="true" />
                 <span>Download Revision Sheet</span>
@@ -877,7 +861,7 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
                     setActiveEbook(null);
                     setChapterPickerBook(targetBook);
                   }}
-                  className="min-h-[42px] px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5"
                 >
                   <BookOpen className="w-4 h-4" aria-hidden="true" />
                   <span>Open Chapters &amp; PDFs</span>
@@ -887,7 +871,7 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
                   href={getResolvedEbookUrl(activeEbook)}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="min-h-[42px] px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5"
                 >
                   <span>
                     {isNcertBook(activeEbook)

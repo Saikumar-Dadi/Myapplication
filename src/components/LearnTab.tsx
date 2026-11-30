@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   ExternalLink,
   FilePenLine,
   Globe,
@@ -42,6 +43,7 @@ import {
   NoteLanguage,
   PlanTopicNoteRequest,
   StudyNoteTopic,
+  TestAttemptResult,
 } from '../types';
 import { NarrationSegment, useAudioNarrator } from '../utils/audioEngine';
 import {
@@ -58,6 +60,7 @@ import {
 import { AudioWaveform } from './AudioWaveform';
 import { ConceptVisualizer } from './ConceptVisualizer';
 import { EbooksView } from './EbooksView';
+import { TestSeriesTab } from './TestSeriesTab';
 import { VideoLecturesView } from './VideoLecturesView';
 
 interface LearnTabProps {
@@ -71,6 +74,8 @@ interface LearnTabProps {
   onChangeLanguage: (lang: NoteLanguage) => void;
   completedNoteIds: string[];
   onToggleCompleteNote: (noteId: string) => void;
+  pastResults?: TestAttemptResult[];
+  onSaveResult?: (result: TestAttemptResult) => void;
   accessToken?: string | null;
   isOwner?: boolean;
 }
@@ -104,10 +109,12 @@ export const LearnTab: React.FC<LearnTabProps> = ({
   onChangeLanguage,
   completedNoteIds,
   onToggleCompleteNote,
+  pastResults = [],
+  onSaveResult,
   accessToken,
   isOwner = false,
 }) => {
-  const [hubSubTab, setHubSubTab] = useState<'syllabus' | 'ebooks' | 'videos'>('syllabus');
+  const [hubSubTab, setHubSubTab] = useState<'syllabus' | 'ebooks' | 'videos' | 'tests'>('syllabus');
   const [syllabusPage, setSyllabusPage] = useState<number>(1);
   const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -766,7 +773,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
         : 0;
 
     return (
-      <div className="space-y-4">
+      <div className="space-y-4 pb-28">
         {/* Thin GPU-Accelerated Top Reading Progress Bar */}
         <div
           aria-hidden="true"
@@ -1520,11 +1527,11 @@ export const LearnTab: React.FC<LearnTabProps> = ({
   }
 
   // ============================================================================
-  // STRICT EXAM-SCOPED 3-PILLAR STUDY HUB (Syllabus 1,200+ | eBooks | Videos)
+  // STRICT EXAM-SCOPED 4-PILLAR STUDY HUB (Chapters | Test Series | Videos | NCERT Books)
   // ============================================================================
   return (
-    <div className="space-y-5">
-      {/* Header, 3-Pillar Sub-Switcher, Official Exam Switcher & Language Toggle */}
+    <div className="space-y-5 pb-28">
+      {/* Header, 4-Pillar Sub-Switcher, Official Exam Switcher & Language Toggle */}
       <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
@@ -1535,7 +1542,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
               </span>
             </div>
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 mt-1">
-              Study Hub, NCERT Books &amp; Video Lectures
+              Chapters, Test Series, Videos &amp; NCERT Books
             </h1>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1543,46 +1550,46 @@ export const LearnTab: React.FC<LearnTabProps> = ({
           </div>
         </div>
 
-        {/* 3-Pillar Resource Switcher */}
+        {/* 4-Pillar Single-Row Horizontal Scrollable Sub-Tab Switcher */}
         <div
           role="tablist"
           aria-label="Study Hub resources"
-          className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200"
+          className="flex items-center gap-1.5 p-1.5 rounded-xl bg-slate-100 border border-slate-200 overflow-x-auto no-scrollbar sm:grid sm:grid-cols-4"
         >
           <button
             type="button"
             role="tab"
             aria-selected={hubSubTab === 'syllabus'}
             onClick={() => setHubSubTab('syllabus')}
-            className={`min-h-[40px] px-2.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+            className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
               hubSubTab === 'syllabus'
                 ? 'bg-indigo-700 text-white shadow-xs'
                 : 'text-slate-700 hover:text-slate-900'
             }`}
           >
             <BookOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>Syllabus ({examTopics.length})</span>
+            <span>Chapters ({examTopics.length})</span>
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={hubSubTab === 'ebooks'}
-            onClick={() => setHubSubTab('ebooks')}
-            className={`min-h-[40px] px-2.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
-              hubSubTab === 'ebooks'
-                ? 'bg-slate-900 text-white shadow-xs'
+            aria-selected={hubSubTab === 'tests'}
+            onClick={() => setHubSubTab('tests')}
+            className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+              hubSubTab === 'tests'
+                ? 'bg-blue-700 text-white shadow-xs'
                 : 'text-slate-700 hover:text-slate-900'
             }`}
           >
-            <BookMarked className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>NCERT Books</span>
+            <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Test Series</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={hubSubTab === 'videos'}
             onClick={() => setHubSubTab('videos')}
-            className={`min-h-[40px] px-2.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+            className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
               hubSubTab === 'videos'
                 ? 'bg-indigo-700 text-white shadow-xs'
                 : 'text-slate-700 hover:text-slate-900'
@@ -1591,28 +1598,44 @@ export const LearnTab: React.FC<LearnTabProps> = ({
             <Video className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>Videos (2,000+)</span>
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={hubSubTab === 'ebooks'}
+            onClick={() => setHubSubTab('ebooks')}
+            className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+              hubSubTab === 'ebooks'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-700 hover:text-slate-900'
+            }`}
+          >
+            <BookMarked className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>NCERT Books</span>
+          </button>
         </div>
 
-        {/* 7-Exam Official Syllabus Switcher */}
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
-          {Object.values(EXAM_CONFIGS).map((cfg) => {
-            const active = cfg.id === selectedExam;
-            return (
-              <button
-                key={cfg.id}
-                type="button"
-                onClick={() => onSelectExam(cfg.id)}
-                className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors border ${
-                  active
-                    ? 'bg-indigo-700 border-indigo-700 text-white'
-                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                }`}
-              >
-                {cfg.label}
-              </button>
-            );
-          })}
-        </div>
+        {/* 7-Exam Official Syllabus Switcher (TestSeriesTab includes its own blueprint switcher) */}
+        {hubSubTab !== 'tests' && (
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+            {Object.values(EXAM_CONFIGS).map((cfg) => {
+              const active = cfg.id === selectedExam;
+              return (
+                <button
+                  key={cfg.id}
+                  type="button"
+                  onClick={() => onSelectExam(cfg.id)}
+                  className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors border ${
+                    active
+                      ? 'bg-indigo-700 border-indigo-700 text-white'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {cfg.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {hubSubTab === 'syllabus' && (
           <>
@@ -1636,7 +1659,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
             <div
               role="tablist"
               aria-label={`${examConfig.label} official syllabus subjects`}
-              className="flex items-center gap-2 overflow-x-auto pb-1"
+              className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1"
             >
               <button
                 type="button"
@@ -1679,7 +1702,18 @@ export const LearnTab: React.FC<LearnTabProps> = ({
         )}
       </section>
 
-      {hubSubTab === 'ebooks' ? (
+      {hubSubTab === 'tests' ? (
+        <TestSeriesTab
+          selectedExam={selectedExam}
+          onSelectExam={onSelectExam}
+          pastResults={pastResults}
+          onSaveResult={onSaveResult ?? (() => {})}
+          language={language}
+          onChangeLanguage={onChangeLanguage}
+          accessToken={accessToken}
+          isOwner={isOwner}
+        />
+      ) : hubSubTab === 'ebooks' ? (
         <EbooksView
           selectedExam={selectedExam}
           language={language}
@@ -1813,7 +1847,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
               })}
 
               {totalSyllabusPages > 1 && (
-                <div className="flex items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-4 py-3 text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl p-4 text-xs">
                   <span className="text-slate-600 tabular-nums">
                     Showing {(syllabusPage - 1) * SYLLABUS_PAGE_SIZE + 1}–
                     {Math.min(

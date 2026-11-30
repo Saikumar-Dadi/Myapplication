@@ -1,4 +1,5 @@
 import "dotenv/config";
+import crypto from "crypto";
 import express from "express";
 import type { Request, Response } from "express";
 import fs from "fs";
@@ -487,6 +488,329 @@ async function startServer() {
     res.json({ supabaseUrl: url, supabaseAnonKey: anonKey });
   });
 
+  // 0. Razorpay Standard Checkout (Unified ₹99/month & ₹999/year Plans -> Supabase user_subscriptions)
+  const SUBSCRIPTION_PLANS = {
+    monthly: {
+      id: "monthly",
+      name: "Monthly Pro",
+      amountPaise: 9900,
+      currency: "INR",
+      durationDays: 30,
+      priceLabel: "₹99/month",
+    },
+    annual: {
+      id: "annual",
+      name: "Annual Pro",
+      amountPaise: 99900,
+      currency: "INR",
+      durationDays: 365,
+      priceLabel: "₹999/year",
+    },
+  } as const;
+
+  type SubscriptionPlanId = keyof typeof SUBSCRIPTION_PLANS;
+
+  function getRazorpayConfig(): { keyId: string; keySecret: string } {
+    const keyId = (
+      process.env.RAZORPAY_KEY_ID ||
+      process.env.VITE_RAZORPAY_KEY_ID ||
+      ""
+    ).trim();
+    const keySecret = (process.env.RAZORPAY_KEY_SECRET || "").trim();
+    return { keyId, keySecret };
+  }
+
+  function getSupabaseServiceClient(): SupabaseClient | null {
+    const { url } = getSupabaseEnvConfig();
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+    if (!url || !serviceRoleKey) return null;
+    try {
+      return createClient(url, serviceRoleKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async function requireAuthenticatedSupabaseUser(req: Request): Promise<{
+    userId: string;
+    email?: string;
+    dbClient: SupabaseClient;
+  } | null> {
+    const rawAuth = req.headers.authorization;
+    const token =
+      typeof rawAuth === "string" && rawAuth.startsWith("Bearer ")
+        ? rawAuth.slice(7).trim()
+        : "";
+    if (!token) return null;
+
+    const userScopedClient = getSupabaseForRequest(req);
+    if (!userScopedClient) return null;
+
+    const { data, error } = await userScopedClient.auth.getUser(token);
+    if (error || !data?.user?.id) {
+      return null;
+    }
+
+    const serviceClient = getSupabaseServiceClient();
+    return {
+      userId: data.user.id,
+      email: data.user.email,
+      dbClient: serviceClient ?? userScopedClient,
+    };
+  }
+
+  app.post("/api/payments/razorpay/create-order", async (req: Request, res: Response) => {
+    try {
+      const authUser = await requireAuthenticatedSupabaseUser(req);
+      if (!authUser) {
+        res.status(401).json({
+          error: "Please sign in with your account before starting checkout.",
+        });
+        return;
+      }
+
+      const rawPlanId = String(req.body?.planId || "").trim();
+      if (rawPlanId !== "monthly" && rawPlanId !== "annual") {
+        res.status(400).json({ error: "Invalid subscription plan selected." });
+        return;
+      }
+
+      const plan = SUBSCRIPTION_PLANS[rawPlanId as SubscriptionPlanId];
+      const { keyId, keySecret } = getRazorpayConfig();
+
+      if (!keyId || !keySecret) {
+        res.status(503).json({
+          error:
+            "Razorpay checkout keys are not configured yet. Please add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Settings → Secrets.",
+        });
+        return;
+      }
+
+      const basicAuth = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
+      const receipt = `sp_${plan.id}_${authUser.userId.slice(0, 8)}_${Date.now()}`.slice(0, 40);
+
+      const rzpResponse = await fetch("https://api.razorpay.com/v1/orders", {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          amount: plan.amountPaise,
+          currency: plan.currency,
+          receipt,
+          notes: {
+            user_id: authUser.userId,
+            email: authUser.email || "",
+            plan_id: plan.id,
+            plan_name: plan.name,
+          },
+        }),
+      });
+
+      const rzpJson = (await rzpResponse.json().catch(() => ({}))) as {
+        id?: string;
+        amount?: number;
+        currency?: string;
+        error?: { description?: string };
+      };
+
+      if (!rzpResponse.ok || !rzpJson.id) {
+        res.status(502).json({
+          error:
+            rzpJson?.error?.description ||
+            "Unable to create Razorpay checkout order right now. Please try again.",
+        });
+        return;
+      }
+
+      res.json({
+        orderId: rzpJson.id,
+        amount: rzpJson.amount ?? plan.amountPaise,
+        currency: rzpJson.currency ?? plan.currency,
+        keyId,
+        planId: plan.id,
+        planName: plan.name,
+        userEmail: authUser.email || "",
+      });
+    } catch (err: unknown) {
+      console.error("Error in /api/payments/razorpay/create-order:", err);
+      res.status(500).json({
+        error: "Unable to initialize Razorpay checkout right now. Please try again.",
+      });
+    }
+  });
+
+  app.post("/api/payments/razorpay/verify", async (req: Request, res: Response) => {
+    try {
+      const authUser = await requireAuthenticatedSupabaseUser(req);
+      if (!authUser) {
+        res.status(401).json({
+          error: "Authentication expired. Please sign in again to verify your payment.",
+        });
+        return;
+      }
+
+      const rawPlanId = String(req.body?.planId || "").trim();
+      const razorpayOrderId = String(req.body?.razorpay_order_id || "").trim();
+      const razorpayPaymentId = String(req.body?.razorpay_payment_id || "").trim();
+      const razorpaySignature = String(req.body?.razorpay_signature || "").trim();
+
+      if (rawPlanId !== "monthly" && rawPlanId !== "annual") {
+        res.status(400).json({ error: "Invalid subscription plan." });
+        return;
+      }
+      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+        res.status(400).json({ error: "Missing Razorpay verification fields." });
+        return;
+      }
+
+      const { keyId, keySecret } = getRazorpayConfig();
+      if (!keyId || !keySecret) {
+        res.status(503).json({
+          error: "Razorpay server configuration is incomplete.",
+        });
+        return;
+      }
+
+      const expectedSig = crypto
+        .createHmac("sha256", keySecret)
+        .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+        .digest("hex");
+
+      const expectedBuf = Buffer.from(expectedSig, "utf8");
+      const providedBuf = Buffer.from(razorpaySignature, "utf8");
+
+      if (
+        expectedBuf.length !== providedBuf.length ||
+        !crypto.timingSafeEqual(expectedBuf, providedBuf)
+      ) {
+        res.status(400).json({ error: "Payment signature verification failed." });
+        return;
+      }
+
+      const plan = SUBSCRIPTION_PLANS[rawPlanId as SubscriptionPlanId];
+
+      // Cross-check the Razorpay order to confirm matching amount & user ownership
+      const basicAuth = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
+      const orderCheckRes = await fetch(
+        `https://api.razorpay.com/v1/orders/${encodeURIComponent(razorpayOrderId)}`,
+        {
+          headers: { Authorization: `Basic ${basicAuth}` },
+        }
+      );
+
+      if (orderCheckRes.ok) {
+        const orderInfo = (await orderCheckRes.json()) as {
+          amount?: number;
+          notes?: { user_id?: string; plan_id?: string };
+        };
+        if (
+          typeof orderInfo.amount === "number" &&
+          orderInfo.amount !== plan.amountPaise
+        ) {
+          res.status(400).json({ error: "Order amount mismatch detected." });
+          return;
+        }
+        if (
+          orderInfo.notes?.user_id &&
+          orderInfo.notes.user_id !== authUser.userId
+        ) {
+          res.status(403).json({ error: "Order belongs to a different account." });
+          return;
+        }
+      }
+
+      const nowISO = new Date().toISOString();
+      const periodEndISO = new Date(
+        Date.now() + plan.durationDays * 24 * 60 * 60 * 1000
+      ).toISOString();
+
+      const fullSubscriptionRow = {
+        user_id: authUser.userId,
+        email: authUser.email ?? null,
+        plan_id: plan.id,
+        plan_name: plan.name,
+        amount_paise: plan.amountPaise,
+        currency: plan.currency,
+        status: "active",
+        provider: "razorpay",
+        razorpay_order_id: razorpayOrderId,
+        razorpay_payment_id: razorpayPaymentId,
+        started_at: nowISO,
+        current_period_end: periodEndISO,
+        updated_at: nowISO,
+      };
+
+      const { error: upsertErr } = await authUser.dbClient
+        .from("user_subscriptions")
+        .upsert(fullSubscriptionRow, { onConflict: "user_id" });
+
+      if (upsertErr) {
+        // Fallback if table does not have unique index on user_id or optional columns differ
+        const minimalRow = {
+          user_id: authUser.userId,
+          plan_id: plan.id,
+          amount_paise: plan.amountPaise,
+          status: "active",
+          razorpay_order_id: razorpayOrderId,
+          razorpay_payment_id: razorpayPaymentId,
+          current_period_end: periodEndISO,
+        };
+        const { error: insertErr } = await authUser.dbClient
+          .from("user_subscriptions")
+          .insert(fullSubscriptionRow);
+
+        if (insertErr) {
+          const { error: minErr } = await authUser.dbClient
+            .from("user_subscriptions")
+            .insert(minimalRow);
+          if (minErr) {
+            console.error("Supabase user_subscriptions save error:", minErr);
+            res.status(500).json({
+              error:
+                "Payment verified by Razorpay, but could not save to Supabase user_subscriptions table. Please ensure the table & RLS policies exist.",
+            });
+            return;
+          }
+        }
+      }
+
+      // Sync profiles.is_pro = true so all client Pro gates activate immediately
+      await authUser.dbClient
+        .from("profiles")
+        .upsert(
+          {
+            id: authUser.userId,
+            email: authUser.email ?? null,
+            is_pro: true,
+            updated_at: nowISO,
+          },
+          { onConflict: "id" }
+        );
+
+      res.json({
+        verified: true,
+        subscription: {
+          plan_id: plan.id,
+          plan_name: plan.name,
+          amount_paise: plan.amountPaise,
+          status: "active",
+          razorpay_order_id: razorpayOrderId,
+          razorpay_payment_id: razorpayPaymentId,
+          current_period_end: periodEndISO,
+        },
+      });
+    } catch (err: unknown) {
+      console.error("Error in /api/payments/razorpay/verify:", err);
+      res.status(500).json({
+        error: "Unable to verify payment right now. Please contact support with your Payment ID.",
+      });
+    }
+  });
+
   // 1. Dynamic Day-by-Day Study Plan (Up to 30 days) via Centralized generateReliableAI + Supabase v8 Cache
   app.post("/api/study-plan/generate", async (req: Request, res: Response) => {
     try {
@@ -763,26 +1087,318 @@ async function startServer() {
     return items.length > 0 ? items : null;
   };
 
-  // 2. Exam-Level Mock Test & 2026 Current Affairs Test via Centralized generateReliableAI (NO googleSearch Timeout)
-  app.post("/api/test-series/generate", async (req: Request, res: Response) => {
+  const buildExamHardnessRules = (
+    examId: ExamKey,
+    blueprintId: string | undefined,
+    totalInBatch: number,
+    language: "en" | "te_en" | "hi"
+  ): string => {
+    const langInstruction =
+      language === "hi"
+        ? "LANGUAGE: Write EVERY question stem, numbered statement, option, and explanation in authoritative UPSC/Drishti IAS standard Hindi (देवनागरी लिपि), keeping essential Constitutional Articles, Acts, or technical terms in English brackets on first mention."
+        : language === "te_en"
+        ? "LANGUAGE: Write EVERY question stem, numbered statement, option, and explanation in natural, authoritative Telugu Akademi & Eenadu editorial Telugu script (తెలుగు లిపి), keeping essential Constitutional Articles, Acts, or technical terms in English brackets only once on first mention."
+        : "LANGUAGE: Write in crisp, formal official competitive examination English.";
+
+    const minComplexCount = Math.max(1, Math.ceil(totalInBatch * 0.6));
+
+    let formatRules = "";
+    if (blueprintId === "upsc_csat") {
+      formatRules = [
+        `AUTHENTIC UPSC CSAT PAPER-II DIFFICULTY:`,
+        `- Reading Comprehension questions MUST include a dense 75–110 word analytical/economic/philosophical passage followed by an inference, assumption, crux, or corollary question.`,
+        `- Logical Reasoning questions MUST include Data Sufficiency ("Statement-I ... Statement-II ..."), multi-condition syllogisms, or ordering/seating puzzles.`,
+        `- Basic Numeracy & DI questions MUST test Permutations & Combinations, Number System remainders/divisibility, weighted averages, or multi-step word traps—NO trivial single-step arithmetic.`,
+      ].join("\n");
+    } else if (
+      examId === "UPSC" ||
+      examId === "APPSC_G1" ||
+      examId === "APPSC_G2" ||
+      examId === "TGPSC"
+    ) {
+      formatRules = [
+        `MANDATORY COMMISSION FORMATS (${minComplexCount}+ out of ${totalInBatch} questions MUST use these authentic hard formats):`,
+        `1. Multi-Statement Elimination Questions: e.g. "Consider the following statements regarding [Topic]:\\n1. ...\\n2. ...\\n3. ...\\nHow many of the above statements are correct?" with options ["Only one", "Only two", "All three", "None"] OR "Which of the statements given above is/are correct?" with ["1 only", "2 and 3 only", "1 and 3 only", "1, 2 and 3"].`,
+        `2. Pair-Matching Questions: e.g. "Consider the following pairs:\\n1. [Term/Site/Act] — [Feature/Person]\\n2. ...\\n3. ...\\nHow many of the above pairs are correctly matched?" with options ["Only one pair", "Only two pairs", "All three pairs", "None of the pairs"].`,
+        `3. Assertion–Reason Questions: "Assertion (A): ...\\nReason (R): ...\\nSelect the correct answer:" with standard A&R options.`,
+        `4. Current-Affairs-Linked Static Traps: Connect 2025–2026 bills/RBI MPC/Supreme Court rulings/state schemes directly to Constitutional Articles, Schedules, statutory exceptions, Economic Survey data, and state-specific facts (${examId === "APPSC_G1" || examId === "APPSC_G2" ? "AP Reorganization Act 2014, AP History, AP Socio-Economic Survey" : examId === "TGPSC" ? "Telangana Statehood Movement, Telangana Socio-Economic Outlook, 33 Districts" : "UPSC GS Prelims depth"}).`,
+        `STRICT PROHIBITION: ZERO easy one-liners like "Who is the father of..." or "What is the capital of...". Every question must test conceptual depth or subtle exceptions.`,
+      ].join("\n");
+    } else {
+      formatRules = [
+        `AUTHENTIC ${EXAM_META[examId].label} MODERATE-TO-HARD DIFFICULTY:`,
+        `- Quantitative / Maths: Include multi-step Data Interpretation caselets/tables, quadratic comparisons, trigonometry/algebra/geometry theorems, or multi-variable time-speed-work traps—NO trivial one-step calculations.`,
+        `- Reasoning: Include multi-floor/circular seating puzzles, "Only a few" syllogisms, coded inequalities, dual-layer number/letter series, or data sufficiency.`,
+        `- English (if in syllabus): Include editorial RC inference, subtle grammar error traps (conditionals, modifiers, subject-verb exceptions), tricky cloze/para-jumble sequences.`,
+        `- General Awareness: Conceptual static + 2025–2026 current affairs traps, constitutional/scientific exceptions—ZERO trivial one-line definitions.`,
+      ].join("\n");
+    }
+
+    return [
+      langInstruction,
+      formatRules,
+      `EXPLANATION & TRAP ANALYSIS RULE: Every question's "explanation" MUST clearly justify the correct option (citing exact Article/Act/formula/logic) AND explicitly explain why the distracting wrong options are examiner traps.`,
+      `FORMATTING RULE: Use "\\n" newlines inside "question" before numbered statements (1., 2., 3.) or Assertion/Reason lines so statements render cleanly line-by-line.`,
+    ].join("\n\n");
+  };
+
+  // 2A. Batched High-Difficulty Official Prelims Question Generator (<= 25 Qs per batch, zero truncation)
+  app.post("/api/test-series/generate-batch", async (req: Request, res: Response) => {
     try {
-      const { examId, testType, questionCount } = req.body ?? {};
+      const {
+        examId,
+        blueprintId,
+        mode,
+        batchIndex,
+        totalBatches,
+        sectionPlan,
+        language,
+        setSeed,
+        subject,
+        topicTitle,
+      } = req.body ?? {};
 
       if (!isValidExam(examId)) {
         res.status(400).json({ error: "Invalid examId specified." });
         return;
       }
-      if (testType !== "current_affairs" && testType !== "full_mock") {
-        res.status(400).json({
-          error: "testType must be 'current_affairs' or 'full_mock'.",
+
+      const lang: "en" | "te_en" | "hi" =
+        language === "hi" ? "hi" : language === "te_en" ? "te_en" : "en";
+      const safeBatchIndex = Math.max(0, Number(batchIndex) || 0);
+      const safeTotalBatches = Math.max(1, Number(totalBatches) || 1);
+      const safeMode =
+        mode === "sectional_mini" || mode === "current_affairs"
+          ? mode
+          : "full_mock";
+      const cleanBlueprintId =
+        typeof blueprintId === "string" && blueprintId.trim()
+          ? blueprintId.trim().slice(0, 40)
+          : examId.toLowerCase();
+      const cleanSeed =
+        typeof setSeed === "string" && setSeed.trim()
+          ? setSeed.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40)
+          : "set1";
+
+      const rawPlan = Array.isArray(sectionPlan) ? sectionPlan : [];
+      const sanitizedPlan = rawPlan
+        .map((entry: unknown) => {
+          if (!entry || typeof entry !== "object") return null;
+          const e = entry as Record<string, unknown>;
+          const sec = String(e.section || "").trim().slice(0, 120);
+          const cnt = Math.min(Math.max(Number(e.count) || 0, 1), 25);
+          return sec ? { section: sec, count: cnt } : null;
+        })
+        .filter((x): x is { section: string; count: number } => x !== null);
+
+      const fallbackSubject =
+        typeof subject === "string" && subject.trim()
+          ? subject.trim().slice(0, 120)
+          : EXAM_META[examId].officialSubjects[0].name;
+
+      const finalPlan =
+        sanitizedPlan.length > 0
+          ? sanitizedPlan
+          : [{ section: fallbackSubject, count: 25 }];
+
+      let batchTotal = finalPlan.reduce((sum, s) => sum + s.count, 0);
+      if (batchTotal > 25) {
+        batchTotal = 25;
+      }
+
+      const forceRefresh = Boolean(req.body?.forceRefresh);
+      const subjectSlug = finalPlan
+        .map((p) => `${p.section}_${p.count}`)
+        .join("__")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .slice(0, 72);
+      const batchCacheKey = `batch_v26_${examId}_${cleanBlueprintId}_${safeMode}_${lang}_${cleanSeed}_b${safeBatchIndex}_${batchTotal}_${subjectSlug}`;
+
+      if (!forceRefresh) {
+        const memHit = testSeriesCache.get(batchCacheKey);
+        if (memHit && memHit.expiresAt > Date.now()) {
+          res.json(memHit.data);
+          return;
+        }
+        const cloudHit = await readSharedCloudCache<{ questions?: unknown[] }>(
+          req,
+          batchCacheKey
+        );
+        if (cloudHit && Array.isArray(cloudHit.questions) && cloudHit.questions.length > 0) {
+          testSeriesCache.set(batchCacheKey, {
+            data: cloudHit,
+            expiresAt: Date.now() + CACHE_TTL_MS,
+          });
+          res.json({ ...cloudHit, cacheSource: "supabase" });
+          return;
+        }
+      }
+
+      const examInfo = EXAM_META[examId];
+      const sectionAllocationLines = finalPlan
+        .map((p, idx) => `${idx + 1}. "${p.section}": EXACTLY ${p.count} questions`)
+        .join("\n");
+
+      const expectedSectionList: string[] = [];
+      for (const p of finalPlan) {
+        for (let k = 0; k < p.count; k++) {
+          if (expectedSectionList.length < batchTotal) {
+            expectedSectionList.push(p.section);
+          }
+        }
+      }
+
+      const hardnessBlock = buildExamHardnessRules(
+        examId,
+        cleanBlueprintId,
+        batchTotal,
+        lang
+      );
+
+      const prompt = [
+        `You are setting Batch ${safeBatchIndex + 1} of ${safeTotalBatches} for an authentic ${examInfo.fullName} examination paper${topicTitle ? ` (${String(topicTitle).slice(0, 120)})` : ""} [Paper Variant: ${cleanSeed}].`,
+        `Generate EXACTLY ${batchTotal} unique, non-repeating, exam-grade MCQs following this EXACT section distribution:`,
+        sectionAllocationLines,
+        `STRICT SYLLABUS BOUNDARY: Stay 100% inside official ${examInfo.label} scope (${examInfo.syllabusFocus}). Strictly avoid: ${examInfo.forbiddenTopics}.`,
+        hardnessBlock,
+        `OUTPUT FORMAT: Return ONLY a valid JSON array of EXACTLY ${batchTotal} objects with this exact schema:`,
+        `{"category": "Exact section name from above", "question": "string (use \\n before numbered statements)", "options": ["optA", "optB", "optC", "optD"], "correctIndex": 0, "explanation": "Detailed solution + explicit trap analysis explaining why wrong options mislead aspirants"}`,
+      ].join("\n\n");
+
+      const markdownPrompt = [
+        prompt,
+        `Format cleanly as Q1..Q${batchTotal} with Category:, A), B), C), D), Answer: A, Explanation: ...`,
+      ].join("\n\n");
+
+      const { data: rawQuestions } = await generateReliableAI<unknown[]>({
+        dedupeKey: `batch::${batchCacheKey}`,
+        systemInstruction:
+          "You are a senior Indian competitive examination paper setter (UPSC/APPSC/TGPSC/SSC/IBPS/RRB). Produce exact-count, rigorous, trap-tested 4-option MCQs with zero easy one-liners.",
+        prompt,
+        markdownPrompt,
+        timeoutMs: 44000,
+        maxOutputTokens: 24576,
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              category: { type: Type.STRING },
+              question: { type: Type.STRING },
+              options: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              correctIndex: { type: Type.INTEGER },
+              explanation: { type: Type.STRING },
+            },
+            required: ["category", "question", "options", "correctIndex", "explanation"],
+          },
+        },
+        parseJson: (rawText) => {
+          const arr = extractJsonArraySafe(rawText);
+          return arr && arr.length > 0 ? arr : null;
+        },
+        parseMarkdown: (rawMd) =>
+          parseMcqMarkdownFallback(rawMd, finalPlan[0].section),
+      });
+
+      const normalized = rawQuestions
+        .slice(0, batchTotal)
+        .map((item, idx) => {
+          if (!item || typeof item !== "object") return null;
+          const qObj = item as Record<string, unknown>;
+          const opts = Array.isArray(qObj.options)
+            ? qObj.options.slice(0, 4).map((o) => String(o).trim())
+            : [];
+          if (opts.length !== 4 || opts.some((o) => o.length === 0)) return null;
+          const cIdx = Number(qObj.correctIndex);
+          const safeIndex =
+            Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
+          const rawCat = String(qObj.category || "").trim();
+          const assignedSection =
+            expectedSectionList[idx] ||
+            finalPlan[0]?.section ||
+            rawCat ||
+            "General Studies";
+
+          return {
+            id: `gq-${cleanBlueprintId}-b${safeBatchIndex}-${idx}-${Date.now()}`,
+            category: assignedSection,
+            question: String(qObj.question || "").trim(),
+            options: opts as [string, string, string, string],
+            correctIndex: safeIndex,
+            explanation: String(
+              qObj.explanation || "Verified against official commission syllabus."
+            ).trim(),
+          };
+        })
+        .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
+
+      if (normalized.length < Math.min(5, batchTotal)) {
+        res.status(502).json({
+          error: `Batch ${safeBatchIndex + 1} returned insufficient valid questions (${normalized.length}/${batchTotal}).`,
         });
         return;
       }
 
-      const count = Math.min(Math.max(Number(questionCount) || 8, 5), 12);
+      const payload = {
+        batchIndex: safeBatchIndex,
+        questions: normalized,
+      };
+
+      testSeriesCache.set(batchCacheKey, {
+        data: payload,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      });
+      await upsertSharedCloudCache(req, batchCacheKey, payload, "test_series");
+      res.json(payload);
+    } catch (err: unknown) {
+      const { status, message } = getErrorStatusAndMessage(err);
+      console.error("Error in /api/test-series/generate-batch:", err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // 2. Exam-Level Mock Test & 2026 Current Affairs Test via Centralized generateReliableAI (up to 25 Qs)
+  app.post("/api/test-series/generate", async (req: Request, res: Response) => {
+    try {
+      const { examId, testType, questionCount, subject, topicTitle, language } = req.body ?? {};
+
+      if (!isValidExam(examId)) {
+        res.status(400).json({ error: "Invalid examId specified." });
+        return;
+      }
+      if (
+        testType !== "current_affairs" &&
+        testType !== "full_mock" &&
+        testType !== "sectional_mini"
+      ) {
+        res.status(400).json({
+          error: "testType must be 'current_affairs', 'sectional_mini', or 'full_mock'.",
+        });
+        return;
+      }
+
+      const lang: "en" | "te_en" | "hi" =
+        language === "hi" ? "hi" : language === "te_en" ? "te_en" : "en";
+      const count = Math.min(Math.max(Number(questionCount) || 10, 5), 25);
+      const cleanSubject =
+        typeof subject === "string" && subject.trim()
+          ? subject.trim().slice(0, 120)
+          : "";
+      const cleanTopicTitle =
+        typeof topicTitle === "string" && topicTitle.trim()
+          ? topicTitle.trim().slice(0, 120)
+          : "";
       const forceRefresh = Boolean(req.body?.forceRefresh);
-      const testCacheKey = `${examId}::${testType}::${count}_v16_prod_trilingual`;
-      const cloudCacheKey = `test_v16_${examId}_${testType}_${count}_v16_prod_trilingual`;
+      const subSlug = `${cleanSubject}_${cleanTopicTitle}`
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .slice(0, 50);
+      const testCacheKey = `${examId}::${testType}::${count}::${lang}::${subSlug}_v26_exam_grade`;
+      const cloudCacheKey = `test_v26_${examId}_${testType}_${count}_${lang}_${subSlug}`;
 
       if (!forceRefresh) {
         const cached = testSeriesCache.get(testCacheKey);
@@ -805,25 +1421,25 @@ async function startServer() {
       }
 
       const examInfo = EXAM_META[examId];
+      const hardnessBlock = buildExamHardnessRules(examId, undefined, count, lang);
 
       const prompt =
         testType === "current_affairs"
           ? [
               `Generate ${count} realistic, exam-level 2025–2026 Indian & global current affairs MCQs tailored strictly for ${examInfo.fullName}.`,
               `Cover Union Budget 2026-27, RBI Monetary Policy 2026, ISRO/DRDO 2026 missions, Supreme Court landmark rulings, national appointments, economic indices, international summits, and relevant state schemes for ${examInfo.label}.`,
-              `Return ONLY a valid JSON array where every item has this exact shape:`,
-              `{"category": "string", "question": "string", "options": ["optA", "optB", "optC", "optD"], "correctIndex": 0, "explanation": "string"}`,
-              `Rules: exactly 4 distinct options per question, correctIndex is integer 0..3, and detailed explanation citing the exact 2025–2026 facts.`,
-            ].join("\n")
+              hardnessBlock,
+              `Return ONLY a valid JSON array of ${count} items with this exact shape:`,
+              `{"category": "string", "question": "string", "options": ["optA", "optB", "optC", "optD"], "correctIndex": 0, "explanation": "Detailed solution + trap analysis"}`,
+            ].join("\n\n")
           : [
-              `Generate a balanced ${count}-question Full Exam-Level Mock Test for ${examInfo.fullName} covering ${examInfo.syllabusFocus}.`,
+              `Generate ${count} authentic exam-grade MCQs for ${examInfo.fullName}${cleanSubject ? ` strictly focused on "${cleanSubject}"` : ` covering ${examInfo.syllabusFocus}`}${cleanTopicTitle ? ` (${cleanTopicTitle})` : ""}.`,
               `Official Syllabus Subjects & Weightage: ${examInfo.officialSubjects.map((s) => `${s.name} (${s.weightagePercent}%)`).join(", ")}.`,
               `STRICT SYLLABUS BOUNDARY: Generate questions ONLY from the official ${examInfo.label} syllabus above. NEVER include out-of-syllabus topics: ${examInfo.forbiddenTopics}.`,
-              `Include a realistic mix of Static/Aptitude and 2025–2026 policy/economic themes at authentic ${examInfo.label} difficulty.`,
-              `Return ONLY a valid JSON array where every item has this exact shape:`,
-              `{"category": "string", "question": "string", "options": ["optA", "optB", "optC", "optD"], "correctIndex": 0, "explanation": "string"}`,
-              `Rules: exactly 4 distinct options per question, correctIndex is integer 0..3, and explanation clearly justifies the right answer.`,
-            ].join("\n");
+              hardnessBlock,
+              `Return ONLY a valid JSON array of ${count} items with this exact shape:`,
+              `{"category": "string", "question": "string", "options": ["optA", "optB", "optC", "optD"], "correctIndex": 0, "explanation": "Detailed solution + trap analysis"}`,
+            ].join("\n\n");
 
       const markdownPrompt = [
         prompt,
@@ -836,16 +1452,17 @@ async function startServer() {
         `C) Option 3`,
         `D) Option 4`,
         `Answer: A`,
-        `Explanation: Concise reasoning`,
+        `Explanation: Concise reasoning + why wrong options are traps`,
       ].join("\n");
 
       const { data: rawQuestions } = await generateReliableAI<unknown[]>({
         dedupeKey: `test::${cloudCacheKey}`,
         systemInstruction:
-          "You are an Indian competitive exams question setter. Create authentic, unambiguous 4-option MCQs strictly within the requested exam syllabus.",
+          "You are an Indian competitive exams question setter. Create authentic, hard, unambiguous 4-option MCQs strictly within the requested exam syllabus.",
         prompt,
         markdownPrompt,
-        timeoutMs: 26000,
+        timeoutMs: 36000,
+        maxOutputTokens: 24576,
         responseSchema: {
           type: Type.ARRAY,
           items: {
@@ -867,10 +1484,12 @@ async function startServer() {
           const arr = extractJsonArraySafe(rawText);
           return arr && arr.length > 0 ? arr : null;
         },
-        parseMarkdown: (rawMd) => parseMcqMarkdownFallback(rawMd, examInfo.label),
+        parseMarkdown: (rawMd) =>
+          parseMcqMarkdownFallback(rawMd, cleanSubject || examInfo.label),
       });
 
       const questions = rawQuestions
+        .slice(0, count)
         .map((item, idx) => {
           if (!item || typeof item !== "object") return null;
           const qObj = item as Record<string, unknown>;
@@ -884,7 +1503,9 @@ async function startServer() {
 
           return {
             id: `gq-${testType}-${Date.now()}-${idx}`,
-            category: String(qObj.category || "General Studies").trim(),
+            category:
+              cleanSubject ||
+              String(qObj.category || "General Studies").trim(),
             question: String(qObj.question || "").trim(),
             options: opts as [string, string, string, string],
             correctIndex: safeIndex,
@@ -908,12 +1529,19 @@ async function startServer() {
           title:
             testType === "current_affairs"
               ? "Latest Current Affairs Test (2026)"
+              : testType === "sectional_mini"
+              ? `${cleanSubject || examInfo.label} Mini-Test (${questions.length} Qs)`
               : `Full Exam-Level Mock Test (${examInfo.label})`,
           subtitle:
             testType === "current_affairs"
               ? "2026 Current Affairs MCQs · Budget, RBI, ISRO, National & Global Events"
-              : `Exam-pattern ${examInfo.label} mock · Mixed Syllabus + 2026 Current Affairs`,
-          durationSeconds: testType === "full_mock" ? 12 * 60 : 10 * 60,
+              : `${examInfo.label} · ${cleanSubject || "Mixed Syllabus"} + Trap Analysis`,
+          durationSeconds:
+            testType === "sectional_mini"
+              ? 30 * 60
+              : testType === "full_mock"
+              ? 30 * 60
+              : 12 * 60,
           questions,
           sources: [],
         },
@@ -3718,10 +4346,20 @@ async function startServer() {
     }
   });
 
-  // 8. 30-Year (1996-2026) Topic-Wise PYQ Practice Generator (`_v16_prod_trilingual`)
+  // 8. 30-Year (1996-2026) Authentic PYQ Paper & Practice Generator (`_v26_authentic_pyq_key`)
   app.post("/api/pyq/practice", async (req: Request, res: Response) => {
     try {
-      const { examId, subject, yearRange, language, paperTitle } = req.body ?? {};
+      const {
+        examId,
+        subject,
+        yearRange,
+        language,
+        paperTitle,
+        stage,
+        paperId,
+        questionCount,
+        setIndex,
+      } = req.body ?? {};
       const validExam = isValidExam(examId) ? examId : "UPSC";
       const examInfo = EXAM_META[validExam];
       const cleanSubject =
@@ -3731,15 +4369,30 @@ async function startServer() {
       const cleanYearRange =
         typeof yearRange === "string" && yearRange.trim()
           ? yearRange.trim().slice(0, 40)
-          : "1996-2026";
+          : "2024";
+      const cleanStage =
+        typeof stage === "string" && stage.trim()
+          ? stage.trim().slice(0, 30)
+          : "Prelims";
+      const cleanPaperTitle =
+        typeof paperTitle === "string" && paperTitle.trim()
+          ? paperTitle.trim().slice(0, 140)
+          : `${examInfo.label} ${cleanStage} (${cleanYearRange})`;
+      const safePaperId =
+        typeof paperId === "string" && paperId.trim()
+          ? paperId.trim().slice(0, 60)
+          : cleanPaperTitle;
+      const safeSetIndex = Math.min(5, Math.max(1, Math.round(Number(setIndex) || 1)));
+      const targetCount = Math.min(20, Math.max(8, Math.round(Number(questionCount) || 15)));
       const lang: "en" | "te_en" | "hi" =
         language === "hi" ? "hi" : language === "te_en" ? "te_en" : "en";
 
-      const slug = `${validExam}_${cleanSubject}_${cleanYearRange}_${lang}`
+      const slug = `${validExam}_${safePaperId}_${cleanStage}_${cleanSubject}_${cleanYearRange}_s${safeSetIndex}_n${targetCount}_${lang}`
         .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "_");
-      const pyqCacheSuffix = lang === "te_en" ? "v17_pure_telugu" : "v16_prod_trilingual";
-      const cloudCacheKey = `pyq_practice_${slug}_${pyqCacheSuffix}`;
+        .replace(/[^a-z0-9]+/g, "_")
+        .slice(0, 130);
+      const pyqCacheSuffix = "v26_authentic_pyq_key";
+      const cloudCacheKey = `pyq_paper_${slug}_${pyqCacheSuffix}`;
       const forceRefresh = Boolean(req.body?.forceRefresh);
 
       if (!forceRefresh) {
@@ -3764,31 +4417,77 @@ async function startServer() {
 
       const langRule =
         lang === "hi"
-          ? "Write every question, option, and explanation in clear Hindi (देवनागरी लिपि) with English technical terms in brackets."
+          ? "Write EVERY question stem, numbered statement, option, category tag, and detailed explanation in authoritative Hindi (देवनागरी लिपि, UPSC/Drishti terminology), placing essential English Constitutional Articles or technical terms in brackets once on first mention."
           : lang === "te_en"
-          ? "Write every question, option, and explanation in natural, fluent, authoritative Telugu Akademi & Eenadu/Sakshi editorial standard Telugu suitable for APPSC Group-1/2, TGPSC, and UPSC aspirants. Do NOT do awkward word-by-word literal translation. Use proper Telugu constitutional/academic terminology, placing English exam terms in brackets ONLY once at first mention."
-          : "Write in authentic official competitive exam English.";
+          ? "Write EVERY question stem, numbered statement, option, category tag, and detailed explanation in natural, fluent, authoritative Telugu Akademi & Eenadu editorial standard Telugu script (తెలుగు లిపి) suitable for APPSC/TGPSC/UPSC aspirants. Do NOT write English sentences or awkward literal translation; place key English Constitutional/technical terms in brackets ONLY once on first mention."
+          : "Write in authentic, formal official Indian competitive examination English.";
+
+      const setFocusHint =
+        safeSetIndex === 1
+          ? "Cover Set 1 (Questions 1–15): Prioritize Polity, History/Culture, Economy, and Core Concepts asked in this exact exam & year."
+          : `Cover Set ${safeSetIndex} (distinct non-overlapping questions from Set 1): Focus on Geography, Environment, Science & Technology, Current/Scheme linkages, and Analytical/Quant items from this exact exam & year.`;
+
+      const isSingleYear = /^\d{4}$/.test(cleanYearRange);
+      const yearNum = isSingleYear ? Number(cleanYearRange) : 2025;
+      const authenticityDirective =
+        yearNum >= 2026
+          ? `For the 2026 exam cycle, construct authentic official-blueprint Previous/Latest Cycle questions matching ${examInfo.fullName} (${cleanStage}) strict difficulty and current syllabus.`
+          : `Recall and reconstruct ${targetCount} authentic, verified Previous Year Questions asked in ${examInfo.fullName} — ${cleanStage} (${cleanYearRange}) [${cleanPaperTitle}]. Match the real official paper style, multi-statement ("Consider the following statements:\\n1. ...\\n2. ...\\n3. ..."), pair-matching, or shift-specific Quant/Reasoning/English difficulty.`;
 
       const prompt = [
-        `Generate 8 authentic Previous Year Question (PYQ) style practice MCQs for ${examInfo.fullName} focusing on "${cleanSubject}" from the exam window ${cleanYearRange}${paperTitle ? ` (Paper reference: ${String(paperTitle).slice(0, 120)})` : ""}.`,
+        authenticityDirective,
+        `Primary Subject/Paper Scope: "${cleanSubject}".`,
+        setFocusHint,
         langRule,
-        `Return ONLY a valid JSON array of 8 objects with this exact structure:`,
-        `{"category": "string (include PYQ Year tag like 'Polity (PYQ 2019)')", "question": "string", "options": ["optA", "optB", "optC", "optD"], "correctIndex": 0, "explanation": "Detailed conceptual explanation + historical year insight"}`,
+        `REQUIREMENTS FOR EACH OF THE ${targetCount} QUESTIONS:`,
+        `- "category": Include subject + exact PYQ year tag (e.g., "Indian Polity · ${examInfo.label} ${cleanYearRange} PYQ").`,
+        `- "question": Complete, self-contained question stem. Use "\\n" line breaks before numbered statements (1., 2., 3.) or pairs so it reads like an authentic exam paper.`,
+        `- "options": Exactly 4 distinct options [A, B, C, D] without A)/B) prefixes inside the string.`,
+        `- "correctIndex": Integer 0, 1, 2, or 3 corresponding to the verified Official Answer Key.`,
+        `- "explanation": Start by citing the Official Answer Key option (e.g., "Official Key: Option (B) — ...") followed by a clear 2–4 sentence conceptual breakdown, Constitutional Article/Act/formula reference, and why the other options/statements are incorrect.`,
+        `Return ONLY a valid JSON object: {"questions": [...]} containing exactly ${targetCount} items.`,
       ].join("\n");
 
       const markdownPrompt = [
         prompt,
-        `Format as Q1..Q8 with Category:, A), B), C), D), Answer: A, Explanation: ...`,
+        `If returning plain text, format strictly as Q1..Q${targetCount} with Category:, A), B), C), D), Answer: A, Explanation: ...`,
       ].join("\n");
 
       const { data: rawQuestions } = await generateReliableAI<unknown[]>({
         dedupeKey: `pyq::${cloudCacheKey}`,
         systemInstruction:
-          "You are an Indian competitive exams PYQ archive specialist (1996-2026 UPSC, APPSC, TGPSC, SSC, RRB, IBPS).",
+          "You are an authoritative Indian Government Exams PYQ Archive Editor (UPSC CSE, APPSC Group 1 & 2, TGPSC, SSC CGL/CHSL, RRB NTPC, IBPS/SBI PO). Preserve exact official question framing, multi-statement logic, official answer keys, and crisp elimination explanations.",
         prompt,
         markdownPrompt,
-        timeoutMs: 25000,
+        timeoutMs: 34000,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            questions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  category: { type: Type.STRING },
+                  question: { type: Type.STRING },
+                  options: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  correctIndex: { type: Type.INTEGER },
+                  explanation: { type: Type.STRING },
+                },
+                required: ["category", "question", "options", "correctIndex", "explanation"],
+              },
+            },
+          },
+          required: ["questions"],
+        },
         parseJson: (rawText) => {
+          const obj = extractJsonObjectSafe(rawText);
+          if (obj && Array.isArray(obj.questions) && obj.questions.length > 0) {
+            return obj.questions;
+          }
           const arr = extractJsonArraySafe(rawText);
           return arr && arr.length > 0 ? arr : null;
         },
@@ -3796,41 +4495,59 @@ async function startServer() {
       });
 
       const questions = rawQuestions
-        .slice(0, 8)
+        .slice(0, targetCount)
         .map((item, idx) => {
           if (!item || typeof item !== "object") return null;
           const qObj = item as Record<string, unknown>;
           const opts = Array.isArray(qObj.options)
-            ? qObj.options.slice(0, 4).map((o) => String(o).trim())
+            ? qObj.options
+                .slice(0, 4)
+                .map((o) => String(o).replace(/^[A-D1-4][.)]\s+/i, "").trim())
             : [];
-          if (opts.length !== 4) return null;
+          if (opts.length !== 4 || opts.some((o) => o.length === 0)) return null;
           const cIdx = Number(qObj.correctIndex);
           const safeIndex =
             Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
           return {
             id: `pyq-${slug}-${idx}-${Date.now()}`,
-            category: String(qObj.category || `${cleanSubject} (PYQ)`).trim(),
+            category: String(
+              qObj.category || `${cleanSubject} · ${examInfo.label} ${cleanYearRange} PYQ`
+            ).trim(),
             question: String(qObj.question || "").trim(),
             options: opts as [string, string, string, string],
             correctIndex: safeIndex,
             explanation: String(
-              qObj.explanation || "Verified against official 1996–2026 exam archive."
+              qObj.explanation ||
+                `Official Key: Option (${String.fromCharCode(65 + safeIndex)}). Verified against ${examInfo.label} ${cleanYearRange} PYQ pattern.`
             ).trim(),
           };
         })
         .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
 
       if (questions.length === 0) {
-        res.status(502).json({ error: "Unable to build PYQ practice set." });
+        res.status(502).json({ error: "Unable to build PYQ paper set." });
         return;
       }
+
+      const markingByExam: Record<ExamKey, { pos: number; neg: number }> = {
+        UPSC: { pos: 2, neg: 0.66 },
+        APPSC_G1: { pos: 1, neg: 0.33 },
+        APPSC_G2: { pos: 1, neg: 0.33 },
+        TGPSC: { pos: 1, neg: 0.33 },
+        SSC_CGL: { pos: 2, neg: 0.5 },
+        IBPS_PO: { pos: 1, neg: 0.25 },
+        RRB_NTPC: { pos: 1, neg: 0.33 },
+      };
+      const marking = markingByExam[validExam] || { pos: 2, neg: 0.66 };
 
       const payload = {
         pack: {
           id: "full_mock",
-          title: `${examInfo.label} PYQ Practice (${cleanYearRange})`,
-          subtitle: `${cleanSubject} · 30-Year Archive Practice Mode`,
-          durationSeconds: 10 * 60,
+          title: cleanPaperTitle,
+          subtitle: `${examInfo.label} · ${cleanStage} (${cleanYearRange}) · Set ${safeSetIndex}`,
+          durationSeconds: Math.max(10 * 60, questions.length * 72),
+          positiveMarks: marking.pos,
+          negativeMarks: marking.neg,
           questions,
           sources: [],
         },
