@@ -107,8 +107,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           }
           return;
         }
+        try {
+          window.localStorage.setItem(
+            'sankalp_pending_password_reset_v1',
+            String(Date.now())
+          );
+        } catch {
+          // Ignore storage quota errors
+        }
         setInfoMsg(
-          '📩 Password reset link sent! Please check your email inbox (and Spam folder).'
+          'Password reset link sent to your email. Please check your Inbox or Spam folder.'
         );
         return;
       }

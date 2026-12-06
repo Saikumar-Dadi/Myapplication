@@ -808,9 +808,10 @@ export function useAudioNarrator(language: NoteLanguage) {
             }),
             signal: timeoutCtrl.signal,
           });
-          if (!res.ok) {
-            if (res.status === 429) {
-              serverTtsCooldownUntil = Date.now() + 5 * 60 * 1000;
+          const contentType = res.headers.get('content-type') || '';
+          if (!res.ok || !contentType.includes('application/json')) {
+            if (res.status === 429 || res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+              serverTtsCooldownUntil = Date.now() + 10 * 60 * 1000;
             }
             prefetchedAudioRef.current.delete(cacheKey);
             return null;
@@ -821,7 +822,11 @@ export function useAudioNarrator(language: NoteLanguage) {
             fallback?: boolean;
             quotaExhausted?: boolean;
             cooldownMs?: number;
+            errorDetails?: string;
           };
+          if (data.errorDetails) {
+            console.warn('[audioEngine] /api/audio/speak notice:', data.errorDetails);
+          }
           if (data.fallback || !data.audioBase64) {
             if (
               data.quotaExhausted ||
@@ -843,7 +848,10 @@ export function useAudioNarrator(language: NoteLanguage) {
           }
           resolvedWavAudioCache.set(cacheKey, resolved);
           return resolved;
-        } catch {
+        } catch (err: unknown) {
+          if (err instanceof Error && err.name !== 'AbortError') {
+            console.warn('[audioEngine] /api/audio/speak fallback:', err.message);
+          }
           prefetchedAudioRef.current.delete(cacheKey);
           return null;
         } finally {

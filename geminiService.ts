@@ -1,8 +1,9 @@
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 
-export const ACTIVE_FLASH_MODEL = "gemini-4-hydrogen";
-export const ACTIVE_LITE_MODEL = "gemini-3.1-flash-lite";
+export const ACTIVE_FLASH_MODEL = "gemini-2.5-flash";
+export const ACTIVE_LITE_MODEL = "gemini-2.5-flash";
 export const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
+export const TRANSIENT_RETRY_DELAY_MS = 1500;
 
 const MAX_CONCURRENT_REQUESTS = 6;
 const MIN_REQUEST_SPACING_MS = 80;
@@ -12,8 +13,44 @@ let lastLaunchAt = 0;
 const waitQueue: Array<() => void> = [];
 const inFlightRequests = new Map<string, Promise<unknown>>();
 
+export function resolveGeminiApiKey(): string {
+  const metaEnv =
+    typeof import.meta !== "undefined" &&
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ? (import.meta as unknown as { env: Record<string, string | undefined> }).env
+      : undefined;
+  const nodeEnv =
+    typeof process !== "undefined" && process.env ? process.env : undefined;
+
+  const raw =
+    metaEnv?.VITE_GEMINI_API_KEY ||
+    metaEnv?.GEMINI_API_KEY ||
+    nodeEnv?.GEMINI_API_KEY ||
+    nodeEnv?.VITE_GEMINI_API_KEY ||
+    "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).toLowerCase();
+  return (
+    status === 429 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    msg.includes("429") ||
+    msg.includes("resource_exhausted") ||
+    msg.includes("rate limit") ||
+    msg.includes("quota") ||
+    msg.includes("timed out") ||
+    msg.includes("network") ||
+    msg.includes("fetch failed")
+  );
 }
 
 async function acquireConcurrencySlot(): Promise<void> {
@@ -41,10 +78,10 @@ function releaseConcurrencySlot(): void {
 }
 
 export function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || !apiKey.trim()) {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
     throw new Error(
-      "GEMINI_API_KEY is not configured. Please add it in Settings > Secrets."
+      "GEMINI_API_KEY is not configured. Please add GEMINI_API_KEY or VITE_GEMINI_API_KEY."
     );
   }
   return new GoogleGenAI({
@@ -136,10 +173,6 @@ export function extractJsonObject(rawText: string): Record<string, unknown> {
   throw new Error("Could not parse structured JSON object from model response.");
 }
 
-/**
- * Lenient Markdown-to-Object parser for fallback scenarios where long outputs
- * have unescaped quotes or formatting outside strict JSON.
- */
 export function parseMarkdownSectionsToRecord(
   markdownText: string
 ): Record<string, string[]> {
@@ -190,14 +223,6 @@ export interface GenerateReliableAIOptions<T> {
   parseMarkdownText?: (markdownText: string) => T;
 }
 
-/**
- * Centralized 4-step silent fallback Gemini orchestrator:
- * 1. Primary Flash (`gemini-4-hydrogen`, ThinkingLevel.LOW, maxOutputTokens: 8192, NO googleSearch)
- * 2. Fast Lite (`gemini-3.1-flash-lite`, immediate 300ms fallback on 429/503/timeout/parse error)
- * 3. Flash Schema-Relaxed JSON / Markdown fallback (`gemini-4-hydrogen`)
- * 4. Lite Lenient Markdown-to-Object parser (`gemini-3.1-flash-lite`)
- * Includes in-flight request deduplication and concurrency pacing to avoid 429 collisions.
- */
 export async function generateReliableAI<T>(
   options: GenerateReliableAIOptions<T>
 ): Promise<T> {
@@ -209,35 +234,65 @@ export async function generateReliableAI<T>(
 
   const runPromise = (async (): Promise<T> => {
     const ai = getGeminiClient();
-    const maxOutputTokens = options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
-    const stepTimeoutMs = options.stepTimeoutMs ?? 28000;
-    const totalBudgetMs = options.totalBudgetMs ?? 56000;
+    const maxOutputTokens = Math.min(
+      options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      DEFAULT_MAX_OUTPUT_TOKENS
+    );
+    const stepTimeoutMs = options.stepTimeoutMs ?? 30000;
+    const totalBudgetMs = options.totalBudgetMs ?? 60000;
     const startedAt = Date.now();
     const remainingMs = () =>
       Math.max(8000, totalBudgetMs - (Date.now() - startedAt));
 
     let lastErr: unknown = null;
 
-    // Step 1: Primary Flash JSON (no googleSearch tool)
-    await acquireConcurrencySlot();
+    const callWithRetry = async (
+      promptText: string,
+      config: Record<string, unknown>,
+      label: string
+    ) => {
+      const exec = async () => {
+        await acquireConcurrencySlot();
+        try {
+          return await withTimeout(
+            ai.models.generateContent({
+              model: ACTIVE_FLASH_MODEL,
+              contents: promptText,
+              config,
+            }),
+            Math.min(stepTimeoutMs, remainingMs()),
+            label
+          );
+        } finally {
+          releaseConcurrencySlot();
+        }
+      };
+
+      try {
+        return await exec();
+      } catch (err) {
+        if (isTransientError(err)) {
+          await sleep(TRANSIENT_RETRY_DELAY_MS);
+          return await exec();
+        }
+        throw err;
+      }
+    };
+
+    // Step 1: Primary gemini-2.5-flash JSON
     try {
-      const resp = await withTimeout(
-        ai.models.generateContent({
-          model: ACTIVE_FLASH_MODEL,
-          contents: options.jsonPrompt,
-          config: {
-            ...(options.systemInstruction
-              ? { systemInstruction: options.systemInstruction }
-              : {}),
-            maxOutputTokens,
-            responseMimeType: "application/json",
-            ...(options.responseSchema
-              ? { responseSchema: options.responseSchema }
-              : {}),
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          },
-        }),
-        Math.min(stepTimeoutMs, remainingMs()),
+      const resp = await callWithRetry(
+        options.jsonPrompt,
+        {
+          ...(options.systemInstruction
+            ? { systemInstruction: options.systemInstruction }
+            : {}),
+          maxOutputTokens,
+          responseMimeType: "application/json",
+          ...(options.responseSchema
+            ? { responseSchema: options.responseSchema }
+            : {}),
+        },
         `AI Step 1 (${ACTIVE_FLASH_MODEL})`
       );
       const rawText = (resp.text ?? "").trim();
@@ -247,118 +302,36 @@ export async function generateReliableAI<T>(
       return options.parseJsonText(rawText);
     } catch (err1: unknown) {
       lastErr = err1;
-      console.warn(`[generateReliableAI Step 1 fallback - ${ACTIVE_FLASH_MODEL}]:`, err1);
-    } finally {
-      releaseConcurrencySlot();
+      console.error(`[generateReliableAI Step 1 - ${ACTIVE_FLASH_MODEL}]:`, err1);
     }
 
-    // Step 2: Immediate 300ms fallback to Lite JSON
-    await sleep(300);
+    // Step 2: Schema-relaxed JSON / Markdown fallback
+    await sleep(250);
     if (Date.now() - startedAt < totalBudgetMs - 3000) {
-      await acquireConcurrencySlot();
       try {
-        const resp = await withTimeout(
-          ai.models.generateContent({
-            model: ACTIVE_LITE_MODEL,
-            contents: options.jsonPrompt,
-            config: {
-              ...(options.systemInstruction
-                ? { systemInstruction: options.systemInstruction }
-                : {}),
-              maxOutputTokens,
-              responseMimeType: "application/json",
-              ...(options.responseSchema
-                ? { responseSchema: options.responseSchema }
-                : {}),
-            },
-          }),
-          Math.min(24000, remainingMs()),
-          `AI Step 2 (${ACTIVE_LITE_MODEL})`
+        const useMd = Boolean(options.markdownPrompt && options.parseMarkdownText);
+        const resp = await callWithRetry(
+          useMd ? options.markdownPrompt! : options.jsonPrompt,
+          {
+            ...(options.systemInstruction
+              ? { systemInstruction: options.systemInstruction }
+              : {}),
+            maxOutputTokens,
+            ...(!useMd ? { responseMimeType: "application/json" } : {}),
+          },
+          `AI Step 2 (${ACTIVE_FLASH_MODEL})`
         );
         const rawText = (resp.text ?? "").trim();
         if (!rawText) {
           throw new Error("Step 2 returned empty response.");
         }
+        if (useMd && options.parseMarkdownText) {
+          return options.parseMarkdownText(rawText);
+        }
         return options.parseJsonText(rawText);
       } catch (err2: unknown) {
         lastErr = err2;
-        console.warn(`[generateReliableAI Step 2 fallback - ${ACTIVE_LITE_MODEL}]:`, err2);
-      } finally {
-        releaseConcurrencySlot();
-      }
-    }
-
-    // Step 3: Relaxed JSON (without strict responseSchema) or Flash Markdown fallback
-    await sleep(200);
-    if (Date.now() - startedAt < totalBudgetMs - 3000) {
-      await acquireConcurrencySlot();
-      try {
-        const useMd = Boolean(options.markdownPrompt && options.parseMarkdownText);
-        const resp = await withTimeout(
-          ai.models.generateContent({
-            model: ACTIVE_FLASH_MODEL,
-            contents: useMd ? options.markdownPrompt! : options.jsonPrompt,
-            config: {
-              ...(options.systemInstruction
-                ? { systemInstruction: options.systemInstruction }
-                : {}),
-              maxOutputTokens,
-              ...(!useMd ? { responseMimeType: "application/json" } : {}),
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            },
-          }),
-          Math.min(20000, remainingMs()),
-          `AI Step 3 (${ACTIVE_FLASH_MODEL})`
-        );
-        const rawText = (resp.text ?? "").trim();
-        if (!rawText) {
-          throw new Error("Step 3 returned empty response.");
-        }
-        if (useMd && options.parseMarkdownText) {
-          return options.parseMarkdownText(rawText);
-        }
-        return options.parseJsonText(rawText);
-      } catch (err3: unknown) {
-        lastErr = err3;
-        console.warn(`[generateReliableAI Step 3 fallback - ${ACTIVE_FLASH_MODEL}]:`, err3);
-      } finally {
-        releaseConcurrencySlot();
-      }
-    }
-
-    // Step 4: Lenient Lite Markdown-to-Object / unstructured parser
-    await sleep(200);
-    if (Date.now() - startedAt < totalBudgetMs - 2000) {
-      await acquireConcurrencySlot();
-      try {
-        const useMd = Boolean(options.markdownPrompt && options.parseMarkdownText);
-        const resp = await withTimeout(
-          ai.models.generateContent({
-            model: ACTIVE_LITE_MODEL,
-            contents: useMd ? options.markdownPrompt! : options.jsonPrompt,
-            config: {
-              ...(options.systemInstruction
-                ? { systemInstruction: options.systemInstruction }
-                : {}),
-              maxOutputTokens,
-            },
-          }),
-          Math.min(18000, remainingMs()),
-          `AI Step 4 (${ACTIVE_LITE_MODEL})`
-        );
-        const rawText = (resp.text ?? "").trim();
-        if (!rawText) {
-          throw new Error("Step 4 returned empty response.");
-        }
-        if (useMd && options.parseMarkdownText) {
-          return options.parseMarkdownText(rawText);
-        }
-        return options.parseJsonText(rawText);
-      } catch (err4: unknown) {
-        lastErr = err4;
-        console.warn(`[generateReliableAI Step 4 fallback - ${ACTIVE_LITE_MODEL}]:`, err4);
-      } finally {
-        releaseConcurrencySlot();
+        console.error(`[generateReliableAI Step 2 - ${ACTIVE_FLASH_MODEL}]:`, err2);
       }
     }
 

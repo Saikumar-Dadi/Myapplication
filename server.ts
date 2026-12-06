@@ -13,6 +13,8 @@ import {
   extractJsonObjectSafe,
   generateGroundedDailyNews,
   generateReliableAI,
+  resolveGeminiApiKey,
+  sleep,
   withTimeout,
 } from "./server/geminiService.ts";
 import { fetchLiveNewsRssGroundings } from "./server/liveNewsGrounder.ts";
@@ -309,6 +311,8 @@ function getErrorStatusAndMessage(err: unknown): {
   const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
   const lower = raw.toLowerCase();
 
+  const cleanRaw = raw.replace(/\s+/g, " ").trim().slice(0, 320);
+
   if (
     lower.includes("gemini_api_key is not configured") ||
     lower.includes("api_key_invalid") ||
@@ -318,8 +322,7 @@ function getErrorStatusAndMessage(err: unknown): {
   ) {
     return {
       status: 403,
-      message:
-        "Gemini API key is missing or invalid. Please check GEMINI_API_KEY in the Settings > Secrets panel.",
+      message: cleanRaw || "Gemini API key is missing or invalid.",
     };
   }
   if (
@@ -330,14 +333,13 @@ function getErrorStatusAndMessage(err: unknown): {
   ) {
     return {
       status: 429,
-      message:
-        "Gemini API quota or rate limit reached. Please try again shortly or use a billing-enabled API key in Settings > Secrets.",
+      message: cleanRaw || "Gemini API quota or rate limit reached.",
     };
   }
   if (lower.includes("not_found") || lower.includes("404")) {
     return {
       status: 502,
-      message: "Requested Gemini model was not found or is unsupported.",
+      message: cleanRaw || "Requested Gemini model was not found or is unsupported.",
     };
   }
   if (
@@ -349,13 +351,12 @@ function getErrorStatusAndMessage(err: unknown): {
   ) {
     return {
       status: 503,
-      message:
-        "Gemini service is temporarily busy or timed out. Please try again in a moment.",
+      message: cleanRaw || "Gemini service is temporarily busy or timed out.",
     };
   }
   return {
     status: 500,
-    message: raw.slice(0, 240) || "Failed to generate content from Gemini API.",
+    message: cleanRaw || "Failed to generate content from Gemini API.",
   };
 }
 
@@ -4024,21 +4025,27 @@ async function startServer() {
       {
         model: TTS_MODEL,
         voiceName: primaryVoice,
-        timeoutMs: 2800,
+        timeoutMs: 3200,
+      },
+      {
+        model: "gemini-2.5-flash-preview-tts",
+        voiceName: primaryVoice,
+        timeoutMs: 3200,
       },
       {
         model: "gemini-3.8-flash-tts",
         voiceName: primaryVoice,
-        timeoutMs: 2800,
+        timeoutMs: 3200,
       },
     ];
 
     const availableAttempts = allTtsAttempts.filter(
       (a) => !isTtsModelInCooldown(a.model)
     );
+    const resolvedGeminiKey = resolveGeminiApiKey();
 
-    if (availableAttempts.length === 0 || !process.env.GEMINI_API_KEY?.trim()) {
-      const missingKeyMsg = !process.env.GEMINI_API_KEY?.trim()
+    if (availableAttempts.length === 0 || !resolvedGeminiKey) {
+      const missingKeyMsg = !resolvedGeminiKey
         ? "GEMINI_API_KEY is missing."
         : "All Gemini TTS models reached temporary quota cooldown.";
       const maxRemainingCooldown = Math.max(
@@ -4058,28 +4065,20 @@ async function startServer() {
     let hitQuota429 = false;
     const attemptErrors: string[] = [];
     try {
-      const aiDefault = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-      });
       const aiV1Beta = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
+        apiKey: resolvedGeminiKey,
         apiVersion: "v1beta",
         httpOptions: { headers: { "User-Agent": "aistudio-build" } },
       });
 
       for (const attempt of availableAttempts) {
         if (clientClosed || res.writableEnded) return;
-        if (Date.now() - reqStartedAt > 2800) break;
+        if (Date.now() - reqStartedAt > 9500) break;
         if (isTtsModelInCooldown(attempt.model)) continue;
 
-        try {
-          const client = attempt.model.startsWith("gemini-3.8")
-            ? aiDefault
-            : aiV1Beta;
-
-          const response = await withTimeout(
-            client.models.generateContent({
+        const callTtsOnce = () =>
+          withTimeout(
+            aiV1Beta.models.generateContent({
               model: attempt.model,
               contents: [
                 {
@@ -4099,6 +4098,30 @@ async function startServer() {
             attempt.timeoutMs,
             `TTS (${attempt.model})`
           );
+
+        try {
+          let response;
+          try {
+            response = await callTtsOnce();
+          } catch (firstErr: unknown) {
+            const firstMsg =
+              firstErr instanceof Error ? firstErr.message : String(firstErr ?? "");
+            if (
+              !clientClosed &&
+              (firstMsg.includes("429") ||
+                firstMsg.toLowerCase().includes("network") ||
+                firstMsg.toLowerCase().includes("timed out"))
+            ) {
+              console.warn(
+                `[/api/audio/speak] Transient error on ${attempt.model}, retrying after 1.5s:`,
+                firstMsg
+              );
+              await sleep(1500);
+              response = await callTtsOnce();
+            } else {
+              throw firstErr;
+            }
+          }
 
           const audioPart = response.candidates?.[0]?.content?.parts?.find(
             (p) => p.inlineData?.data

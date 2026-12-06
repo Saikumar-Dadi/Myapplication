@@ -464,6 +464,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     {}
   );
   const [feedErrors, setFeedErrors] = useState<Record<string, string | null>>({});
+  const [feedErrorReasons, setFeedErrorReasons] = useState<Record<string, string | null>>({});
   const [isLoadingFeed, setIsLoadingFeed] = useState<boolean>(false);
   const [isTranslatingFeed, setIsTranslatingFeed] = useState<boolean>(false);
 
@@ -655,6 +656,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         setIsTranslatingFeed(true);
       }
       setFeedErrors((prev) => ({ ...prev, [memKey]: null }));
+      setFeedErrorReasons((prev) => ({ ...prev, [memKey]: null }));
 
       try {
         const result = await generateReliableAI<{
@@ -688,11 +690,18 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         });
 
         if (result.data.unavailable || result.data.items.length === 0) {
+          if (result.errorMessage) {
+            console.error('[CurrentAffairsTab] Daily CA fetch failed:', result.errorMessage);
+          }
           setFeedErrors((prev) => ({
             ...prev,
             [memKey]: `No grounded updates were returned for ${formatFullDate(
               dateISO
             )} right now. Tap Retry to query live PIB / The Hindu / Indian Express feeds.`,
+          }));
+          setFeedErrorReasons((prev) => ({
+            ...prev,
+            [memKey]: result.errorMessage || null,
           }));
         } else {
           let finalItems = result.data.items;
@@ -740,11 +749,17 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         }
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
+        const errMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+        console.error('[CurrentAffairsTab] Daily CA error:', errMsg);
         setFeedErrors((prev) => ({
           ...prev,
           [memKey]: `Live search connection interrupted for ${formatFullDate(
             dateISO
           )}. Tap Retry to reload verified updates.`,
+        }));
+        setFeedErrorReasons((prev) => ({
+          ...prev,
+          [memKey]: errMsg,
         }));
       } finally {
         if (abortRef.current === controller) {
@@ -797,6 +812,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
 
       setIsLoadingFeed(true);
       setFeedErrors((prev) => ({ ...prev, [memKey]: null }));
+      setFeedErrorReasons((prev) => ({ ...prev, [memKey]: null }));
 
       try {
         const result = await generateReliableAI<{
@@ -830,11 +846,18 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         });
 
         if (result.data.unavailable || result.data.items.length === 0) {
+          if (result.errorMessage) {
+            console.error('[CurrentAffairsTab] Monthly CA fetch failed:', result.errorMessage);
+          }
           setFeedErrors((prev) => ({
             ...prev,
             [memKey]: `Could not load live ${formatMonthFull(
               monthISO
             )} compilation for ${subject}. Tap Retry to re-query verified sources.`,
+          }));
+          setFeedErrorReasons((prev) => ({
+            ...prev,
+            [memKey]: result.errorMessage || null,
           }));
         } else {
           setCached(storageKey, result.data);
@@ -850,11 +873,17 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         }
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
+        const errMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+        console.error('[CurrentAffairsTab] Monthly CA error:', errMsg);
         setFeedErrors((prev) => ({
           ...prev,
           [memKey]: `Live search connection interrupted for ${formatMonthFull(
             monthISO
           )}. Tap Retry to reload verified updates.`,
+        }));
+        setFeedErrorReasons((prev) => ({
+          ...prev,
+          [memKey]: errMsg,
         }));
       } finally {
         if (abortRef.current === controller) {
@@ -2444,6 +2473,11 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             {feedErrors[cacheKey] ||
               `No live-grounded ${activeSubject} updates loaded for ${activePeriodLabel} yet.`}
           </div>
+          {feedErrorReasons[cacheKey] && (
+            <p className="text-xs text-slate-500 font-mono max-w-lg mx-auto break-words">
+              {feedErrorReasons[cacheKey]}
+            </p>
+          )}
           <p className="text-xs text-slate-600 max-w-lg mx-auto">
             Verified live news from PIB, The Hindu, Indian Express, and RBI is shown here.
           </p>

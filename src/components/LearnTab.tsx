@@ -138,7 +138,9 @@ export const LearnTab: React.FC<LearnTabProps> = ({
   const [deepNotesMap, setDeepNotesMap] = useState<
     Record<string, { note: DeepStudyNote; timestamp: number }>
   >({});
-  const [noteErrorMap, setNoteErrorMap] = useState<Record<string, string | null>>({});
+  const [noteErrorMap, setNoteErrorMap] = useState<
+    Record<string, { message: string; reason?: string } | null>
+  >({});
   const [isLoadingNote, setIsLoadingNote] = useState<boolean>(false);
 
   // Heading-only tap-to-expand accordion state (collapsed by default)
@@ -493,10 +495,15 @@ export const LearnTab: React.FC<LearnTabProps> = ({
 
         if (result.source === 'builtin' || !result.data.note) {
           removeCached(storageKey);
+          const errReason =
+            result.errorMessage || 'No valid textbook notes payload was returned.';
+          console.error('[LearnTab] Chapter notes generation failed:', errReason);
           setNoteErrorMap((prev) => ({
             ...prev,
-            [memKey]:
-              'Unable to generate full textbook notes right now. Please tap Retry.',
+            [memKey]: {
+              message: 'Unable to generate full textbook notes right now',
+              reason: errReason,
+            },
           }));
           return;
         }
@@ -511,10 +518,14 @@ export const LearnTab: React.FC<LearnTabProps> = ({
         }));
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
+        const errReason = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+        console.error('[LearnTab] Chapter notes error:', errReason);
         setNoteErrorMap((prev) => ({
           ...prev,
-          [memKey]:
-            'Unable to load textbook chapter right now. Please check connection and tap Retry.',
+          [memKey]: {
+            message: 'Unable to generate full textbook notes right now',
+            reason: errReason,
+          },
         }));
       } finally {
         if (abortRef.current === controller) {
@@ -991,9 +1002,18 @@ export const LearnTab: React.FC<LearnTabProps> = ({
           </div>
         ) : activeNoteError && !activeSections ? (
           <div className="bg-white border border-amber-200 rounded-2xl p-6 space-y-3">
-            <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" aria-hidden="true" />
-              <span>{activeNoteError}</span>
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1 min-w-0">
+                <div className="text-sm font-bold text-slate-900">
+                  {activeNoteError.message}
+                </div>
+                {activeNoteError.reason && (
+                  <p className="text-xs text-slate-500 font-mono break-words">
+                    {activeNoteError.reason}
+                  </p>
+                )}
+              </div>
             </div>
             <button
               type="button"

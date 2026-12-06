@@ -1,8 +1,15 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
-export const PRIMARY_MODEL = "gemini-4-hydrogen";
+export const PRIMARY_MODEL = "gemini-2.5-flash";
 export const FALLBACK_LITE_MODEL = "gemini-3.1-flash-lite";
+export const MODEL_CANDIDATES = [
+  PRIMARY_MODEL,
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
+] as const;
 export const MAX_OUTPUT_TOKENS = 8192;
+export const TRANSIENT_RETRY_DELAY_MS = 1500;
 
 const inFlightMap = new Map<string, Promise<unknown>>();
 const modelCooldownMap = new Map<string, { until: number; reason: string }>();
@@ -10,6 +17,24 @@ const modelCooldownMap = new Map<string, { until: number; reason: string }>();
 const MAX_SERVER_CONCURRENT = 3;
 let serverActiveCount = 0;
 const serverWaitQueue: Array<() => void> = [];
+
+export function resolveGeminiApiKey(): string {
+  const metaEnv =
+    typeof import.meta !== "undefined" &&
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ? (import.meta as unknown as { env: Record<string, string | undefined> }).env
+      : undefined;
+  const nodeEnv =
+    typeof process !== "undefined" && process.env ? process.env : undefined;
+
+  const raw =
+    metaEnv?.VITE_GEMINI_API_KEY ||
+    metaEnv?.GEMINI_API_KEY ||
+    nodeEnv?.GEMINI_API_KEY ||
+    nodeEnv?.VITE_GEMINI_API_KEY ||
+    "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
 
 async function acquireServerSlot(): Promise<void> {
   if (serverActiveCount < MAX_SERVER_CONCURRENT) {
@@ -45,6 +70,31 @@ function toErrorMessage(err: unknown): string {
   return String(err ?? "Unknown error");
 }
 
+function isTransientRateOrNetworkError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = toErrorMessage(err).toLowerCase();
+  if (msg.includes("timed out after")) {
+    return false;
+  }
+  return (
+    status === 429 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    msg.includes("429") ||
+    msg.includes("resource_exhausted") ||
+    msg.includes("rate limit") ||
+    msg.includes("quota") ||
+    msg.includes("network") ||
+    msg.includes("fetch failed") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("eai_again") ||
+    msg.includes("unavailable") ||
+    msg.includes("overloaded")
+  );
+}
+
 function detectQuota429(err: unknown): { isQuota: boolean; isDaily: boolean } {
   const status = (err as { status?: number })?.status;
   const msg = toErrorMessage(err);
@@ -59,12 +109,30 @@ function detectQuota429(err: unknown): { isQuota: boolean; isDaily: boolean } {
   return { isQuota, isDaily };
 }
 
+function isModelNotFoundError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = toErrorMessage(err).toLowerCase();
+  return (
+    status === 404 ||
+    msg.includes("not_found") ||
+    msg.includes("404") ||
+    msg.includes("no longer available") ||
+    msg.includes("not supported for generatecontent")
+  );
+}
+
 function markModelCooldown(model: string, err: unknown): boolean {
+  if (isModelNotFoundError(err)) {
+    modelCooldownMap.set(model, {
+      until: Date.now() + 10 * 60 * 1000,
+      reason: toErrorMessage(err),
+    });
+    return true;
+  }
   const { isQuota, isDaily } = detectQuota429(err);
-  if (!isQuota) return false;
-  const durationMs = isDaily ? 3 * 60 * 1000 : 15 * 1000;
+  if (!isQuota || !isDaily) return false;
   modelCooldownMap.set(model, {
-    until: Date.now() + durationMs,
+    until: Date.now() + 2 * 60 * 1000,
     reason: toErrorMessage(err),
   });
   return true;
@@ -80,17 +148,20 @@ function getModelCooldownReason(model: string): string | null {
   return entry.reason;
 }
 
-function isModelInCooldown(model: string): boolean {
-  return getModelCooldownReason(model) !== null;
+function getCandidateModels(): string[] {
+  const available = MODEL_CANDIDATES.filter((m) => !getModelCooldownReason(m));
+  return available.length > 0 ? [...available] : [PRIMARY_MODEL];
 }
 
 export function getServerAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || !apiKey.trim()) {
-    throw new Error("GEMINI_API_KEY is not configured.");
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
+    throw new Error(
+      "GEMINI_API_KEY is not configured. Set GEMINI_API_KEY or VITE_GEMINI_API_KEY."
+    );
   }
   return new GoogleGenAI({
-    apiKey: apiKey.trim(),
+    apiKey,
     httpOptions: {
       headers: {
         "User-Agent": "aistudio-build",
@@ -253,11 +324,10 @@ export interface ReliableAIOptions<T> {
 }
 
 /**
- * 4-Step Reliable Fallback Chain:
- *  1. Primary Flash model (`gemini-4-hydrogen`, JSON mode when schema/expectJson)
- *  2. Lite model (`gemini-3.1-flash-lite`, JSON mode)
- *  3. Primary Flash model -> Lenient Markdown/Text fallback
- *  4. Lite model -> Lenient Markdown/Text fallback
+ * Reliable `@google/genai` (`gemini-2.5-flash`) orchestrator:
+ *  1. Strict JSON mode (`gemini-2.5-flash`), with automatic 1.5s retry on transient 429/network error.
+ *  2. Schema-relaxed JSON mode (`gemini-2.5-flash`) if strict schema validation fails.
+ *  3. Lenient Markdown/Text fallback (`gemini-2.5-flash`).
  */
 export async function generateReliableAI<T>(
   options: ReliableAIOptions<T>
@@ -268,46 +338,48 @@ export async function generateReliableAI<T>(
     mode: "json" | "markdown";
   }> => {
     const ai = getServerAiClient();
-    const totalTimeout = options.timeoutMs ?? 32000;
+    const totalTimeout = options.timeoutMs ?? 36000;
     const expectJson = options.expectJson !== false;
     const mdPrompt = options.markdownPrompt ?? options.prompt;
 
-    const callModel = async (
-      model: string,
+    let activeModel = getCandidateModels()[0];
+
+    const callModelOnce = async (
+      modelName: string,
       promptText: string,
       useJsonMode: boolean,
+      includeSchema: boolean,
       stepTimeoutMs: number
     ): Promise<string> => {
-      const config: Record<string, unknown> = {};
-      if (typeof options.maxOutputTokens === "number") {
-        config.maxOutputTokens =
-          model === FALLBACK_LITE_MODEL
+      const config: Record<string, unknown> = {
+        maxOutputTokens:
+          typeof options.maxOutputTokens === "number"
             ? Math.min(options.maxOutputTokens, MAX_OUTPUT_TOKENS)
-            : options.maxOutputTokens;
-      }
+            : MAX_OUTPUT_TOKENS,
+      };
       if (options.systemInstruction) {
         config.systemInstruction = options.systemInstruction;
       }
-      if (model === PRIMARY_MODEL) {
-        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-      }
       if (useJsonMode) {
         config.responseMimeType = "application/json";
-        if (options.responseSchema) {
+        if (includeSchema && options.responseSchema) {
           config.responseSchema = options.responseSchema;
         }
+      }
+      if (modelName.startsWith("gemini-4")) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
 
       await acquireServerSlot();
       try {
         const resp = await withTimeout(
           ai.models.generateContent({
-            model,
+            model: modelName,
             contents: promptText,
             config,
           }),
           stepTimeoutMs,
-          `${model} (${useJsonMode ? "JSON" : "Markdown"})`
+          `${modelName} (${useJsonMode ? "JSON" : "Markdown"})`
         );
         return (resp.text ?? "").trim();
       } finally {
@@ -315,63 +387,133 @@ export async function generateReliableAI<T>(
       }
     };
 
-    const errors: string[] = [];
-    const liteTimeoutMs = Math.max(42000, totalTimeout);
-    const primaryCooldownReason = getModelCooldownReason(PRIMARY_MODEL);
-    const liteCooldownReason = getModelCooldownReason(FALLBACK_LITE_MODEL);
+    const callWithRetryAndModelFallback = async (
+      promptText: string,
+      useJsonMode: boolean,
+      includeSchema: boolean,
+      stepTimeoutMs: number
+    ): Promise<{ text: string; modelUsed: string }> => {
+      const candidates = getCandidateModels();
+      let lastErr: unknown = null;
 
-    // Step 1: Primary Flash JSON
-    if (expectJson && !primaryCooldownReason) {
+      for (const modelName of candidates) {
+        activeModel = modelName;
+        const perModelTimeout = Math.min(stepTimeoutMs, 32000);
+        try {
+          const text = await callModelOnce(
+            modelName,
+            promptText,
+            useJsonMode,
+            includeSchema,
+            perModelTimeout
+          );
+          return { text, modelUsed: modelName };
+        } catch (err) {
+          const errMsgLower = toErrorMessage(err).toLowerCase();
+          if (isModelNotFoundError(err) || errMsgLower.includes("timed out after")) {
+            if (isModelNotFoundError(err)) {
+              markModelCooldown(modelName, err);
+            }
+            console.warn(
+              `[generateReliableAI] Model ${modelName} unavailable/timed out, trying next model:`,
+              toErrorMessage(err)
+            );
+            lastErr = err;
+            continue;
+          }
+          if (isTransientRateOrNetworkError(err)) {
+            console.warn(
+              `[generateReliableAI] Transient error on ${modelName}, retrying after ${TRANSIENT_RETRY_DELAY_MS}ms:`,
+              toErrorMessage(err)
+            );
+            await sleep(TRANSIENT_RETRY_DELAY_MS);
+            try {
+              const text = await callModelOnce(
+                modelName,
+                promptText,
+                useJsonMode,
+                includeSchema,
+                perModelTimeout
+              );
+              return { text, modelUsed: modelName };
+            } catch (retryErr) {
+              const retryLower = toErrorMessage(retryErr).toLowerCase();
+              if (
+                isModelNotFoundError(retryErr) ||
+                isTransientRateOrNetworkError(retryErr) ||
+                retryLower.includes("timed out after")
+              ) {
+                lastErr = retryErr;
+                continue;
+              }
+              throw retryErr;
+            }
+          }
+          throw err;
+        }
+      }
+
+      throw lastErr instanceof Error
+        ? lastErr
+        : new Error(toErrorMessage(lastErr ?? "No Gemini Flash model available."));
+    };
+
+    const errors: string[] = [];
+
+    // Step 1: Primary gemini-2.5-flash JSON (with automatic 404 fallback & 1.5s transient retry)
+    if (expectJson) {
       try {
-        const text = await callModel(
-          PRIMARY_MODEL,
+        const { text, modelUsed } = await callWithRetryAndModelFallback(
           options.prompt,
           true,
+          Boolean(options.responseSchema),
           totalTimeout
         );
         const parsed = options.parseJson(text);
         if (parsed !== null) {
-          return { data: parsed, modelUsed: PRIMARY_MODEL, mode: "json" };
+          return { data: parsed, modelUsed, mode: "json" };
         }
-        errors.push(`${PRIMARY_MODEL} JSON parse returned null (len=${text.length})`);
+        errors.push(`${modelUsed} JSON parse returned null (len=${text.length})`);
       } catch (err) {
-        errors.push(`[${PRIMARY_MODEL} JSON] ${toErrorMessage(err)}`);
-        markModelCooldown(PRIMARY_MODEL, err);
+        const msg = toErrorMessage(err);
+        console.error(`[generateReliableAI ${activeModel} JSON]:`, msg);
+        errors.push(`[${activeModel} JSON] ${msg}`);
+        markModelCooldown(activeModel, err);
       }
     }
 
-    // Step 2: Lite JSON
-    if (expectJson && !isModelInCooldown(FALLBACK_LITE_MODEL)) {
-      if (errors.length > 0) await sleep(350);
+    // Step 2: Schema-relaxed JSON retry if responseSchema was strict
+    if (expectJson && options.responseSchema && !getModelCooldownReason(activeModel)) {
+      await sleep(300);
       try {
-        const text = await callModel(
-          FALLBACK_LITE_MODEL,
+        const { text, modelUsed } = await callWithRetryAndModelFallback(
           options.prompt,
           true,
-          liteTimeoutMs
+          false,
+          totalTimeout
         );
         const parsed = options.parseJson(text);
         if (parsed !== null) {
-          return {
-            data: parsed,
-            modelUsed: FALLBACK_LITE_MODEL,
-            mode: "json",
-          };
+          return { data: parsed, modelUsed, mode: "json" };
         }
-        errors.push(`${FALLBACK_LITE_MODEL} JSON parse returned null (len=${text.length})`);
+        errors.push(
+          `${modelUsed} relaxed JSON parse returned null (len=${text.length})`
+        );
       } catch (err) {
-        errors.push(`[${FALLBACK_LITE_MODEL} JSON] ${toErrorMessage(err)}`);
-        markModelCooldown(FALLBACK_LITE_MODEL, err);
+        const msg = toErrorMessage(err);
+        console.error(`[generateReliableAI ${activeModel} Relaxed JSON]:`, msg);
+        errors.push(`[${activeModel} Relaxed JSON] ${msg}`);
+        markModelCooldown(activeModel, err);
       }
     }
 
-    // Step 3: Primary Flash Lenient (JSON or Markdown)
-    if (!isModelInCooldown(PRIMARY_MODEL)) {
-      await sleep(350);
+    // Step 3: Lenient Markdown/Text fallback
+    if (!getModelCooldownReason(activeModel)) {
+      await sleep(300);
       try {
-        const text = await callModel(
-          PRIMARY_MODEL,
+        const { text, modelUsed } = await callWithRetryAndModelFallback(
           mdPrompt,
+          false,
           false,
           Math.max(36000, totalTimeout)
         );
@@ -379,51 +521,22 @@ export async function generateReliableAI<T>(
           options.parseJson(text) ??
           (options.parseMarkdown ? options.parseMarkdown(text) : null);
         if (parsed !== null) {
-          return { data: parsed, modelUsed: PRIMARY_MODEL, mode: "markdown" };
+          return { data: parsed, modelUsed, mode: "markdown" };
         }
-        errors.push(`${PRIMARY_MODEL} Markdown parse returned null (len=${text.length})`);
-      } catch (err) {
-        errors.push(`[${PRIMARY_MODEL} Markdown] ${toErrorMessage(err)}`);
-        markModelCooldown(PRIMARY_MODEL, err);
-      }
-    }
-
-    // Step 4: Lite Lenient (JSON or Markdown)
-    if (!isModelInCooldown(FALLBACK_LITE_MODEL)) {
-      await sleep(350);
-      try {
-        const text = await callModel(
-          FALLBACK_LITE_MODEL,
-          mdPrompt,
-          false,
-          liteTimeoutMs
+        errors.push(
+          `${modelUsed} Markdown parse returned null (len=${text.length})`
         );
-        const parsed =
-          options.parseJson(text) ??
-          (options.parseMarkdown ? options.parseMarkdown(text) : null);
-        if (parsed !== null) {
-          return {
-            data: parsed,
-            modelUsed: FALLBACK_LITE_MODEL,
-            mode: "markdown",
-          };
-        }
-        errors.push(`${FALLBACK_LITE_MODEL} Markdown parse returned null (len=${text.length})`);
       } catch (err) {
-        errors.push(`[${FALLBACK_LITE_MODEL} Markdown] ${toErrorMessage(err)}`);
-        markModelCooldown(FALLBACK_LITE_MODEL, err);
+        const msg = toErrorMessage(err);
+        console.error(`[generateReliableAI ${activeModel} Markdown]:`, msg);
+        errors.push(`[${activeModel} Markdown] ${msg}`);
+        markModelCooldown(activeModel, err);
       }
     }
 
-    if (errors.length === 0) {
-      const cooldownMsg =
-        primaryCooldownReason ||
-        liteCooldownReason ||
-        "429 RESOURCE_EXHAUSTED: Gemini models are in temporary quota cooldown.";
-      throw new Error(cooldownMsg);
-    }
-
-    throw new Error(errors.join(" | "));
+    throw new Error(
+      errors.join(" | ") || "Gemini generation failed across available Flash models."
+    );
   };
 
   if (options.dedupeKey) {
@@ -488,7 +601,7 @@ function getSourceDomainRank(uri: string, title: string): number {
   return 1;
 }
 
-function extractGroundingMetadata(resp: unknown): {
+export function extractGroundingMetadata(resp: unknown): {
   sources: GroundedSourceLink[];
   supports: GroundedTextSupport[];
 } {
@@ -557,13 +670,9 @@ function extractGroundingMetadata(resp: unknown): {
 }
 
 /**
- * Mandatory Web-Grounded Daily News generator:
- *  - NEVER falls back to an ungrounded LLM prompt without live web search data.
- *  - Primary: Calls Gemini Flash (`gemini-4-hydrogen`) with `tools: [{ googleSearch: {} }]`
- *    and `maxOutputTokens: 4096`; if rate-limited, waits 2 seconds and retries WITH `tools: [{ googleSearch: {} }]`.
- *  - Grounded RSS Backstop (only if Gemini's built-in `googleSearch` quota hits 429 RESOURCE_EXHAUSTED):
- *    Fetches real, timestamped live RSS articles directly from PIB, The Hindu, Indian Express,
- *    DD News, and RBI, synthesizes strictly those verified articles, and preserves real clickable URLs.
+ * Mandatory Web-Grounded Daily News generator using `@google/genai` (`gemini-2.5-flash`)
+ * with `tools: [{ googleSearch: {} }]` + 1.5s automatic retry on transient errors,
+ * plus verified Live RSS backstop.
  */
 export async function generateGroundedDailyNews<T>(
   options: GroundedDailyNewsOptions<T>
@@ -577,57 +686,103 @@ export async function generateGroundedDailyNews<T>(
 }> {
   const exec = async () => {
     const ai = getServerAiClient();
-    const stepTimeout = options.timeoutMs ?? 28000;
+    const stepTimeout = options.timeoutMs ?? 30000;
     const errors: unknown[] = [];
+    const outputBudget = Math.min(options.maxOutputTokens ?? 6144, MAX_OUTPUT_TOKENS);
 
-    const outputBudget = options.maxOutputTokens ?? 4096;
+    const runGroundedPrompt = async (promptText: string, timeoutMs: number) => {
+      const fullPrompt = `${options.systemInstruction}\n\n${promptText}`;
+      const callOnce = async (modelName: string) => {
+        await acquireServerSlot();
+        try {
+          const config: Record<string, unknown> = {
+            tools: [{ googleSearch: {} }],
+            maxOutputTokens: outputBudget,
+          };
+          if (modelName.startsWith("gemini-4")) {
+            config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          }
+          return await withTimeout(
+            ai.models.generateContent({
+              model: modelName,
+              contents: fullPrompt,
+              config,
+            }),
+            timeoutMs,
+            `${modelName} (googleSearch)`
+          );
+        } finally {
+          releaseServerSlot();
+        }
+      };
 
-    // Retry Gemini Flash & Lite WITH mandatory googleSearch (respecting 429 cooldowns)
-    const searchAttempts: Array<{ model: string; prompt: string; delayBeforeMs: number; timeoutMs: number }> = [
-      { model: PRIMARY_MODEL, prompt: options.prompt, delayBeforeMs: 0, timeoutMs: Math.max(24000, stepTimeout) },
-      { model: FALLBACK_LITE_MODEL, prompt: options.markdownPrompt, delayBeforeMs: 250, timeoutMs: Math.max(25000, stepTimeout) },
+      const candidates = getCandidateModels();
+      let lastErr: unknown = null;
+      for (const modelName of candidates) {
+        try {
+          const resp = await callOnce(modelName);
+          return { resp, modelUsed: modelName };
+        } catch (err) {
+          const errMsgLower = toErrorMessage(err).toLowerCase();
+          if (isModelNotFoundError(err) || errMsgLower.includes("timed out after")) {
+            if (isModelNotFoundError(err)) {
+              markModelCooldown(modelName, err);
+            }
+            console.warn(
+              `[generateGroundedDailyNews] Model ${modelName} unavailable/timed out, trying next model:`,
+              toErrorMessage(err)
+            );
+            lastErr = err;
+            continue;
+          }
+          if (isTransientRateOrNetworkError(err)) {
+            console.warn(
+              `[generateGroundedDailyNews] Transient error on ${modelName}, retrying after ${TRANSIENT_RETRY_DELAY_MS}ms:`,
+              toErrorMessage(err)
+            );
+            await sleep(TRANSIENT_RETRY_DELAY_MS);
+            try {
+              const resp = await callOnce(modelName);
+              return { resp, modelUsed: modelName };
+            } catch (retryErr) {
+              const retryLower = toErrorMessage(retryErr).toLowerCase();
+              if (
+                isModelNotFoundError(retryErr) ||
+                isTransientRateOrNetworkError(retryErr) ||
+                retryLower.includes("timed out after")
+              ) {
+                lastErr = retryErr;
+                continue;
+              }
+              throw retryErr;
+            }
+          }
+          throw err;
+        }
+      }
+      throw lastErr instanceof Error
+        ? lastErr
+        : new Error(toErrorMessage(lastErr ?? "No grounded Gemini Flash model available."));
+    };
+
+    const searchAttempts: Array<{ prompt: string; timeoutMs: number }> = [
+      { prompt: options.prompt, timeoutMs: Math.max(26000, stepTimeout) },
+      { prompt: options.markdownPrompt, timeoutMs: Math.max(26000, stepTimeout) },
     ];
 
     for (const step of searchAttempts) {
-      if (isModelInCooldown(step.model)) continue;
-      if (step.delayBeforeMs > 0 && errors.length > 0) {
-        await sleep(step.delayBeforeMs);
-      }
       try {
-        const fullPrompt = `${options.systemInstruction}\n\n${step.prompt}`;
-        const cfg: Record<string, unknown> = {
-          tools: [{ googleSearch: {} }],
-          maxOutputTokens: outputBudget,
-        };
-        // CRITICAL: Never combine responseMimeType or responseSchema with googleSearch tool
-        delete cfg.responseMimeType;
-        delete cfg.responseSchema;
-        await acquireServerSlot();
-        const resp = await (async () => {
-          try {
-            return await withTimeout(
-              ai.models.generateContent({
-                model: step.model,
-                contents: fullPrompt,
-                config: cfg,
-              }),
-              step.timeoutMs,
-              `${step.model} (googleSearch)`
-            );
-          } finally {
-            releaseServerSlot();
-          }
-        })();
+        const { resp, modelUsed } = await runGroundedPrompt(step.prompt, step.timeoutMs);
         const text = (resp.text ?? "").trim();
         const parsed =
           options.parseJson(text) ??
           (options.parseMarkdown ? options.parseMarkdown(text) : null);
         if (parsed === null) {
           console.warn(
-            `[generateGroundedDailyNews ${step.model} unparsed snippet]:`,
+            `[generateGroundedDailyNews ${modelUsed} unparsed snippet]:`,
             text.slice(0, 300)
           );
-          throw new Error(`${step.model} grounded response could not be parsed`);
+          throw new Error(`${modelUsed} grounded response could not be parsed`);
         }
         const { sources, supports } = extractGroundingMetadata(resp);
         return {
@@ -635,20 +790,19 @@ export async function generateGroundedDailyNews<T>(
           sources,
           supports,
           rssArticles: [] as GroundedRssSource[],
-          modelUsed: step.model,
+          modelUsed,
           grounded: true as const,
         };
       } catch (err) {
         errors.push(err);
-        markModelCooldown(step.model, err);
-        console.warn(
-          `[generateGroundedDailyNews ${step.model} googleSearch]:`,
-          err instanceof Error ? err.message.slice(0, 180) : String(err).slice(0, 180)
+        console.error(
+          `[generateGroundedDailyNews googleSearch]:`,
+          toErrorMessage(err)
         );
       }
     }
 
-    // Verified Live RSS Web Grounding Backstop (only when built-in googleSearch quota hits 429/unavailable)
+    // Verified Live RSS Web Grounding Backstop
     if (options.buildRssGroundedPrompt) {
       let rssArticlesCache: GroundedRssSource[] = [];
       try {
@@ -699,9 +853,11 @@ export async function generateGroundedDailyNews<T>(
     }
 
     const summary = errors
-      .map((e, i) => `step${i + 1}: ${e instanceof Error ? e.message : String(e)}`)
+      .map((e, i) => `step${i + 1}: ${toErrorMessage(e)}`)
       .join(" | ");
-    throw new Error(summary || "Google Search grounded Daily News failed after retries.");
+    throw new Error(
+      summary || "Google Search grounded Daily News failed after retries."
+    );
   };
 
   if (options.dedupeKey) {

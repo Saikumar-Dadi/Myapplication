@@ -6,12 +6,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Session, SupabaseClient } from '@supabase/supabase-js';
 import {
+  AlertCircle,
   BarChart3,
+  BookOpenCheck,
   BookOpenText,
   CalendarDays,
   CheckCircle2,
+  Eye,
+  EyeOff,
   Flame,
   Home,
+  KeyRound,
   Loader2,
   Lock,
   LogIn,
@@ -85,24 +90,72 @@ import {
 import { setCached } from './utils/cache';
 import { generateReliableAI, PROD_CACHE_VERSION } from './utils/geminiService';
 
-function detectVerificationRedirect(): boolean {
+const PENDING_RESET_STORAGE_KEY = 'sankalp_pending_password_reset_v1';
+
+function hasPendingPasswordReset(): boolean {
   if (typeof window === 'undefined') return false;
-  const hash = window.location.hash || '';
-  const search = window.location.search || '';
-  const combined = `${hash}&${search}`;
-  return (
-    combined.includes('type=signup') ||
-    combined.includes('type=email') ||
-    (combined.includes('access_token=') && !combined.includes('type=recovery')) ||
-    /[?&]code=/.test(search)
-  );
+  try {
+    const raw = window.localStorage.getItem(PENDING_RESET_STORAGE_KEY);
+    if (!raw) return false;
+    const ts = Number(raw);
+    return Number.isFinite(ts) && Date.now() - ts < 2 * 60 * 60 * 1000;
+  } catch {
+    return false;
+  }
+}
+
+function clearPendingPasswordReset(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(PENDING_RESET_STORAGE_KEY);
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 function detectRecoveryRedirect(): boolean {
   if (typeof window === 'undefined') return false;
   const hash = window.location.hash || '';
   const search = window.location.search || '';
-  return `${hash}&${search}`.includes('type=recovery');
+  const hashParams = new URLSearchParams(
+    hash.startsWith('#') ? hash.slice(1) : hash
+  );
+  const searchParams = new URLSearchParams(search);
+  const typeVal = (
+    hashParams.get('type') ||
+    searchParams.get('type') ||
+    ''
+  ).toLowerCase();
+
+  if (typeVal === 'recovery' || `${hash}&${search}`.includes('type=recovery')) {
+    return true;
+  }
+
+  const hasCode = searchParams.has('code') || hashParams.has('code');
+  if (
+    hasCode &&
+    typeVal !== 'signup' &&
+    typeVal !== 'email' &&
+    hasPendingPasswordReset()
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function detectVerificationRedirect(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (detectRecoveryRedirect()) return false;
+  const hash = window.location.hash || '';
+  const search = window.location.search || '';
+  const combined = `${hash}&${search}`;
+  return (
+    combined.includes('type=signup') ||
+    combined.includes('type=email') ||
+    combined.includes('access_token=') ||
+    /[?&]code=/.test(search)
+  );
 }
 
 const DEFAULT_EXAM_DATE_ISO = '2027-01-15';
@@ -143,12 +196,15 @@ export default function App() {
   >(null);
   const [emailVerifiedToast, setEmailVerifiedToast] = useState<boolean>(false);
 
-  // Supabase Password Recovery ("Set New Password" modal)
+  // Supabase Password Recovery ("Create New Password" screen)
   const [showRecoveryModal, setShowRecoveryModal] = useState<boolean>(() =>
     detectRecoveryRedirect()
   );
   const [recoveryPassword, setRecoveryPassword] = useState<string>('');
   const [recoveryConfirmPassword, setRecoveryConfirmPassword] = useState<string>('');
+  const [showRecoveryPassword, setShowRecoveryPassword] = useState<boolean>(false);
+  const [showRecoveryConfirmPassword, setShowRecoveryConfirmPassword] =
+    useState<boolean>(false);
   const [isUpdatingRecoveryPassword, setIsUpdatingRecoveryPassword] =
     useState<boolean>(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
@@ -165,6 +221,7 @@ export default function App() {
   const [hasPendingConfigChanges, setHasPendingConfigChanges] =
     useState<boolean>(false);
 
+  const hadRecoveryRedirectRef = useRef<boolean>(detectRecoveryRedirect());
   const hadVerificationRedirectRef = useRef<boolean>(
     detectVerificationRedirect()
   );
@@ -541,67 +598,18 @@ export default function App() {
         return;
       }
 
-      const { data } = await client.auth.getSession();
-      if (!mounted) return;
-
-      if (data.session?.user) {
-        const isRedirectLogin =
-          detectRecoveryRedirect() || hadVerificationRedirectRef.current;
-        const freshToken = isRedirectLogin ? prepareFreshSessionToken() : null;
-        if (isRedirectLogin) {
-          consumePendingFreshSessionToken();
-        }
-
-        const sessionValid = await ensureOrVerifyDeviceSession(
-          client,
-          data.session.user.id,
-          freshToken
-        );
-        if (!mounted) return;
-
-        if (sessionValid) {
-          clearGuestTrial();
-          setGuestTrial(getGuestTrialStatus());
-          setUserSession(data.session);
-          setShowAuthOverlay(false);
-          if (detectRecoveryRedirect()) {
-            setShowRecoveryModal(true);
-          } else if (hadVerificationRedirectRef.current) {
-            hadVerificationRedirectRef.current = false;
-            setEmailVerifiedToast(true);
-            window.history.replaceState(
-              {},
-              document.title,
-              window.location.pathname
-            );
-          }
-          const metaUsername =
-            typeof data.session.user.user_metadata?.username === 'string'
-              ? data.session.user.user_metadata.username
-              : undefined;
-          await syncFromCloud(
-            client,
-            data.session.user.id,
-            data.session.user.email,
-            metaUsername
-          );
-        }
-      } else if (getGuestTrialStatus().active) {
-        void fetchAiStudyPlan('UPSC', DEFAULT_EXAM_DATE_ISO, 6, false);
-      }
-
-      if (mounted) {
-        setProfileLoaded(true);
-        setAuthReady(true);
-      }
-
       const { data: sub } = client.auth.onAuthStateChange((event, nextSession) => {
         if (!mounted) return;
         if (isForcingLogoutRef.current) return;
 
         if (event === 'PASSWORD_RECOVERY' && nextSession?.user) {
+          hadRecoveryRedirectRef.current = true;
+          hadVerificationRedirectRef.current = false;
+          clearPendingPasswordReset();
           const freshToken = prepareFreshSessionToken();
           consumePendingFreshSessionToken();
+          clearGuestTrial();
+          setGuestTrial(getGuestTrialStatus());
           setUserSession(nextSession);
           setSessionAlert(null);
           setShowAuthOverlay(false);
@@ -612,9 +620,17 @@ export default function App() {
             freshToken
           );
         } else if (event === 'SIGNED_IN' && nextSession?.user) {
+          const isRecovery =
+            hadRecoveryRedirectRef.current || detectRecoveryRedirect();
+          if (isRecovery) {
+            hadRecoveryRedirectRef.current = true;
+            hadVerificationRedirectRef.current = false;
+            clearPendingPasswordReset();
+          }
+
           const pendingToken = consumePendingFreshSessionToken();
           const isRedirectLogin =
-            detectRecoveryRedirect() || hadVerificationRedirectRef.current;
+            isRecovery || hadVerificationRedirectRef.current;
           const freshToken =
             pendingToken || (isRedirectLogin ? prepareFreshSessionToken() : null);
           if (isRedirectLogin && !pendingToken) {
@@ -628,7 +644,7 @@ export default function App() {
           setSessionAlert(null);
           setShowAuthOverlay(false);
 
-          if (detectRecoveryRedirect()) {
+          if (isRecovery) {
             setShowRecoveryModal(true);
           } else if (hadVerificationRedirectRef.current) {
             hadVerificationRedirectRef.current = false;
@@ -679,6 +695,68 @@ export default function App() {
       });
 
       unsubscribe = () => sub.subscription.unsubscribe();
+
+      const { data } = await client.auth.getSession();
+      if (!mounted) return;
+
+      const isRecoveryBoot =
+        hadRecoveryRedirectRef.current || detectRecoveryRedirect();
+
+      if (data.session?.user) {
+        const isRedirectLogin =
+          isRecoveryBoot || hadVerificationRedirectRef.current;
+        const freshToken = isRedirectLogin ? prepareFreshSessionToken() : null;
+        if (isRedirectLogin) {
+          consumePendingFreshSessionToken();
+        }
+
+        const sessionValid = await ensureOrVerifyDeviceSession(
+          client,
+          data.session.user.id,
+          freshToken
+        );
+        if (!mounted) return;
+
+        if (sessionValid) {
+          clearGuestTrial();
+          setGuestTrial(getGuestTrialStatus());
+          setUserSession(data.session);
+          setShowAuthOverlay(false);
+          if (isRecoveryBoot) {
+            clearPendingPasswordReset();
+            setShowRecoveryModal(true);
+          } else if (hadVerificationRedirectRef.current) {
+            hadVerificationRedirectRef.current = false;
+            setEmailVerifiedToast(true);
+            window.history.replaceState(
+              {},
+              document.title,
+              window.location.pathname
+            );
+          }
+          const metaUsername =
+            typeof data.session.user.user_metadata?.username === 'string'
+              ? data.session.user.user_metadata.username
+              : undefined;
+          await syncFromCloud(
+            client,
+            data.session.user.id,
+            data.session.user.email,
+            metaUsername
+          );
+        }
+      } else {
+        if (isRecoveryBoot) {
+          setShowRecoveryModal(true);
+        } else if (getGuestTrialStatus().active) {
+          void fetchAiStudyPlan('UPSC', DEFAULT_EXAM_DATE_ISO, 6, false);
+        }
+      }
+
+      if (mounted) {
+        setProfileLoaded(true);
+        setAuthReady(true);
+      }
     };
 
     void bootstrapAuth();
@@ -1058,6 +1136,14 @@ export default function App() {
         setRecoveryError('Authentication service is currently unavailable.');
         return;
       }
+      const { data: sessionSnapshot } = await client.auth.getSession();
+      if (!sessionSnapshot.session?.user) {
+        setRecoveryError(
+          'Your password reset link has expired or is invalid. Please return to Sign In and request a fresh reset link.'
+        );
+        return;
+      }
+
       const { error } = await client.auth.updateUser({
         password: recoveryPassword,
       });
@@ -1065,8 +1151,38 @@ export default function App() {
         setRecoveryError(error.message);
         return;
       }
+
+      const { data: refreshed } = await client.auth.getSession();
+      const activeSession = refreshed.session ?? sessionSnapshot.session;
+      if (activeSession?.user) {
+        const freshToken = prepareFreshSessionToken();
+        consumePendingFreshSessionToken();
+        await ensureOrVerifyDeviceSession(
+          client,
+          activeSession.user.id,
+          freshToken
+        );
+        setUserSession(activeSession);
+        const metaUsername =
+          typeof activeSession.user.user_metadata?.username === 'string'
+            ? activeSession.user.user_metadata.username
+            : undefined;
+        await syncFromCloud(
+          client,
+          activeSession.user.id,
+          activeSession.user.email,
+          metaUsername
+        );
+        setProfileLoaded(true);
+      }
+
+      hadRecoveryRedirectRef.current = false;
+      clearPendingPasswordReset();
       setRecoveryPassword('');
       setRecoveryConfirmPassword('');
+      setShowRecoveryPassword(false);
+      setShowRecoveryConfirmPassword(false);
+      setShowAuthOverlay(false);
       setShowRecoveryModal(false);
       setPasswordUpdatedToast(true);
       window.history.replaceState({}, document.title, window.location.pathname);
@@ -1257,6 +1373,179 @@ export default function App() {
         <div className="inline-flex items-center gap-2.5 text-sm font-semibold text-slate-600">
           <Loader2 className="w-5 h-5 animate-spin text-blue-700" aria-hidden="true" />
           <span>Loading Sankalp Prep...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (showRecoveryModal) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center px-4 py-8">
+        <div className="w-full max-w-md space-y-5">
+          {/* Brand Header */}
+          <div className="text-center space-y-2">
+            <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-blue-700 text-white shadow-sm">
+              <BookOpenCheck className="w-6 h-6" aria-hidden="true" />
+            </div>
+            <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+              Sankalp Prep
+            </h1>
+            <p className="text-sm text-slate-600">
+              Account Security · Password Recovery
+            </p>
+          </div>
+
+          <form
+            onSubmit={(e) => void handleCompletePasswordRecovery(e)}
+            className="bg-white border border-slate-200 rounded-2xl shadow-xs p-6 space-y-4"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 text-blue-700 flex items-center justify-center shrink-0">
+                <KeyRound className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h2
+                  id="recovery-modal-title"
+                  className="text-lg font-bold text-slate-900"
+                >
+                  Create New Password
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Enter a new password (minimum 6 characters) to finish resetting your account and sign in.
+                </p>
+              </div>
+            </div>
+
+            {recoveryError && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{recoveryError}</span>
+              </div>
+            )}
+
+            <div className="space-y-3.5">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="recovery-new-password"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  New Password
+                </label>
+                <div className="relative">
+                  <Lock
+                    className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="recovery-new-password"
+                    type={showRecoveryPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={recoveryPassword}
+                    onChange={(e) => setRecoveryPassword(e.target.value)}
+                    placeholder="Minimum 6 characters"
+                    className="w-full min-h-[46px] pl-10 pr-11 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowRecoveryPassword((prev) => !prev)}
+                    aria-label={
+                      showRecoveryPassword ? 'Hide new password' : 'Show new password'
+                    }
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-slate-500 hover:text-slate-800"
+                  >
+                    {showRecoveryPassword ? (
+                      <EyeOff className="w-4 h-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-4 h-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="recovery-confirm-password"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Confirm New Password
+                </label>
+                <div className="relative">
+                  <Lock
+                    className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="recovery-confirm-password"
+                    type={showRecoveryConfirmPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={recoveryConfirmPassword}
+                    onChange={(e) => setRecoveryConfirmPassword(e.target.value)}
+                    placeholder="Re-enter new password"
+                    className="w-full min-h-[46px] pl-10 pr-11 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowRecoveryConfirmPassword((prev) => !prev)}
+                    aria-label={
+                      showRecoveryConfirmPassword
+                        ? 'Hide confirm password'
+                        : 'Show confirm password'
+                    }
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-slate-500 hover:text-slate-800"
+                  >
+                    {showRecoveryConfirmPassword ? (
+                      <EyeOff className="w-4 h-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-4 h-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={isUpdatingRecoveryPassword}
+              className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:bg-blue-400 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              {isUpdatingRecoveryPassword ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  <span>Updating Password...</span>
+                </>
+              ) : (
+                <span>Update Password</span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                hadRecoveryRedirectRef.current = false;
+                clearPendingPasswordReset();
+                setRecoveryError(null);
+                setRecoveryPassword('');
+                setRecoveryConfirmPassword('');
+                setShowRecoveryModal(false);
+                setShowAuthOverlay(true);
+                window.history.replaceState(
+                  {},
+                  document.title,
+                  window.location.pathname
+                );
+              }}
+              className="w-full text-center text-xs font-semibold text-blue-700 hover:underline py-1"
+            >
+              Back to Sign In
+            </button>
+          </form>
         </div>
       </div>
     );
@@ -1460,7 +1749,7 @@ export default function App() {
           >
             <div className="flex items-center gap-2 min-w-0">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
-              <span>✅ Password updated successfully! You are now logged in.</span>
+              <span>Password updated successfully! You are now logged in.</span>
             </div>
             <button
               type="button"
@@ -1627,103 +1916,6 @@ export default function App() {
           />
         )}
       </main>
-
-      {showRecoveryModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="recovery-modal-title"
-          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <form
-            onSubmit={(e) => void handleCompletePasswordRecovery(e)}
-            className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-xl p-6 space-y-4"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2
-                  id="recovery-modal-title"
-                  className="text-lg font-bold text-slate-900"
-                >
-                  Set New Password
-                </h2>
-                <p className="text-xs text-slate-600 mt-0.5">
-                  Choose a strong new password (at least 6 characters) to finish resetting your account.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowRecoveryModal(false)}
-                aria-label="Close password reset modal"
-                className="w-8 h-8 rounded-lg hover:bg-slate-100 flex items-center justify-center text-slate-500"
-              >
-                <X className="w-4 h-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <div className="space-y-1">
-                <label
-                  htmlFor="recovery-new-password"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  New Password
-                </label>
-                <input
-                  id="recovery-new-password"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={recoveryPassword}
-                  onChange={(e) => setRecoveryPassword(e.target.value)}
-                  placeholder="Minimum 6 characters"
-                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label
-                  htmlFor="recovery-confirm-password"
-                  className="block text-xs font-semibold text-slate-700"
-                >
-                  Confirm New Password
-                </label>
-                <input
-                  id="recovery-confirm-password"
-                  type="password"
-                  required
-                  minLength={6}
-                  value={recoveryConfirmPassword}
-                  onChange={(e) => setRecoveryConfirmPassword(e.target.value)}
-                  placeholder="Re-enter new password"
-                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            {recoveryError && (
-              <p role="alert" className="text-xs font-medium text-red-700">
-                {recoveryError}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={isUpdatingRecoveryPassword}
-              className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              {isUpdatingRecoveryPassword ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                  <span>Updating Password...</span>
-                </>
-              ) : (
-                <span>Update Password & Sign In</span>
-              )}
-            </button>
-          </form>
-        </div>
-      )}
 
       <ProUpgradeModal
         isOpen={showUpgradeModal}
