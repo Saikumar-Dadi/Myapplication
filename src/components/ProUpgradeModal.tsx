@@ -120,6 +120,9 @@ interface ProUpgradeModalProps {
   userEmail?: string | null;
   accessToken?: string | null;
   isGuest: boolean;
+  trialExpired?: boolean;
+  trialDaysRemaining?: number;
+  onOpenFreeNcert?: () => void;
   onSignInClick: () => void;
   onRefreshProStatus: () => Promise<boolean>;
 }
@@ -130,6 +133,9 @@ export const ProUpgradeModal: React.FC<ProUpgradeModalProps> = ({
   userEmail,
   accessToken,
   isGuest,
+  trialExpired = false,
+  trialDaysRemaining = 7,
+  onOpenFreeNcert,
   onSignInClick,
   onRefreshProStatus,
 }) => {
@@ -331,25 +337,41 @@ export const ProUpgradeModal: React.FC<ProUpgradeModalProps> = ({
     >
       <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden my-auto">
         {/* Top Modal Header */}
-        <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+        <div
+          className={`${
+            trialExpired ? 'bg-slate-950 border-b border-amber-500/30' : 'bg-slate-900'
+          } text-white px-5 py-4 flex items-center justify-between gap-3`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
-              <Crown className="w-5 h-5 text-amber-400" aria-hidden="true" />
+              {trialExpired ? (
+                <Lock className="w-5 h-5 text-amber-400" aria-hidden="true" />
+              ) : (
+                <Crown className="w-5 h-5 text-amber-400" aria-hidden="true" />
+              )}
             </div>
-            <div>
+            <div className="min-w-0">
               <h2 id="pro-upgrade-title" className="text-base font-bold">
-                Sankalp Prep Pro Pass
+                {trialExpired
+                  ? 'Your 7-Day Free Trial Has Ended'
+                  : 'Sankalp Prep Pro Pass'}
               </h2>
               <p className="text-xs text-slate-300">
-                All 7 Govt Exams · Notes, Audio &amp; Full Mock Series
+                {trialExpired
+                  ? 'Unlock Study Plan, Chapters, Audio, Tests, PYQs & Daily News · NCERT Books stay free'
+                  : `7-Day Free Full-Access Trial (${trialDaysRemaining} ${
+                      trialDaysRemaining === 1 ? 'Day' : 'Days'
+                    } Left · NCERT Books Free Forever)`}
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={onClose}
-            aria-label="Close upgrade modal"
-            className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10"
+            onClick={trialExpired && onOpenFreeNcert ? onOpenFreeNcert : onClose}
+            aria-label={
+              trialExpired ? 'Explore Free NCERT Books' : 'Close upgrade modal'
+            }
+            className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 shrink-0"
           >
             <X className="w-4 h-4" aria-hidden="true" />
           </button>
@@ -359,7 +381,9 @@ export const ProUpgradeModal: React.FC<ProUpgradeModalProps> = ({
         <div className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 flex items-center justify-center gap-2 text-center">
           <Sparkles className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
           <span className="text-xs font-bold text-amber-950">
-            Simple Aspirant Pricing: ₹99/month or ₹999/year (Save ₹189 · 2 Months Free)
+            {trialExpired
+              ? 'Upgrade to Pro: ₹99/month or ₹999/year (Save ₹189 · 2 Months Free)'
+              : '7-Day Free Full-Access Trial (NCERT Books Free Forever) · ₹99/mo or ₹999/yr'}
           </span>
         </div>
 
@@ -437,7 +461,7 @@ export const ProUpgradeModal: React.FC<ProUpgradeModalProps> = ({
                 aria-hidden="true"
               />
               <span>
-                Full Day 3+ adaptive study plans &amp; smart missed-day recovery across all 7 exams
+                Adaptive study plans, smart missed-day recovery &amp; Daily Current Affairs across all 7 exams
               </span>
             </li>
             <li className="flex items-start gap-2">
@@ -446,7 +470,7 @@ export const ProUpgradeModal: React.FC<ProUpgradeModalProps> = ({
                 aria-hidden="true"
               />
               <span>
-                Unabridged textbook-depth chapters, trilingual audio &amp; full-length Prelims mock tests
+                Chapters &amp; Audio Revision, Test Series &amp; 30-Yr PYQs (NCERT Books remain 100% free forever)
               </span>
             </li>
           </ul>
@@ -538,10 +562,10 @@ export const ProUpgradeModal: React.FC<ProUpgradeModalProps> = ({
 
               <button
                 type="button"
-                onClick={onClose}
-                className="min-h-[36px] px-2.5 py-1 text-xs font-semibold text-slate-500 hover:text-slate-800 transition-colors"
+                onClick={trialExpired && onOpenFreeNcert ? onOpenFreeNcert : onClose}
+                className="min-h-[36px] px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-slate-900 transition-colors"
               >
-                Continue Free Preview
+                {trialExpired ? 'Explore Free NCERT Books' : 'Continue 7-Day Free Trial'}
               </button>
             </div>
           </div>

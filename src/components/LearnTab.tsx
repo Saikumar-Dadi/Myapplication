@@ -16,6 +16,7 @@ import {
   Languages,
   Lightbulb,
   Loader2,
+  Lock,
   Pause,
   Play,
   RefreshCw,
@@ -78,6 +79,10 @@ interface LearnTabProps {
   onSaveResult?: (result: TestAttemptResult) => void;
   accessToken?: string | null;
   isOwner?: boolean;
+  isHardLocked?: boolean;
+  onOpenUpgradeModal?: () => void;
+  requestedSubTab?: 'syllabus' | 'ebooks' | 'videos' | 'tests' | null;
+  onClearRequestedSubTab?: () => void;
 }
 
 type AccordionSectionKey =
@@ -113,8 +118,14 @@ export const LearnTab: React.FC<LearnTabProps> = ({
   onSaveResult,
   accessToken,
   isOwner = false,
+  isHardLocked = false,
+  onOpenUpgradeModal,
+  requestedSubTab = null,
+  onClearRequestedSubTab,
 }) => {
-  const [hubSubTab, setHubSubTab] = useState<'syllabus' | 'ebooks' | 'videos' | 'tests'>('syllabus');
+  const [hubSubTab, setHubSubTab] = useState<'syllabus' | 'ebooks' | 'videos' | 'tests'>(
+    isHardLocked ? 'ebooks' : 'syllabus'
+  );
   const [syllabusPage, setSyllabusPage] = useState<number>(1);
   const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -223,9 +234,38 @@ export const LearnTab: React.FC<LearnTabProps> = ({
     }
   }, [selectedExam, activeNoteId, examTopics, onSelectNote]);
 
+  // Force NCERT Books view and close active chapter/audio when Day 7+ hard lock activates
+  useEffect(() => {
+    if (isHardLocked) {
+      if (hubSubTab !== 'ebooks') {
+        setHubSubTab('ebooks');
+      }
+      if (activeNoteId) {
+        onSelectNote(null);
+      }
+    }
+  }, [isHardLocked, hubSubTab, activeNoteId, onSelectNote]);
+
+  // Handle explicit sub-tab navigation requests (e.g., Explore Free NCERT Books)
+  useEffect(() => {
+    if (!requestedSubTab) return;
+    if (isHardLocked && requestedSubTab !== 'ebooks') {
+      setHubSubTab('ebooks');
+      onOpenUpgradeModal?.();
+    } else {
+      setHubSubTab(requestedSubTab);
+    }
+    onClearRequestedSubTab?.();
+  }, [requestedSubTab, isHardLocked, onClearRequestedSubTab, onOpenUpgradeModal]);
+
   // Resolve incoming Study Plan task request -> open matching Learn topic or dynamically synthesize custom chapter
   useEffect(() => {
     if (!planTopicRequest) return;
+    if (isHardLocked) {
+      onClearPlanTopicRequest?.();
+      onOpenUpgradeModal?.();
+      return;
+    }
     if (handledPlanReqIdRef.current === planTopicRequest.requestId) return;
     handledPlanReqIdRef.current = planTopicRequest.requestId;
 
@@ -760,7 +800,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
   // ============================================================================
   // READER VIEW (4 Deep Concept Teaching Accordions + Natural Audio)
   // ============================================================================
-  if (activeTopic) {
+  if (activeTopic && !isHardLocked) {
     const isDone = completedNoteIds.includes(activeTopic.id);
     const activeSectionLabel =
       narrationSegments[currentSegmentIndex]?.label || 'Ready to listen';
@@ -1550,6 +1590,25 @@ export const LearnTab: React.FC<LearnTabProps> = ({
           </div>
         </div>
 
+        {isHardLocked && (
+          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2 text-xs text-amber-950">
+              <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                <strong className="font-bold">7-Day Trial Ended:</strong> Chapters &amp; Audio Revision, Test Series, and Videos require Pro.{' '}
+                <strong className="text-emerald-800">NCERT Books (Classes 6–12) remain 100% free forever!</strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenUpgradeModal?.()}
+              className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap shrink-0"
+            >
+              Upgrade to Pro
+            </button>
+          </div>
+        )}
+
         {/* 4-Pillar Single-Row Horizontal Scrollable Sub-Tab Switcher */}
         <div
           role="tablist"
@@ -1560,42 +1619,78 @@ export const LearnTab: React.FC<LearnTabProps> = ({
             type="button"
             role="tab"
             aria-selected={hubSubTab === 'syllabus'}
-            onClick={() => setHubSubTab('syllabus')}
+            onClick={() => {
+              if (isHardLocked) {
+                onOpenUpgradeModal?.();
+                return;
+              }
+              setHubSubTab('syllabus');
+            }}
             className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-              hubSubTab === 'syllabus'
+              hubSubTab === 'syllabus' && !isHardLocked
                 ? 'bg-indigo-700 text-white shadow-xs'
+                : isHardLocked
+                ? 'text-slate-500 hover:text-slate-800 bg-white/60'
                 : 'text-slate-700 hover:text-slate-900'
             }`}
           >
-            <BookOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
+            {isHardLocked ? (
+              <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
+            ) : (
+              <BookOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
+            )}
             <span>Chapters ({examTopics.length})</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={hubSubTab === 'tests'}
-            onClick={() => setHubSubTab('tests')}
+            onClick={() => {
+              if (isHardLocked) {
+                onOpenUpgradeModal?.();
+                return;
+              }
+              setHubSubTab('tests');
+            }}
             className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-              hubSubTab === 'tests'
+              hubSubTab === 'tests' && !isHardLocked
                 ? 'bg-blue-700 text-white shadow-xs'
+                : isHardLocked
+                ? 'text-slate-500 hover:text-slate-800 bg-white/60'
                 : 'text-slate-700 hover:text-slate-900'
             }`}
           >
-            <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+            {isHardLocked ? (
+              <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
+            ) : (
+              <ClipboardCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+            )}
             <span>Test Series</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={hubSubTab === 'videos'}
-            onClick={() => setHubSubTab('videos')}
+            onClick={() => {
+              if (isHardLocked) {
+                onOpenUpgradeModal?.();
+                return;
+              }
+              setHubSubTab('videos');
+            }}
             className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-              hubSubTab === 'videos'
+              hubSubTab === 'videos' && !isHardLocked
                 ? 'bg-indigo-700 text-white shadow-xs'
+                : isHardLocked
+                ? 'text-slate-500 hover:text-slate-800 bg-white/60'
                 : 'text-slate-700 hover:text-slate-900'
             }`}
           >
-            <Video className="w-4 h-4 shrink-0" aria-hidden="true" />
+            {isHardLocked ? (
+              <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
+            ) : (
+              <Video className="w-4 h-4 shrink-0" aria-hidden="true" />
+            )}
             <span>Videos (2,000+)</span>
           </button>
           <button
@@ -1605,12 +1700,12 @@ export const LearnTab: React.FC<LearnTabProps> = ({
             onClick={() => setHubSubTab('ebooks')}
             className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
               hubSubTab === 'ebooks'
-                ? 'bg-slate-900 text-white shadow-xs'
+                ? 'bg-emerald-700 text-white shadow-xs'
                 : 'text-slate-700 hover:text-slate-900'
             }`}
           >
             <BookMarked className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span>NCERT Books</span>
+            <span>NCERT Books{isHardLocked ? ' · Free' : ''}</span>
           </button>
         </div>
 

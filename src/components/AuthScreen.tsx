@@ -269,9 +269,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             >
               <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
               <div>
-                <div className="font-bold">3-Day Guest Trial Ended</div>
+                <div className="font-bold">7-Day Free Trial Ended</div>
                 <p className="mt-0.5 text-amber-900">
-                  Sign in or create a free account to sync your exam profile, study plan, and notes.
+                  Your 7-day full-access guest trial has ended. Sign in or create an account to upgrade to Pro (₹99/mo or ₹999/yr) or continue accessing free NCERT Books.
                 </p>
               </div>
             </div>
@@ -505,7 +505,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-800 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
               >
                 <Sparkles className="w-4 h-4 text-amber-600" aria-hidden="true" />
-                <span>Continue as Guest (3-Day Trial)</span>
+                <span>Continue as Guest (7-Day Free Trial)</span>
               </button>
             </>
           )}

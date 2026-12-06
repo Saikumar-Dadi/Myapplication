@@ -24,6 +24,7 @@ import {
   getSupabaseClient,
   grantProAccessToUserByEmail,
   GuestTrialStatus,
+  TrialEntitlement,
   UserSubscription,
 } from '../lib/supabase';
 import { ExamId, NoteLanguage } from '../types';
@@ -36,6 +37,7 @@ interface AccountViewProps {
   isSignedIn: boolean;
   isOwner: boolean;
   isProMember: boolean;
+  entitlement: TrialEntitlement;
   activeSubscription: UserSubscription | null;
   guestTrial: GuestTrialStatus;
   previewAsFreeUser: boolean;
@@ -100,6 +102,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
   isSignedIn,
   isOwner,
   isProMember,
+  entitlement,
   activeSubscription,
   guestTrial,
   previewAsFreeUser,
@@ -315,10 +318,16 @@ export const AccountView: React.FC<AccountViewProps> = ({
     if (isProMember) {
       return 'Pro Yearly ₹999';
     }
-    return 'Free Trial';
+    if (entitlement.isTrialActive) {
+      return entitlement.pillLabel;
+    }
+    return 'Trial Ended · NCERT Free';
   })();
 
   const formattedExpiry = formatExpiryDate(activeSubscription?.current_period_end);
+  const formattedTrialEnd = formatExpiryDate(
+    entitlement.trialEndDateISO ?? undefined
+  );
   const trialExpiryText = (() => {
     if (isOwner && !previewAsFreeUser) {
       return 'Lifetime unlimited access (Owner account)';
@@ -329,17 +338,23 @@ export const AccountView: React.FC<AccountViewProps> = ({
     if (isProMember) {
       return 'Active Pro Pass · Full syllabus & mocks unlocked';
     }
-    if (!isSignedIn && guestTrial.startedAt) {
-      const endDate = new Date(
-        guestTrial.startedAt + 3 * 24 * 60 * 60 * 1000
-      ).toLocaleDateString('en-IN', {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-      });
-      return `${guestTrial.daysRemaining} day(s) remaining · Expires ${endDate}`;
+    if (entitlement.isTrialActive) {
+      const endSuffix = formattedTrialEnd
+        ? ` · Ends ${formattedTrialEnd}`
+        : !isSignedIn && guestTrial.startedAt
+        ? ` · Ends ${new Date(
+            guestTrial.startedAt + 7 * 24 * 60 * 60 * 1000
+          ).toLocaleDateString('en-IN', {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+          })}`
+        : '';
+      return `7-Day Free Full-Access Trial · ${entitlement.daysRemaining} ${
+        entitlement.daysRemaining === 1 ? 'day' : 'days'
+      } remaining${endSuffix} · NCERT Books Free Forever`;
     }
-    return 'Free tier · Upgrade anytime for ₹99/mo or ₹999/yr';
+    return '7-Day Free Trial ended · NCERT Books remain free forever · Upgrade for ₹99/mo or ₹999/yr';
   })();
 
   return (
@@ -880,7 +895,7 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
                   <span>Preview App as Free User / Full Owner Mode</span>
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  Switch temporarily to Free User mode to inspect the Day 3+ locks and Pro pricing paywall, then flip back to Full Owner Mode anytime.
+                  Switch temporarily to Free User mode (Day 7+ Trial Ended) to inspect the content locks, free NCERT Books access, and Pro pricing paywall, then flip back to Full Owner Mode anytime.
                 </p>
               </div>
 
@@ -888,12 +903,12 @@ WITH CHECK ((auth.jwt() ->> 'email') = 'saikumardadi082@gmail.com');`}
                 <div>
                   <div className="text-xs font-bold text-white">
                     {previewAsFreeUser
-                      ? 'Previewing as Free User'
+                      ? 'Previewing as Day 7+ Expired Free User'
                       : 'Full Owner Mode Active'}
                   </div>
                   <div className="text-[11px] text-slate-400">
                     {previewAsFreeUser
-                      ? 'Day 3+ locks & Pro paywall visible'
+                      ? 'Day 7+ Hard Lock & Pro paywall visible (NCERT Books free)'
                       : 'All Pro features & unlimited access unlocked'}
                   </div>
                 </div>

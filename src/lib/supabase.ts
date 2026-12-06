@@ -24,7 +24,12 @@ export interface UserProfile {
   target_date: string;
   daily_hours: number;
   preferred_language?: NoteLanguage;
+  current_streak?: number;
+  best_streak?: number;
+  last_checkin_date?: string | null;
+  weekly_checkins?: string[];
   is_pro: boolean;
+  created_at?: string;
 }
 
 export interface UserSubscription {
@@ -45,8 +50,166 @@ export interface GuestTrialStatus {
   daysRemaining: number;
 }
 
+export const FREE_TRIAL_DAYS = 7;
+export const DAY_DURATION_MS = 24 * 60 * 60 * 1000;
 const GUEST_TRIAL_STORAGE_KEY = 'sankalp_guest_trial_v1';
-const GUEST_TRIAL_DURATION_MS = 3 * 24 * 60 * 60 * 1000;
+const GUEST_TRIAL_DURATION_MS = FREE_TRIAL_DAYS * DAY_DURATION_MS;
+const FIRST_SEEN_PREFIX = 'sankalp_user_first_seen_v1_';
+
+export interface TrialEntitlement {
+  isPro: boolean;
+  isTrialActive: boolean;
+  isTrialExpired: boolean;
+  isHardLocked: boolean;
+  hasFullAccess: boolean;
+  daysSinceSignup: number;
+  daysRemaining: number;
+  trialEndDateISO: string | null;
+  pillLabel: string;
+}
+
+function resolveFirstSeenTimestamp(userId?: string | null): string {
+  const key = `${FIRST_SEEN_PREFIX}${userId || 'guest'}`;
+  try {
+    const existing = window.localStorage.getItem(key);
+    if (existing && Number.isFinite(Date.parse(existing))) {
+      return existing;
+    }
+    const nowISO = new Date().toISOString();
+    window.localStorage.setItem(key, nowISO);
+    return nowISO;
+  } catch {
+    return new Date().toISOString();
+  }
+}
+
+export function computeTrialEntitlement(params: {
+  isSignedIn: boolean;
+  userId?: string | null;
+  userCreatedAt?: string | null;
+  profileCreatedAt?: string | null;
+  isPro: boolean;
+  guestTrial: GuestTrialStatus;
+  forceExpiredPreview?: boolean;
+}): TrialEntitlement {
+  const {
+    isSignedIn,
+    userId,
+    userCreatedAt,
+    profileCreatedAt,
+    isPro,
+    guestTrial,
+    forceExpiredPreview = false,
+  } = params;
+
+  if (forceExpiredPreview) {
+    return {
+      isPro: false,
+      isTrialActive: false,
+      isTrialExpired: true,
+      isHardLocked: true,
+      hasFullAccess: false,
+      daysSinceSignup: FREE_TRIAL_DAYS,
+      daysRemaining: 0,
+      trialEndDateISO: null,
+      pillLabel: 'Trial Ended · NCERT Free',
+    };
+  }
+
+  if (isPro) {
+    return {
+      isPro: true,
+      isTrialActive: false,
+      isTrialExpired: false,
+      isHardLocked: false,
+      hasFullAccess: true,
+      daysSinceSignup: 0,
+      daysRemaining: 0,
+      trialEndDateISO: null,
+      pillLabel: 'Pro Active',
+    };
+  }
+
+  if (!isSignedIn) {
+    const daysRemaining = guestTrial.expired
+      ? 0
+      : Math.max(1, Math.min(FREE_TRIAL_DAYS, guestTrial.daysRemaining));
+    const daysSinceSignup = guestTrial.expired
+      ? FREE_TRIAL_DAYS
+      : Math.max(0, FREE_TRIAL_DAYS - daysRemaining);
+    const trialEndDateISO = guestTrial.startedAt
+      ? new Date(guestTrial.startedAt + GUEST_TRIAL_DURATION_MS).toISOString()
+      : null;
+
+    if (guestTrial.expired) {
+      return {
+        isPro: false,
+        isTrialActive: false,
+        isTrialExpired: true,
+        isHardLocked: true,
+        hasFullAccess: false,
+        daysSinceSignup,
+        daysRemaining: 0,
+        trialEndDateISO,
+        pillLabel: 'Trial Ended · NCERT Free',
+      };
+    }
+
+    return {
+      isPro: false,
+      isTrialActive: true,
+      isTrialExpired: false,
+      isHardLocked: false,
+      hasFullAccess: true,
+      daysSinceSignup,
+      daysRemaining,
+      trialEndDateISO,
+      pillLabel: `Free Trial · ${daysRemaining} ${
+        daysRemaining === 1 ? 'Day' : 'Days'
+      } Left`,
+    };
+  }
+
+  const candidateDates = [userCreatedAt, profileCreatedAt];
+  let signupMs = NaN;
+  for (const iso of candidateDates) {
+    if (typeof iso === 'string' && iso.trim()) {
+      const parsed = Date.parse(iso);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        signupMs = parsed;
+        break;
+      }
+    }
+  }
+  if (!Number.isFinite(signupMs)) {
+    signupMs = Date.parse(resolveFirstSeenTimestamp(userId));
+  }
+
+  const elapsedMs = Math.max(0, Date.now() - signupMs);
+  const daysSinceSignup = Math.floor(elapsedMs / DAY_DURATION_MS);
+  const daysRemaining = Math.max(0, FREE_TRIAL_DAYS - daysSinceSignup);
+  const isTrialActive = daysSinceSignup < FREE_TRIAL_DAYS;
+  const isTrialExpired = !isTrialActive;
+  const trialEndDateISO = new Date(
+    signupMs + GUEST_TRIAL_DURATION_MS
+  ).toISOString();
+
+  return {
+    isPro: false,
+    isTrialActive,
+    isTrialExpired,
+    isHardLocked: isTrialExpired,
+    hasFullAccess: isTrialActive,
+    daysSinceSignup,
+    daysRemaining,
+    trialEndDateISO,
+    pillLabel: isTrialActive
+      ? `Free Trial · ${daysRemaining} ${
+          daysRemaining === 1 ? 'Day' : 'Days'
+        } Left`
+      : 'Trial Ended · NCERT Free',
+  };
+}
 
 const VALID_EXAMS: ExamId[] = [
   'UPSC',
@@ -199,22 +362,37 @@ export function getGuestTrialStatus(): GuestTrialStatus {
   try {
     const raw = window.localStorage.getItem(GUEST_TRIAL_STORAGE_KEY);
     if (!raw) {
-      return { startedAt: null, active: false, expired: false, daysRemaining: 3 };
+      return {
+        startedAt: null,
+        active: false,
+        expired: false,
+        daysRemaining: FREE_TRIAL_DAYS,
+      };
     }
     const parsed = JSON.parse(raw) as { startedAt?: unknown };
     const startedAt = Number(parsed?.startedAt);
     if (!Number.isFinite(startedAt) || startedAt <= 0) {
-      return { startedAt: null, active: false, expired: false, daysRemaining: 3 };
+      return {
+        startedAt: null,
+        active: false,
+        expired: false,
+        daysRemaining: FREE_TRIAL_DAYS,
+      };
     }
     const elapsed = Date.now() - startedAt;
     const remainingMs = GUEST_TRIAL_DURATION_MS - elapsed;
     if (remainingMs <= 0) {
       return { startedAt, active: false, expired: true, daysRemaining: 0 };
     }
-    const daysRemaining = Math.max(1, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)));
+    const daysRemaining = Math.max(1, Math.ceil(remainingMs / DAY_DURATION_MS));
     return { startedAt, active: true, expired: false, daysRemaining };
   } catch {
-    return { startedAt: null, active: false, expired: false, daysRemaining: 3 };
+    return {
+      startedAt: null,
+      active: false,
+      expired: false,
+      daysRemaining: FREE_TRIAL_DAYS,
+    };
   }
 }
 
@@ -375,6 +553,11 @@ export async function fetchOrCreateUserProfile(
         preferred_language: resolvedLanguage,
       });
 
+      const rowCreatedAt =
+        typeof row.created_at === 'string' && row.created_at.trim()
+          ? row.created_at.trim()
+          : undefined;
+
       return {
         id: userId,
         email: typeof row.email === 'string' ? row.email : email,
@@ -390,10 +573,12 @@ export async function fetchOrCreateUserProfile(
             : defaults.dailyHours,
         preferred_language: resolvedLanguage,
         is_pro: effectivePro,
+        created_at: rowCreatedAt,
       };
     }
 
     // Create profile row if missing
+    const nowISO = new Date().toISOString();
     const newProfile: Record<string, unknown> = {
       id: userId,
       email: email ?? null,
@@ -401,7 +586,8 @@ export async function fetchOrCreateUserProfile(
       target_date: defaults.targetDate,
       daily_hours: defaults.dailyHours,
       is_pro: ownerBypass || hasActiveSub,
-      updated_at: new Date().toISOString(),
+      created_at: nowISO,
+      updated_at: nowISO,
     };
     if (fallbackUsername) {
       newProfile.username = fallbackUsername;
@@ -444,6 +630,12 @@ export async function fetchOrCreateUserProfile(
       );
     }
 
+    const upsertedRow = (upsertRes.data || {}) as Record<string, unknown>;
+    const createdAtResolved =
+      typeof upsertedRow.created_at === 'string' && upsertedRow.created_at.trim()
+        ? upsertedRow.created_at.trim()
+        : nowISO;
+
     return {
       id: userId,
       email,
@@ -453,6 +645,7 @@ export async function fetchOrCreateUserProfile(
       daily_hours: defaults.dailyHours,
       preferred_language: fallbackLanguage,
       is_pro: ownerBypass || hasActiveSub,
+      created_at: createdAtResolved,
     };
   } catch {
     return null;
@@ -854,28 +1047,46 @@ export async function saveCustomResourceList<T>(
 }
 
 export interface UserProgressRecord {
-  activeDates: string[];
+  currentStreak: number;
   bestStreak: number;
+  lastCheckinDate: string | null;
+  weeklyCheckins: string[];
+  activeDates: string[];
   completedNoteIds: string[];
   testResults: TestAttemptResult[];
   updatedAt: string;
 }
 
 export const EMPTY_USER_PROGRESS: UserProgressRecord = {
-  activeDates: [],
+  currentStreak: 0,
   bestStreak: 0,
+  lastCheckinDate: null,
+  weeklyCheckins: [],
+  activeDates: [],
   completedNoteIds: [],
   testResults: [],
   updatedAt: '',
 };
 
-export function getTodayISTISO(): string {
-  return new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+export function getTodayISTISO(date: Date = new Date()): string {
+  const formatted = date.toLocaleDateString('en-CA', {
+    timeZone: 'Asia/Kolkata',
+  });
+  if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+    return formatted;
+  }
+  return new Date(date.getTime() + 5.5 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
 }
 
 export function shiftDateISO(baseISO: string, deltaDays: number): string {
   const [y, m, d] = baseISO.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1, d + deltaDays)).toISOString().slice(0, 10);
+}
+
+function isISODateString(val: unknown): val is string {
+  return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val);
 }
 
 export function sanitizeProgressRecord(raw: unknown): UserProgressRecord {
@@ -886,18 +1097,32 @@ export function sanitizeProgressRecord(raw: unknown): UserProgressRecord {
   const rawDates = Array.isArray(obj.activeDates ?? obj.active_dates)
     ? ((obj.activeDates ?? obj.active_dates) as unknown[])
     : [];
+  const rawWeekly = Array.isArray(obj.weeklyCheckins ?? obj.weekly_checkins)
+    ? ((obj.weeklyCheckins ?? obj.weekly_checkins) as unknown[])
+    : [];
+  const rawLastCheckin = obj.lastCheckinDate ?? obj.last_checkin_date;
+  const lastCheckinDate = isISODateString(rawLastCheckin)
+    ? rawLastCheckin
+    : null;
+
   const cleanDates = Array.from(
     new Set(
-      rawDates
-        .filter((d): d is string => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d))
+      [...rawDates, ...rawWeekly, ...(lastCheckinDate ? [lastCheckinDate] : [])]
+        .filter(isISODateString)
     )
   ).sort();
+
+  const cleanWeekly = Array.from(new Set(rawWeekly.filter(isISODateString))).sort();
 
   const rawNotes = Array.isArray(obj.completedNoteIds ?? obj.completed_note_ids)
     ? ((obj.completedNoteIds ?? obj.completed_note_ids) as unknown[])
     : [];
   const cleanNotes = Array.from(
-    new Set(rawNotes.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+    new Set(
+      rawNotes.filter(
+        (id): id is string => typeof id === 'string' && id.trim().length > 0
+      )
+    )
   );
 
   const rawTests = Array.isArray(obj.testResults ?? obj.test_results)
@@ -911,57 +1136,84 @@ export function sanitizeProgressRecord(raw: unknown): UserProgressRecord {
       typeof (t as TestAttemptResult).packTitle === 'string'
   );
 
+  const currentNum = Number(obj.currentStreak ?? obj.current_streak);
   const bestNum = Number(obj.bestStreak ?? obj.best_streak);
+  const resolvedLastCheckin =
+    lastCheckinDate || (cleanDates.length > 0 ? cleanDates[cleanDates.length - 1] : null);
+
   return {
-    activeDates: cleanDates,
+    currentStreak:
+      Number.isFinite(currentNum) && currentNum > 0 ? Math.floor(currentNum) : 0,
     bestStreak: Number.isFinite(bestNum) && bestNum > 0 ? Math.floor(bestNum) : 0,
+    lastCheckinDate: resolvedLastCheckin,
+    weeklyCheckins: cleanWeekly,
+    activeDates: cleanDates,
     completedNoteIds: cleanNotes,
     testResults: cleanTests,
-    updatedAt: typeof obj.updatedAt === 'string'
-      ? obj.updatedAt
-      : typeof obj.updated_at === 'string'
-      ? obj.updated_at
-      : '',
+    updatedAt:
+      typeof obj.updatedAt === 'string'
+        ? obj.updatedAt
+        : typeof obj.updated_at === 'string'
+        ? obj.updated_at
+        : '',
   };
 }
 
 /**
- * Computes current streak, personal best, today check-in state, and last 7 days strip
- * strictly from real logged calendar dates (`YYYY-MM-DD`).
+ * Computes current streak, personal best, today check-in state, weekly check-ins, and last 7 days strip
+ * strictly from IST calendar dates (`YYYY-MM-DD` in Asia/Kolkata).
  * Automatically resets `streakDays` to `0` if yesterday (or earlier) was missed.
  */
 export function computeStreakMetrics(
   activeDates: string[],
   storedBestStreak: number,
-  todayISO: string = getTodayISTISO()
+  todayISO: string = getTodayISTISO(),
+  storedCurrentStreak: number = 0,
+  storedLastCheckinDate: string | null = null
 ): {
   streakDays: number;
   bestStreak: number;
   checkedInToday: boolean;
+  lastCheckinDate: string | null;
+  weeklyCheckins: string[];
   weeklyActivity: DailyActivity[];
   cleanDates: string[];
 } {
+  const mergedInput = [
+    ...activeDates,
+    ...(isISODateString(storedLastCheckinDate) ? [storedLastCheckinDate] : []),
+  ];
   const cleanDates = Array.from(
-    new Set(
-      activeDates.filter(
-        (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && d <= todayISO
-      )
-    )
+    new Set(mergedInput.filter((d) => isISODateString(d) && d <= todayISO))
   ).sort();
 
   const dateSet = new Set(cleanDates);
   const yesterdayISO = shiftDateISO(todayISO, -1);
-  const checkedInToday = dateSet.has(todayISO);
+  const checkedInToday =
+    dateSet.has(todayISO) || storedLastCheckinDate === todayISO;
+  const hasYesterday =
+    dateSet.has(yesterdayISO) || storedLastCheckinDate === yesterdayISO;
 
-  // Streak stays alive only if user checked in today OR yesterday; otherwise missed day resets to 0
-  let streakDays = 0;
-  if (checkedInToday || dateSet.has(yesterdayISO)) {
+  // Contiguous run from today (if checked in today) or yesterday (if checked in yesterday)
+  let contiguousRun = 0;
+  if (checkedInToday || hasYesterday) {
     let cursor = checkedInToday ? todayISO : yesterdayISO;
     while (dateSet.has(cursor)) {
-      streakDays += 1;
+      contiguousRun += 1;
       cursor = shiftDateISO(cursor, -1);
     }
+    if (contiguousRun === 0) contiguousRun = 1;
   }
+
+  // Respect stored current_streak when last_checkin_date is today or yesterday in IST; reset to 0 if missed
+  const validStoredCurrent =
+    checkedInToday || hasYesterday
+      ? Math.max(0, Math.floor(Number(storedCurrentStreak) || 0))
+      : 0;
+  const streakDays =
+    checkedInToday || hasYesterday
+      ? Math.max(contiguousRun, validStoredCurrent)
+      : 0;
 
   let longestHistoricalRun = 0;
   let currentRun = 0;
@@ -986,28 +1238,96 @@ export function computeStreakMetrics(
   );
 
   const [y, m, d] = todayISO.split('-').map(Number);
-  const weeklyActivity: DailyActivity[] = [-6, -5, -4, -3, -2, -1, 0].map((offset) => {
-    const dt = new Date(Date.UTC(y, m - 1, d + offset));
-    const dateISO = dt.toISOString().slice(0, 10);
-    const label = dt.toLocaleDateString('en-US', {
-      weekday: 'short',
-      timeZone: 'UTC',
-    });
-    const active = dateSet.has(dateISO);
-    return {
-      dateISO,
-      label,
-      active,
-      minutesStudied: active ? 60 : 0,
-    };
-  });
+  const weeklyActivity: DailyActivity[] = [-6, -5, -4, -3, -2, -1, 0].map(
+    (offset) => {
+      const dt = new Date(Date.UTC(y, m - 1, d + offset));
+      const dateISO = dt.toISOString().slice(0, 10);
+      const label = dt.toLocaleDateString('en-US', {
+        weekday: 'short',
+        timeZone: 'UTC',
+      });
+      const active = dateSet.has(dateISO);
+      return {
+        dateISO,
+        label,
+        active,
+        minutesStudied: active ? 60 : 0,
+      };
+    }
+  );
+
+  const weeklyCheckins = weeklyActivity
+    .filter((day) => day.active)
+    .map((day) => day.dateISO);
+
+  const lastCheckinDate = checkedInToday
+    ? todayISO
+    : cleanDates.length > 0
+    ? cleanDates[cleanDates.length - 1]
+    : storedLastCheckinDate;
 
   return {
     streakDays,
     bestStreak,
     checkedInToday,
+    lastCheckinDate,
+    weeklyCheckins,
     weeklyActivity,
     cleanDates,
+  };
+}
+
+export function applyDailyCheckin(
+  prev: UserProgressRecord,
+  todayISO: string = getTodayISTISO()
+): UserProgressRecord {
+  const yesterdayISO = shiftDateISO(todayISO, -1);
+  const prevMetrics = computeStreakMetrics(
+    prev.activeDates,
+    prev.bestStreak,
+    todayISO,
+    prev.currentStreak,
+    prev.lastCheckinDate
+  );
+
+  if (prevMetrics.checkedInToday) {
+    return {
+      ...prev,
+      currentStreak: prevMetrics.streakDays,
+      bestStreak: prevMetrics.bestStreak,
+      lastCheckinDate: todayISO,
+      weeklyCheckins: prevMetrics.weeklyCheckins,
+      activeDates: prevMetrics.cleanDates,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  const wasYesterdayActive =
+    prev.lastCheckinDate === yesterdayISO ||
+    prevMetrics.cleanDates.includes(yesterdayISO);
+  const nextStreak = wasYesterdayActive
+    ? Math.max(1, prevMetrics.streakDays + 1)
+    : 1;
+  const nextBest = Math.max(prevMetrics.bestStreak, nextStreak);
+  const nextActiveDates = Array.from(
+    new Set([...prevMetrics.cleanDates, todayISO])
+  ).sort();
+  const nextMetrics = computeStreakMetrics(
+    nextActiveDates,
+    nextBest,
+    todayISO,
+    nextStreak,
+    todayISO
+  );
+
+  return {
+    ...prev,
+    currentStreak: nextStreak,
+    bestStreak: nextMetrics.bestStreak,
+    lastCheckinDate: todayISO,
+    weeklyCheckins: nextMetrics.weeklyCheckins,
+    activeDates: nextMetrics.cleanDates,
+    updatedAt: new Date().toISOString(),
   };
 }
 
@@ -1047,6 +1367,7 @@ export function mergeUserProgressRecords(
 ): UserProgressRecord {
   if (!cloudRec) return localRec;
 
+  const todayISO = getTodayISTISO();
   const activeDates = Array.from(
     new Set([...localRec.activeDates, ...cloudRec.activeDates])
   ).sort();
@@ -1064,9 +1385,30 @@ export function mergeUserProgressRecords(
     (b.completedAtISO || '').localeCompare(a.completedAtISO || '')
   );
 
-  return {
+  const lastCheckinCandidates = [
+    localRec.lastCheckinDate,
+    cloudRec.lastCheckinDate,
+    activeDates.length > 0 ? activeDates[activeDates.length - 1] : null,
+  ].filter(isISODateString);
+  const latestCheckin =
+    lastCheckinCandidates.length > 0
+      ? lastCheckinCandidates.sort()[lastCheckinCandidates.length - 1]
+      : null;
+
+  const metrics = computeStreakMetrics(
     activeDates,
-    bestStreak: Math.max(localRec.bestStreak, cloudRec.bestStreak),
+    Math.max(localRec.bestStreak, cloudRec.bestStreak),
+    todayISO,
+    Math.max(localRec.currentStreak, cloudRec.currentStreak),
+    latestCheckin
+  );
+
+  return {
+    currentStreak: metrics.streakDays,
+    bestStreak: metrics.bestStreak,
+    lastCheckinDate: metrics.lastCheckinDate,
+    weeklyCheckins: metrics.weeklyCheckins,
+    activeDates: metrics.cleanDates,
     completedNoteIds,
     testResults,
     updatedAt: new Date().toISOString(),
@@ -1078,24 +1420,25 @@ export async function loadUserProgressFromCloud(
   userId: string
 ): Promise<UserProgressRecord | null> {
   try {
-    const { data, error } = await client
-      .from('user_progress')
-      .select('*')
-      .eq('user_id', userId)
-      .maybeSingle();
+    const [profileRes, progressRes, cached] = await Promise.all([
+      client.from('profiles').select('*').eq('id', userId).maybeSingle(),
+      client.from('user_progress').select('*').eq('user_id', userId).maybeSingle(),
+      readSharedCacheFromSupabase<unknown>(client, `user_progress_v2_${userId}`),
+    ]);
 
-    if (!error && data) {
-      return sanitizeProgressRecord(data);
+    const parts: UserProgressRecord[] = [];
+    if (!profileRes.error && profileRes.data) {
+      parts.push(sanitizeProgressRecord(profileRes.data));
     }
-
-    const cached = await readSharedCacheFromSupabase<unknown>(
-      client,
-      `user_progress_v2_${userId}`
-    );
+    if (!progressRes.error && progressRes.data) {
+      parts.push(sanitizeProgressRecord(progressRes.data));
+    }
     if (cached) {
-      return sanitizeProgressRecord(cached);
+      parts.push(sanitizeProgressRecord(cached));
     }
-    return null;
+
+    if (parts.length === 0) return null;
+    return parts.reduce((acc, item) => mergeUserProgressRecords(acc, item));
   } catch {
     return null;
   }
@@ -1106,22 +1449,67 @@ export async function saveUserProgressToCloud(
   userId: string,
   record: UserProgressRecord
 ): Promise<void> {
+  const todayISO = getTodayISTISO();
+  const metrics = computeStreakMetrics(
+    record.activeDates,
+    record.bestStreak,
+    todayISO,
+    record.currentStreak,
+    record.lastCheckinDate
+  );
+  const normalized: UserProgressRecord = {
+    ...record,
+    currentStreak: metrics.streakDays,
+    bestStreak: metrics.bestStreak,
+    lastCheckinDate: metrics.lastCheckinDate,
+    weeklyCheckins: metrics.weeklyCheckins,
+    activeDates: metrics.cleanDates,
+    updatedAt: record.updatedAt || new Date().toISOString(),
+  };
+
   try {
+    // 1. Save directly to Supabase profiles table
+    const profilePayload = {
+      id: userId,
+      current_streak: normalized.currentStreak,
+      best_streak: normalized.bestStreak,
+      last_checkin_date: normalized.lastCheckinDate,
+      weekly_checkins: normalized.weeklyCheckins,
+      updated_at: normalized.updatedAt,
+    };
+    const { error: profErr } = await client
+      .from('profiles')
+      .upsert(profilePayload, { onConflict: 'id' });
+
+    if (profErr) {
+      // Retry without weekly_checkins/updated_at if schema has partial columns
+      await client.from('profiles').upsert(
+        {
+          id: userId,
+          current_streak: normalized.currentStreak,
+          best_streak: normalized.bestStreak,
+          last_checkin_date: normalized.lastCheckinDate,
+        },
+        { onConflict: 'id' }
+      );
+    }
+
+    // 2. Mirror full progress payload (including completedNoteIds & testResults) to cached_content & user_progress
     await writeSharedCacheToSupabase(
       client,
       `user_progress_v2_${userId}`,
-      record,
+      normalized,
       'user_progress'
     );
 
     void client.from('user_progress').upsert(
       {
         user_id: userId,
-        active_dates: record.activeDates,
-        best_streak: record.bestStreak,
-        completed_note_ids: record.completedNoteIds,
-        test_results: record.testResults.slice(0, 50),
-        updated_at: record.updatedAt || new Date().toISOString(),
+        active_dates: normalized.activeDates,
+        best_streak: normalized.bestStreak,
+        completed_note_ids: normalized.completedNoteIds,
+        test_results: normalized.testResults.slice(0, 50),
+        updated_at: normalized.updatedAt,
       },
       { onConflict: 'user_id' }
     );

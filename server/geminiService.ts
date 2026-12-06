@@ -2,10 +2,10 @@ import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
 export const PRIMARY_MODEL = "gemini-4-hydrogen";
 export const FALLBACK_LITE_MODEL = "gemini-3.1-flash-lite";
-export const MAX_OUTPUT_TOKENS = 24576;
+export const MAX_OUTPUT_TOKENS = 8192;
 
 const inFlightMap = new Map<string, Promise<unknown>>();
-const modelCooldownUntil = new Map<string, number>();
+const modelCooldownMap = new Map<string, { until: number; reason: string }>();
 
 const MAX_SERVER_CONCURRENT = 3;
 let serverActiveCount = 0;
@@ -30,9 +30,24 @@ function releaseServerSlot(): void {
   if (next) next();
 }
 
+function toErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message || err.name;
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === "string") return rec.message;
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
+  return String(err ?? "Unknown error");
+}
+
 function detectQuota429(err: unknown): { isQuota: boolean; isDaily: boolean } {
   const status = (err as { status?: number })?.status;
-  const msg = err instanceof Error ? err.message : String(err || "");
+  const msg = toErrorMessage(err);
   const isQuota =
     status === 429 ||
     msg.includes("429") ||
@@ -47,18 +62,26 @@ function detectQuota429(err: unknown): { isQuota: boolean; isDaily: boolean } {
 function markModelCooldown(model: string, err: unknown): boolean {
   const { isQuota, isDaily } = detectQuota429(err);
   if (!isQuota) return false;
-  const durationMs = isDaily ? 15 * 60 * 1000 : 60 * 1000;
-  modelCooldownUntil.set(model, Date.now() + durationMs);
+  const durationMs = isDaily ? 3 * 60 * 1000 : 15 * 1000;
+  modelCooldownMap.set(model, {
+    until: Date.now() + durationMs,
+    reason: toErrorMessage(err),
+  });
   return true;
 }
 
-function isModelInCooldown(model: string): boolean {
-  const until = modelCooldownUntil.get(model) ?? 0;
-  if (until <= Date.now()) {
-    modelCooldownUntil.delete(model);
-    return false;
+function getModelCooldownReason(model: string): string | null {
+  const entry = modelCooldownMap.get(model);
+  if (!entry) return null;
+  if (entry.until <= Date.now()) {
+    modelCooldownMap.delete(model);
+    return null;
   }
-  return true;
+  return entry.reason;
+}
+
+function isModelInCooldown(model: string): boolean {
+  return getModelCooldownReason(model) !== null;
 }
 
 export function getServerAiClient(): GoogleGenAI {
@@ -141,7 +164,29 @@ export function extractJsonObjectSafe(
           return parsed as Record<string, unknown>;
         }
       } catch {
-        return null;
+        // Fall through to truncated array-property salvage
+      }
+    }
+    if (firstBrace !== -1) {
+      for (const arrayKey of ["days", "questions", "items", "data"]) {
+        const keyPattern = new RegExp(`"${arrayKey}"\\s*:\\s*\\[`);
+        const match = keyPattern.exec(candidate);
+        if (!match) continue;
+        const arrStart = match.index + match[0].length - 1;
+        let searchFrom = candidate.length;
+        for (let attempts = 0; attempts < 8; attempts++) {
+          const lastObjEnd = candidate.lastIndexOf("}", searchFrom);
+          if (lastObjEnd <= arrStart) break;
+          const arrSlice = candidate.slice(arrStart, lastObjEnd + 1) + "]";
+          try {
+            const parsedArr = JSON.parse(arrSlice);
+            if (Array.isArray(parsedArr) && parsedArr.length > 0) {
+              return { [arrayKey]: parsedArr };
+            }
+          } catch {
+            searchFrom = lastObjEnd - 1;
+          }
+        }
       }
     }
   }
@@ -208,9 +253,9 @@ export interface ReliableAIOptions<T> {
 }
 
 /**
- * 4-Step Silent Fallback Chain (NO blocking googleSearch tool, maxOutputTokens: 8192):
+ * 4-Step Reliable Fallback Chain:
  *  1. Primary Flash model (`gemini-4-hydrogen`, JSON mode when schema/expectJson)
- *  2. Immediate 0.3s fallback -> Lite model (`gemini-3.1-flash-lite`, JSON mode)
+ *  2. Lite model (`gemini-3.1-flash-lite`, JSON mode)
  *  3. Primary Flash model -> Lenient Markdown/Text fallback
  *  4. Lite model -> Lenient Markdown/Text fallback
  */
@@ -223,7 +268,7 @@ export async function generateReliableAI<T>(
     mode: "json" | "markdown";
   }> => {
     const ai = getServerAiClient();
-    const totalTimeout = options.timeoutMs ?? 28000;
+    const totalTimeout = options.timeoutMs ?? 32000;
     const expectJson = options.expectJson !== false;
     const mdPrompt = options.markdownPrompt ?? options.prompt;
 
@@ -233,16 +278,18 @@ export async function generateReliableAI<T>(
       useJsonMode: boolean,
       stepTimeoutMs: number
     ): Promise<string> => {
-      const config: Record<string, unknown> = {
-        maxOutputTokens: options.maxOutputTokens ?? MAX_OUTPUT_TOKENS,
-      };
+      const config: Record<string, unknown> = {};
+      if (typeof options.maxOutputTokens === "number") {
+        config.maxOutputTokens =
+          model === FALLBACK_LITE_MODEL
+            ? Math.min(options.maxOutputTokens, MAX_OUTPUT_TOKENS)
+            : options.maxOutputTokens;
+      }
       if (options.systemInstruction) {
         config.systemInstruction = options.systemInstruction;
       }
       if (model === PRIMARY_MODEL) {
         config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-      } else if (model === FALLBACK_LITE_MODEL) {
-        config.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
       }
       if (useJsonMode) {
         config.responseMimeType = "application/json";
@@ -268,11 +315,13 @@ export async function generateReliableAI<T>(
       }
     };
 
-    const errors: unknown[] = [];
-    const liteTimeoutMs = Math.max(45000, totalTimeout);
+    const errors: string[] = [];
+    const liteTimeoutMs = Math.max(42000, totalTimeout);
+    const primaryCooldownReason = getModelCooldownReason(PRIMARY_MODEL);
+    const liteCooldownReason = getModelCooldownReason(FALLBACK_LITE_MODEL);
 
-    // Step 1: Primary Flash JSON (skip automatically if Primary is in 429 quota cooldown)
-    if (expectJson && !isModelInCooldown(PRIMARY_MODEL)) {
+    // Step 1: Primary Flash JSON
+    if (expectJson && !primaryCooldownReason) {
       try {
         const text = await callModel(
           PRIMARY_MODEL,
@@ -284,16 +333,16 @@ export async function generateReliableAI<T>(
         if (parsed !== null) {
           return { data: parsed, modelUsed: PRIMARY_MODEL, mode: "json" };
         }
-        errors.push(new Error("Step 1 JSON parse returned null"));
+        errors.push(`${PRIMARY_MODEL} JSON parse returned null (len=${text.length})`);
       } catch (err) {
-        errors.push(err);
+        errors.push(`[${PRIMARY_MODEL} JSON] ${toErrorMessage(err)}`);
         markModelCooldown(PRIMARY_MODEL, err);
       }
     }
 
-    // Step 2: Lite JSON (immediate fallback, generous timeout + ThinkingLevel.MINIMAL)
+    // Step 2: Lite JSON
     if (expectJson && !isModelInCooldown(FALLBACK_LITE_MODEL)) {
-      if (errors.length > 0) await sleep(200);
+      if (errors.length > 0) await sleep(350);
       try {
         const text = await callModel(
           FALLBACK_LITE_MODEL,
@@ -309,22 +358,22 @@ export async function generateReliableAI<T>(
             mode: "json",
           };
         }
-        errors.push(new Error("Step 2 JSON parse returned null"));
+        errors.push(`${FALLBACK_LITE_MODEL} JSON parse returned null (len=${text.length})`);
       } catch (err) {
-        errors.push(err);
+        errors.push(`[${FALLBACK_LITE_MODEL} JSON] ${toErrorMessage(err)}`);
         markModelCooldown(FALLBACK_LITE_MODEL, err);
       }
     }
 
-    // Step 3: Primary Flash Lenient (skip if Primary is in 429 quota cooldown)
+    // Step 3: Primary Flash Lenient (JSON or Markdown)
     if (!isModelInCooldown(PRIMARY_MODEL)) {
-      await sleep(200);
+      await sleep(350);
       try {
         const text = await callModel(
           PRIMARY_MODEL,
           mdPrompt,
           false,
-          Math.max(30000, totalTimeout)
+          Math.max(36000, totalTimeout)
         );
         const parsed =
           options.parseJson(text) ??
@@ -332,16 +381,16 @@ export async function generateReliableAI<T>(
         if (parsed !== null) {
           return { data: parsed, modelUsed: PRIMARY_MODEL, mode: "markdown" };
         }
-        errors.push(new Error("Step 3 parse returned null"));
+        errors.push(`${PRIMARY_MODEL} Markdown parse returned null (len=${text.length})`);
       } catch (err) {
-        errors.push(err);
+        errors.push(`[${PRIMARY_MODEL} Markdown] ${toErrorMessage(err)}`);
         markModelCooldown(PRIMARY_MODEL, err);
       }
     }
 
-    // Step 4: Lite Lenient (accepts either valid JSON or formatted Markdown)
+    // Step 4: Lite Lenient (JSON or Markdown)
     if (!isModelInCooldown(FALLBACK_LITE_MODEL)) {
-      await sleep(200);
+      await sleep(350);
       try {
         const text = await callModel(
           FALLBACK_LITE_MODEL,
@@ -359,17 +408,22 @@ export async function generateReliableAI<T>(
             mode: "markdown",
           };
         }
-        errors.push(new Error("Step 4 parse returned null"));
+        errors.push(`${FALLBACK_LITE_MODEL} Markdown parse returned null (len=${text.length})`);
       } catch (err) {
-        errors.push(err);
+        errors.push(`[${FALLBACK_LITE_MODEL} Markdown] ${toErrorMessage(err)}`);
         markModelCooldown(FALLBACK_LITE_MODEL, err);
       }
     }
 
-    const lastErr = errors[errors.length - 1];
-    throw lastErr instanceof Error
-      ? lastErr
-      : new Error("All 4 Gemini fallback tiers exhausted.");
+    if (errors.length === 0) {
+      const cooldownMsg =
+        primaryCooldownReason ||
+        liteCooldownReason ||
+        "429 RESOURCE_EXHAUSTED: Gemini models are in temporary quota cooldown.";
+      throw new Error(cooldownMsg);
+    }
+
+    throw new Error(errors.join(" | "));
   };
 
   if (options.dedupeKey) {
@@ -548,9 +602,6 @@ export async function generateGroundedDailyNews<T>(
         // CRITICAL: Never combine responseMimeType or responseSchema with googleSearch tool
         delete cfg.responseMimeType;
         delete cfg.responseSchema;
-        if (step.model === FALLBACK_LITE_MODEL) {
-          cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
-        }
         await acquireServerSlot();
         const resp = await (async () => {
           try {

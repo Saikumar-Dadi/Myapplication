@@ -310,32 +310,53 @@ function getErrorStatusAndMessage(err: unknown): {
   const lower = raw.toLowerCase();
 
   if (
+    lower.includes("gemini_api_key is not configured") ||
+    lower.includes("api_key_invalid") ||
+    lower.includes("permission_denied") ||
+    lower.includes("access_token_scope_insufficient") ||
+    lower.includes("403")
+  ) {
+    return {
+      status: 403,
+      message:
+        "Gemini API key is missing or invalid. Please check GEMINI_API_KEY in the Settings > Secrets panel.",
+    };
+  }
+  if (
     lower.includes("429") ||
     lower.includes("resource_exhausted") ||
     lower.includes("quota") ||
     lower.includes("rate limit")
   ) {
-    return { status: 429, message: FRIENDLY_BUSY_MESSAGE };
+    return {
+      status: 429,
+      message:
+        "Gemini API quota or rate limit reached. Please try again shortly or use a billing-enabled API key in Settings > Secrets.",
+    };
+  }
+  if (lower.includes("not_found") || lower.includes("404")) {
+    return {
+      status: 502,
+      message: "Requested Gemini model was not found or is unsupported.",
+    };
   }
   if (
     lower.includes("503") ||
     lower.includes("unavailable") ||
     lower.includes("high demand") ||
-    lower.includes("overloaded")
+    lower.includes("overloaded") ||
+    lower.includes("timed out")
   ) {
-    return { status: 503, message: FRIENDLY_BUSY_MESSAGE };
+    return {
+      status: 503,
+      message:
+        "Gemini service is temporarily busy or timed out. Please try again in a moment.",
+    };
   }
-  if (
-    lower.includes("api_key_invalid") ||
-    lower.includes("permission_denied") ||
-    lower.includes("403")
-  ) {
-    return { status: 403, message: FRIENDLY_BUSY_MESSAGE };
-  }
-  if (lower.includes("not_found") || lower.includes("404")) {
-    return { status: 503, message: FRIENDLY_BUSY_MESSAGE };
-  }
-  return { status: 500, message: FRIENDLY_BUSY_MESSAGE };
+  return {
+    status: 500,
+    message: raw.slice(0, 240) || "Failed to generate content from Gemini API.",
+  };
 }
 
 function normalizeSupabaseUrl(raw: string): string {
@@ -870,6 +891,11 @@ async function startServer() {
         })
         .join("\n");
 
+      const tasksPerDayRule =
+        plannedDaysCount > 14
+          ? "Each day must contain exactly 2 concrete, exam-specific study tasks (do not repeat identical topics back-to-back)."
+          : "Each day must contain 2 or 3 concrete, exam-specific study tasks (do not repeat identical topics back-to-back).";
+
       const prompt = [
         `Create a realistic, high-yield ${plannedDaysCount}-day study schedule starting from ${startDateISO} for a candidate preparing strictly for ${examInfo.fullName}.`,
         `Total days remaining until exam (${examDateISO}): ${totalDaysRemaining} days.`,
@@ -880,15 +906,15 @@ async function startServer() {
         `- Use ONLY the exact official subject names listed above for "subject".`,
         `- Allocate MORE days and longer study hours to "High Weightage 🔥" subjects than to "Medium Weightage" and "Low Weightage" subjects.`,
         `- STRICTLY EXCLUDE out-of-syllabus topics: ${examInfo.forbiddenTopics}.`,
-        `- Each day must contain 2 or 3 concrete, exam-specific study tasks (do not repeat identical topics back-to-back).`,
+        `- ${tasksPerDayRule}`,
         `- Task hours for each day must sum closely to ${parsedHours.toFixed(1)} hours.`,
-        `- Keep topicTitle concise (4–8 words) and focusDetail actionable (1 crisp sentence citing official chapters, articles, acts, or problem types).`,
+        `- Keep topicTitle concise (3–6 words) and focusDetail crisp (1 short phrase under 12 words citing official chapters, articles, acts, or problem types).`,
       ].join("\n");
 
       const markdownPrompt = [
         prompt,
         ``,
-        `Return formatted Markdown using "## Day 1", "## Day 2", ... up to "## Day ${plannedDaysCount}". Under each day, write 2-3 bullets formatted exactly as:`,
+        `Return formatted Markdown using "## Day 1", "## Day 2", ... up to "## Day ${plannedDaysCount}". Under each day, write 2 bullets formatted exactly as:`,
         `- [Subject Name] | Topic Title | Actionable Focus Detail | Hours (e.g. 2.5)`,
       ].join("\n");
 
@@ -914,16 +940,33 @@ async function startServer() {
           const body = dayBlocks[i + 1] || "";
           const tasks: NonNullable<RawDayEntry["tasks"]> = [];
           for (const line of body.split(/\r?\n/)) {
-            const cleaned = line.trim().replace(/^[-*•]\s+/, "");
-            if (!cleaned || !cleaned.includes("|")) continue;
-            const parts = cleaned.split("|").map((p) => p.trim());
-            if (parts.length >= 2) {
-              tasks.push({
-                subject: parts[0].replace(/^\[|\]$/g, ""),
-                topicTitle: parts[1],
-                focusDetail: parts[2] || parts[1],
-                hours: parseFloat(parts[3] || "") || parsedHours / 2,
-              });
+            const cleaned = line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, "");
+            if (!cleaned || cleaned.length < 4) continue;
+            if (cleaned.includes("|")) {
+              const parts = cleaned.split("|").map((p) => p.trim());
+              if (parts.length >= 2) {
+                tasks.push({
+                  subject: parts[0].replace(/^\[|\]$/g, ""),
+                  topicTitle: parts[1],
+                  focusDetail: parts[2] || parts[1],
+                  hours: parseFloat(parts[3] || "") || parsedHours / 2,
+                });
+              }
+            } else {
+              const hrMatch = cleaned.match(/\(?\s*(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)\s*\)?$/i);
+              const hoursVal = hrMatch ? parseFloat(hrMatch[1]) : parsedHours / 2;
+              const withoutHours = hrMatch
+                ? cleaned.slice(0, hrMatch.index).trim().replace(/[-—|:]\s*$/, "").trim()
+                : cleaned;
+              const colonSplit = withoutHours.split(/\s*[:—–-]\s+/);
+              if (colonSplit.length >= 2) {
+                tasks.push({
+                  subject: colonSplit[0].replace(/^\[|\]$/g, "").trim(),
+                  topicTitle: colonSplit[1].trim(),
+                  focusDetail: colonSplit.slice(2).join(" — ").trim() || colonSplit[1].trim(),
+                  hours: hoursVal,
+                });
+              }
             }
           }
           if (tasks.length > 0) {
@@ -939,7 +982,7 @@ async function startServer() {
           "You are an expert Indian Civil Services, APPSC, TGPSC, SSC, RRB, and IBPS mentor. Enforce strict official notification syllabus boundaries and weightage-based day allocation.",
         prompt,
         markdownPrompt,
-        timeoutMs: 28000,
+        timeoutMs: 42000,
         responseSchema: {
           type: Type.OBJECT,
           properties: {
@@ -1278,7 +1321,6 @@ async function startServer() {
         prompt,
         markdownPrompt,
         timeoutMs: 44000,
-        maxOutputTokens: 24576,
         responseSchema: {
           type: Type.ARRAY,
           items: {
@@ -1462,7 +1504,6 @@ async function startServer() {
         prompt,
         markdownPrompt,
         timeoutMs: 36000,
-        maxOutputTokens: 24576,
         responseSchema: {
           type: Type.ARRAY,
           items: {
@@ -3623,7 +3664,6 @@ async function startServer() {
           prompt: buildSingleLangJsonPrompt(lang),
           markdownPrompt: buildSingleLangMarkdownPrompt(lang),
           timeoutMs: 58000,
-          maxOutputTokens: 24576,
           parseJson: (rawText) => {
             const parsed = extractJsonObjectSafe(rawText);
             if (!parsed) return null;

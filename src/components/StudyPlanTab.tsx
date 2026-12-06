@@ -44,6 +44,8 @@ interface StudyPlanTabProps {
   };
   onOpenNote: (task: StudyTask) => void;
   isProMember: boolean;
+  hasFullAccess?: boolean;
+  isHardLocked?: boolean;
   onOpenUpgradeModal: () => void;
 }
 
@@ -88,8 +90,11 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
   onRebalanceMissedDays,
   onOpenNote,
   isProMember,
+  hasFullAccess,
+  isHardLocked = false,
   onOpenUpgradeModal,
 }) => {
+  const effectiveFullAccess = hasFullAccess ?? (isProMember && !isHardLocked);
   const [rebalanceBanner, setRebalanceBanner] = useState<string | null>(null);
   const [translatedTasksByKey, setTranslatedTasksByKey] = useState<
     Record<string, Array<{ topicTitle: string; focusDetail?: string }>>
@@ -109,7 +114,7 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
     if ((language !== 'te_en' && language !== 'hi') || safeSchedule.length === 0) return;
     let cancelled = false;
 
-    const visibleDays = safeSchedule.slice(0, isProMember ? 12 : 2);
+    const visibleDays = safeSchedule.slice(0, effectiveFullAccess ? 12 : 0);
     const untranslated = visibleDays.filter((d) => {
       const tasks = Array.isArray(d?.tasks) ? d.tasks : [];
       const memKey = `${language}::${d.dayNumber}`;
@@ -387,6 +392,10 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
               type="button"
               disabled={isGenerating}
               onClick={() => {
+                if (isHardLocked) {
+                  onOpenUpgradeModal();
+                  return;
+                }
                 setRebalanceBanner(null);
                 onGeneratePlan();
               }}
@@ -396,6 +405,11 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                   <span>Generating {currentConfig.label} Plan...</span>
+                </>
+              ) : isHardLocked ? (
+                <>
+                  <Lock className="w-4 h-4 text-amber-400" aria-hidden="true" />
+                  <span>Unlock Plan Generator · Pro</span>
                 </>
               ) : (
                 <>
@@ -575,18 +589,18 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
           </div>
         </div>
 
-        {!isProMember && safeSchedule.some((d) => d.dayNumber >= 3) && (
-          <div className="p-4 rounded-2xl bg-slate-900 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        {isHardLocked && (
+          <div className="p-4 rounded-2xl bg-slate-900 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-amber-500/40">
             <div className="flex items-start gap-3">
               <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
-                <Crown className="w-4 h-4 text-amber-400" aria-hidden="true" />
+                <Lock className="w-4 h-4 text-amber-400" aria-hidden="true" />
               </div>
               <div>
-                <div className="text-sm font-bold">
-                  Free Preview: Days 1–2 Unlocked · Day 3+ Locked
+                <div className="text-sm font-bold flex items-center gap-2">
+                  <span>Study Plan Locked · Your 7-Day Free Trial Has Ended</span>
                 </div>
                 <p className="text-xs text-slate-300 mt-0.5">
-                  Upgrade to Sankalp Prep Pro (₹99/month or ₹999/year · Save ₹189 · 2 Months Free) to unlock your full multi-day schedule and smart missed-day recovery.
+                  Upgrade to Sankalp Prep Pro (₹99/month or ₹999/year · Save ₹189 · 2 Months Free) to restore Day 1+ adaptive schedules and missed-day recovery. NCERT Books remain free forever in Learn.
                 </p>
               </div>
             </div>
@@ -628,7 +642,7 @@ export const StudyPlanTab: React.FC<StudyPlanTabProps> = ({
                   : undefined;
               const isCompleted = day.status === 'completed';
               const isMissed = day.status === 'missed';
-              const isDayLocked = !isProMember && day.dayNumber >= 3;
+              const isDayLocked = isHardLocked || !effectiveFullAccess;
 
               if (isDayLocked) {
                 const firstTask = dayTasks[0];

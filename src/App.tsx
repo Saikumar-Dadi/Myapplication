@@ -13,6 +13,7 @@ import {
   Flame,
   Home,
   Loader2,
+  Lock,
   LogIn,
   Newspaper,
   UserCircle2,
@@ -30,9 +31,11 @@ import { StudyPlanTab } from './components/StudyPlanTab';
 import { TestSeriesTab } from './components/TestSeriesTab';
 import {
   activateGuestTrial,
+  applyDailyCheckin,
   clearGuestTrial,
   clearStoredSessionState,
   computeStreakMetrics,
+  computeTrialEntitlement,
   consumePendingFreshSessionToken,
   EMPTY_USER_PROGRESS,
   fetchActiveSessionIdFromCloud,
@@ -134,6 +137,10 @@ export default function App() {
   const [sessionAlert, setSessionAlert] = useState<SessionAlertBanner | null>(null);
   const [previewAsFreeUser, setPreviewAsFreeUser] = useState<boolean>(false);
   const [showUpgradeModal, setShowUpgradeModal] = useState<boolean>(false);
+  const [profileLoaded, setProfileLoaded] = useState<boolean>(false);
+  const [learnRequestedSubTab, setLearnRequestedSubTab] = useState<
+    'syllabus' | 'ebooks' | 'videos' | 'tests' | null
+  >(null);
   const [emailVerifiedToast, setEmailVerifiedToast] = useState<boolean>(false);
 
   // Supabase Password Recovery ("Set New Password" modal)
@@ -161,6 +168,7 @@ export default function App() {
   const hadVerificationRedirectRef = useRef<boolean>(
     detectVerificationRedirect()
   );
+  const autoPaywallShownKeyRef = useRef<string | null>(null);
   const activePlanRequestRef = useRef<AbortController | null>(null);
   const isForcingLogoutRef = useRef<boolean>(false);
   const sessionRegistrationPromiseRef = useRef<Promise<void> | null>(null);
@@ -216,7 +224,9 @@ export default function App() {
   const streakMetrics = computeStreakMetrics(
     progressRecord.activeDates,
     progressRecord.bestStreak,
-    todayISO
+    todayISO,
+    progressRecord.currentStreak,
+    progressRecord.lastCheckinDate
   );
   const streakDays = streakMetrics.streakDays;
   const bestStreak = streakMetrics.bestStreak;
@@ -366,6 +376,14 @@ export default function App() {
       progressRecordRef.current = mergedProgress;
       setProgressRecord(mergedProgress);
       saveLocalUserProgress(userId, mergedProgress);
+      if (
+        mergedProgress.activeDates.length > 0 &&
+        (!cloudProgress ||
+          mergedProgress.activeDates.length > cloudProgress.activeDates.length ||
+          mergedProgress.currentStreak !== cloudProgress.currentStreak)
+      ) {
+        void saveUserProgressToCloud(client, userId, mergedProgress);
+      }
 
       const targetExam = profile?.selected_exam ?? selectedExamRef.current;
       const targetDate = profile?.target_date ?? examDateRef.current;
@@ -515,6 +533,7 @@ export default function App() {
       if (!mounted) return;
 
       if (!client) {
+        setProfileLoaded(true);
         setAuthReady(true);
         if (getGuestTrialStatus().active) {
           void fetchAiStudyPlan('UPSC', DEFAULT_EXAM_DATE_ISO, 6, false);
@@ -572,6 +591,7 @@ export default function App() {
       }
 
       if (mounted) {
+        setProfileLoaded(true);
         setAuthReady(true);
       }
 
@@ -603,6 +623,7 @@ export default function App() {
 
           clearGuestTrial();
           setGuestTrial(getGuestTrialStatus());
+          setProfileLoaded(false);
           setUserSession(nextSession);
           setSessionAlert(null);
           setShowAuthOverlay(false);
@@ -628,20 +649,25 @@ export default function App() {
             client,
             nextSession.user.id,
             freshToken
-          ).then((valid) => {
-            if (valid && mounted) {
-              void syncFromCloud(
-                client,
-                nextSession.user.id,
-                nextSession.user.email,
-                metaUsername
-              );
-            }
-          });
+          )
+            .then(async (valid) => {
+              if (valid && mounted) {
+                await syncFromCloud(
+                  client,
+                  nextSession.user.id,
+                  nextSession.user.email,
+                  metaUsername
+                );
+              }
+            })
+            .finally(() => {
+              if (mounted) setProfileLoaded(true);
+            });
         } else if (event === 'SIGNED_OUT') {
           setUserSession(null);
           setUserProfile(null);
           setActiveSubscription(null);
+          setProfileLoaded(true);
           setGuestUsername(loadLocalAccountMeta(null).username ?? null);
           const guestProgress = loadLocalUserProgress(null);
           progressRecordRef.current = guestProgress;
@@ -822,12 +848,17 @@ export default function App() {
       const metrics = computeStreakMetrics(
         draft.activeDates,
         draft.bestStreak,
-        currentToday
+        currentToday,
+        draft.currentStreak,
+        draft.lastCheckinDate
       );
       const next: UserProgressRecord = {
         ...draft,
-        activeDates: metrics.cleanDates,
+        currentStreak: metrics.streakDays,
         bestStreak: metrics.bestStreak,
+        lastCheckinDate: metrics.lastCheckinDate,
+        weeklyCheckins: metrics.weeklyCheckins,
+        activeDates: metrics.cleanDates,
         updatedAt: new Date().toISOString(),
       };
       progressRecordRef.current = next;
@@ -848,13 +879,15 @@ export default function App() {
 
   const markTodayActive = useCallback(() => {
     const currentToday = getTodayISTISO();
-    commitProgressUpdate((prev) => {
-      if (prev.activeDates.includes(currentToday)) return prev;
-      return {
-        ...prev,
-        activeDates: [...prev.activeDates, currentToday],
-      };
-    });
+    const currentMetrics = computeStreakMetrics(
+      progressRecordRef.current.activeDates,
+      progressRecordRef.current.bestStreak,
+      currentToday,
+      progressRecordRef.current.currentStreak,
+      progressRecordRef.current.lastCheckinDate
+    );
+    if (currentMetrics.checkedInToday) return;
+    commitProgressUpdate((prev) => applyDailyCheckin(prev, currentToday));
   }, [commitProgressUpdate]);
 
   const handleSelectExam = (exam: ExamId) => {
@@ -1120,30 +1153,25 @@ export default function App() {
       const nextNotes = exists
         ? prev.completedNoteIds.filter((id) => id !== noteId)
         : [...prev.completedNoteIds, noteId];
-      const nextDates =
-        !exists && !prev.activeDates.includes(currentToday)
-          ? [...prev.activeDates, currentToday]
-          : prev.activeDates;
-      return {
+      const baseNext: UserProgressRecord = {
         ...prev,
         completedNoteIds: nextNotes,
-        activeDates: nextDates,
       };
+      return !exists ? applyDailyCheckin(baseNext, currentToday) : baseNext;
     });
   };
 
   const handleSaveTestResult = (result: TestAttemptResult) => {
     const currentToday = getTodayISTISO();
-    commitProgressUpdate((prev) => {
-      const nextDates = prev.activeDates.includes(currentToday)
-        ? prev.activeDates
-        : [...prev.activeDates, currentToday];
-      return {
-        ...prev,
-        testResults: [result, ...prev.testResults],
-        activeDates: nextDates,
-      };
-    });
+    commitProgressUpdate((prev) =>
+      applyDailyCheckin(
+        {
+          ...prev,
+          testResults: [result, ...prev.testResults],
+        },
+        currentToday
+      )
+    );
   };
 
   const navItems: {
@@ -1172,7 +1200,56 @@ export default function App() {
       null
     : guestUsername;
   const isOwner = isOwnerEmail(userEmail);
-  const isProMember = isOwner ? !previewAsFreeUser : Boolean(userProfile?.is_pro);
+  const rawIsPro = isOwner
+    ? !previewAsFreeUser
+    : Boolean(userProfile?.is_pro) || Boolean(activeSubscription);
+  const entitlement = computeTrialEntitlement({
+    isSignedIn: Boolean(userSession),
+    userId: userSession?.user?.id,
+    userCreatedAt: userSession?.user?.created_at ?? null,
+    profileCreatedAt: userProfile?.created_at ?? null,
+    isPro: rawIsPro,
+    guestTrial,
+    forceExpiredPreview: isOwner && previewAsFreeUser,
+  });
+  const isProMember = entitlement.isPro;
+  const hasFullAccess = entitlement.hasFullAccess;
+  const isHardLocked = entitlement.isHardLocked;
+
+  const handleOpenFreeNcert = useCallback(() => {
+    setShowUpgradeModal(false);
+    setActiveNoteId(null);
+    setLearnRequestedSubTab('ebooks');
+    setActiveTab('learn');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  // Automatically pop up the blocking Pro Upgrade Modal on app open (or owner preview) when Day 7+ hard lock is active
+  useEffect(() => {
+    if (!authReady || showAuthOverlay || showRecoveryModal) return;
+    if (userSession && !profileLoaded) return;
+
+    const stateKey = `${userSession?.user?.id || 'guest'}:${
+      isHardLocked ? 'locked' : 'open'
+    }:${previewAsFreeUser ? 'preview' : 'live'}`;
+
+    if (isHardLocked) {
+      if (autoPaywallShownKeyRef.current !== stateKey) {
+        autoPaywallShownKeyRef.current = stateKey;
+        setShowUpgradeModal(true);
+      }
+    } else {
+      autoPaywallShownKeyRef.current = stateKey;
+    }
+  }, [
+    authReady,
+    profileLoaded,
+    userSession,
+    showAuthOverlay,
+    showRecoveryModal,
+    isHardLocked,
+    previewAsFreeUser,
+  ]);
 
   if (!authReady) {
     return (
@@ -1404,13 +1481,24 @@ export default function App() {
             streakDays={streakDays}
             username={resolvedUsername}
             isProMember={isProMember}
+            entitlement={entitlement}
             language={noteLanguage}
             onChangeLanguage={handleChangeLanguage}
             onNavigateTab={(tab) => {
+              if (isHardLocked && (tab === 'plan' || tab === 'ca' || tab === 'tests')) {
+                setShowUpgradeModal(true);
+                return;
+              }
+              if (isHardLocked && tab === 'learn') {
+                handleOpenFreeNcert();
+                return;
+              }
               setActiveTab(tab);
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
+            onOpenFreeNcert={handleOpenFreeNcert}
             onOpenUpgradeModal={() => setShowUpgradeModal(true)}
+            onDailyNewsRead={markTodayActive}
           />
         )}
 
@@ -1437,6 +1525,8 @@ export default function App() {
             onRebalanceMissedDays={handleRebalanceMissedDays}
             onOpenNote={handleOpenNoteFromPlan}
             isProMember={isProMember}
+            hasFullAccess={hasFullAccess}
+            isHardLocked={isHardLocked}
             onOpenUpgradeModal={() => setShowUpgradeModal(true)}
           />
         )}
@@ -1457,6 +1547,10 @@ export default function App() {
             onSaveResult={handleSaveTestResult}
             accessToken={accessToken}
             isOwner={isOwner}
+            isHardLocked={isHardLocked}
+            onOpenUpgradeModal={() => setShowUpgradeModal(true)}
+            requestedSubTab={learnRequestedSubTab}
+            onClearRequestedSubTab={() => setLearnRequestedSubTab(null)}
           />
         )}
 
@@ -1466,8 +1560,12 @@ export default function App() {
             language={noteLanguage}
             onChangeLanguage={handleChangeLanguage}
             onSaveResult={handleSaveTestResult}
+            onDailyNewsRead={markTodayActive}
             accessToken={accessToken}
             isOwner={isOwner}
+            isHardLocked={isHardLocked}
+            onOpenUpgradeModal={() => setShowUpgradeModal(true)}
+            onOpenFreeNcert={handleOpenFreeNcert}
           />
         )}
 
@@ -1481,6 +1579,9 @@ export default function App() {
             onChangeLanguage={handleChangeLanguage}
             accessToken={accessToken}
             isOwner={isOwner}
+            isHardLocked={isHardLocked}
+            onOpenUpgradeModal={() => setShowUpgradeModal(true)}
+            onOpenFreeNcert={handleOpenFreeNcert}
           />
         )}
 
@@ -1508,6 +1609,7 @@ export default function App() {
             isSignedIn={Boolean(userSession)}
             isOwner={isOwner}
             isProMember={isProMember}
+            entitlement={entitlement}
             activeSubscription={activeSubscription}
             guestTrial={guestTrial}
             previewAsFreeUser={previewAsFreeUser}
@@ -1629,6 +1731,9 @@ export default function App() {
         userEmail={userEmail}
         accessToken={accessToken}
         isGuest={!userSession}
+        trialExpired={isHardLocked}
+        trialDaysRemaining={entitlement.daysRemaining}
+        onOpenFreeNcert={handleOpenFreeNcert}
         onSignInClick={() => setShowAuthOverlay(true)}
         onRefreshProStatus={handleRefreshProStatus}
       />
@@ -1644,25 +1749,45 @@ export default function App() {
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
+            const isNavLocked =
+              isHardLocked && (item.id === 'plan' || item.id === 'ca');
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => {
+                  if (isNavLocked) {
+                    setShowUpgradeModal(true);
+                    return;
+                  }
+                  if (isHardLocked && item.id === 'learn') {
+                    handleOpenFreeNcert();
+                    return;
+                  }
                   setActiveTab(item.id);
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
                 aria-current={isActive ? 'page' : undefined}
-                className={`min-h-[44px] min-w-0 px-1 flex flex-col items-center justify-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600 ${
+                className={`relative min-h-[44px] min-w-0 px-1 flex flex-col items-center justify-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600 ${
                   isActive
                     ? 'text-blue-700'
+                    : isNavLocked
+                    ? 'text-slate-400 hover:text-slate-700'
                     : 'text-slate-500 hover:text-slate-900'
                 }`}
               >
-                <Icon
-                  className={`w-5 h-5 ${isActive ? 'stroke-[2.25]' : 'stroke-[1.75]'}`}
-                  aria-hidden="true"
-                />
+                <span className="relative inline-flex">
+                  <Icon
+                    className={`w-5 h-5 ${isActive ? 'stroke-[2.25]' : 'stroke-[1.75]'}`}
+                    aria-hidden="true"
+                  />
+                  {isNavLocked && (
+                    <Lock
+                      className="w-3 h-3 text-amber-600 bg-white rounded-full p-[1px] absolute -top-1 -right-1.5"
+                      aria-hidden="true"
+                    />
+                  )}
+                </span>
                 <span className="text-[10px] sm:text-[11px] font-semibold tracking-tight whitespace-nowrap truncate max-w-full">
                   {item.label}
                 </span>

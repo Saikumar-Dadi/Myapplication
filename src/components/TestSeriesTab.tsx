@@ -15,6 +15,7 @@ import {
   Languages,
   Layers,
   Loader2,
+  Lock,
   MinusCircle,
   Play,
   RefreshCw,
@@ -74,6 +75,9 @@ interface TestSeriesTabProps {
   onChangeLanguage: (lang: NoteLanguage) => void;
   accessToken?: string | null;
   isOwner?: boolean;
+  isHardLocked?: boolean;
+  onOpenUpgradeModal?: () => void;
+  onOpenFreeNcert?: () => void;
 }
 
 function formatClock(totalSeconds: number): string {
@@ -105,6 +109,9 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
   onChangeLanguage,
   accessToken,
   isOwner = false,
+  isHardLocked = false,
+  onOpenUpgradeModal,
+  onOpenFreeNcert,
 }) => {
   const [subTab, setSubTab] = useState<'tests' | 'pyqs'>('tests');
   const [selectedCategory, setSelectedCategory] = useState<'All' | QuizCategoryType>('All');
@@ -673,6 +680,43 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePack, secondsLeft]);
+
+  if (isHardLocked) {
+    return (
+      <div className="bg-white border border-amber-200 rounded-2xl p-6 sm:p-8 text-center space-y-4">
+        <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center mx-auto">
+          <Lock className="w-6 h-6" aria-hidden="true" />
+        </div>
+        <div className="space-y-1.5 max-w-md mx-auto">
+          <h2 className="text-lg sm:text-xl font-bold text-slate-900">
+            Test Series &amp; PYQs Locked · 7-Day Free Trial Ended
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-600">
+            Upgrade to Sankalp Prep Pro (₹99/month or ₹999/year · Save ₹189 · 2 Months Free) to unlock full-length mock tests, sectional tests, and 30-Year PYQ papers.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+          <button
+            type="button"
+            onClick={() => onOpenUpgradeModal?.()}
+            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold inline-flex items-center gap-2"
+          >
+            <Lock className="w-4 h-4 text-amber-400" aria-hidden="true" />
+            <span>Unlock Pro Pass</span>
+          </button>
+          {onOpenFreeNcert && (
+            <button
+              type="button"
+              onClick={onOpenFreeNcert}
+              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 text-sm font-semibold"
+            >
+              Explore Free NCERT Books
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   // 1. SCORECARD & POST-TEST ANALYTICS VIEW
   if (viewResult) {
