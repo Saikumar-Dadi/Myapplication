@@ -40,6 +40,7 @@ import {
   TestAttemptResult,
 } from '../types';
 import { NarrationSegment, useAudioNarrator } from '../utils/audioEngine';
+import { AudioNoticeBanner } from './AudioNoticeBanner';
 import { formatCacheTimestamp, getCached, setCached } from '../utils/cache';
 import {
   getSupabaseClient,
@@ -491,6 +492,9 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     playbackRate,
     currentSegmentIndex,
     speechSupported,
+    audioNotice,
+    clearAudioNotice,
+    regenerateAudio,
     togglePlayPause,
     stop: stopSpeech,
     changeSpeed,
@@ -2049,7 +2053,26 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
               ))}
             </div>
           </div>
+
+          {audioNotice && (
+            <div className="w-full pt-1">
+              <AudioNoticeBanner
+                notice={audioNotice}
+                onRetry={() => regenerateAudio(speechSegments)}
+                onDismiss={clearAudioNotice}
+                dark
+              />
+            </div>
+          )}
         </section>
+      )}
+
+      {audioStatus === 'idle' && audioNotice && (
+        <AudioNoticeBanner
+          notice={audioNotice}
+          onRetry={() => regenerateAudio(speechSegments)}
+          onDismiss={clearAudioNotice}
+        />
       )}
 
       {(language === 'te_en' || language === 'hi') && isTranslatingFeed && (

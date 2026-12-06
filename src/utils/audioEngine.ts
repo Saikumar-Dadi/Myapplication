@@ -233,7 +233,7 @@ function splitForNativeAudioChunks(
 
   if (language === 'te_en') {
     segments.forEach((seg, segIdx) => {
-      const tePhrases = splitTeluguPhrases(seg.text, 180);
+      const tePhrases = splitTeluguPhrases(seg.text, maxChunkChars);
       for (const phrase of tePhrases) {
         if (phrase) {
           result.push({ parentSegmentIdx: segIdx, text: phrase });
@@ -296,8 +296,26 @@ function loadSpeechVoicesFast(): Promise<SpeechSynthesisVoice[]> {
       resolve(window.speechSynthesis.getVoices());
     };
     window.speechSynthesis.addEventListener('voiceschanged', finish);
-    window.setTimeout(finish, 80);
+    window.setTimeout(finish, 250);
   });
+}
+
+function findTeluguVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+  const googleTe = voices.find(
+    (v) =>
+      (v.lang.toLowerCase().startsWith('te') ||
+        v.name.toLowerCase().includes('telugu')) &&
+      v.name.toLowerCase().includes('google')
+  );
+  if (googleTe) return googleTe;
+
+  return (
+    voices.find(
+      (v) =>
+        v.lang.toLowerCase().startsWith('te') ||
+        v.name.toLowerCase().includes('telugu')
+    ) || null
+  );
 }
 
 function findHindiVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
@@ -342,8 +360,27 @@ function findIndianEnglishVoice(
   return voices.find((v) => v.lang.toLowerCase().startsWith('en')) || null;
 }
 
+function findVoiceForLanguage(
+  voices: SpeechSynthesisVoice[],
+  lang: NoteLanguage
+): SpeechSynthesisVoice | null {
+  if (lang === 'te_en') return findTeluguVoice(voices);
+  if (lang === 'hi') return findHindiVoice(voices);
+  return findIndianEnglishVoice(voices);
+}
+
+function getUnavailableVoiceMessage(lang: NoteLanguage): string {
+  if (lang === 'te_en') {
+    return 'Telugu voice unavailable on this device browser—try regenerating audio or switching language.';
+  }
+  if (lang === 'hi') {
+    return 'Hindi voice unavailable on this device browser—try regenerating audio or switching language.';
+  }
+  return 'Voice playback unavailable on this device browser—try regenerating audio or switching language.';
+}
+
 // ============================================================================
-// 3. DIRECT TELUGU MP3 TTS STREAM URLS (ZERO speechSynthesis)
+// 3. DIRECT TELUGU MP3 TTS STREAM URLS (LEGACY EXPORT)
 // ============================================================================
 
 export function getTeluguMp3Urls(chunkText: string): string[] {
@@ -356,10 +393,10 @@ export function getTeluguMp3Urls(chunkText: string): string[] {
 }
 
 // ============================================================================
-// 4. GLOBAL AUDIO UNLOCK & WAV/PCM DECODERS (ENGLISH & HINDI SERVER TTS)
+// 4. GLOBAL AUDIO UNLOCK & WAV/PCM DECODERS (ALL LANGUAGES GEMINI TTS)
 // ============================================================================
 
-const GEMINI_AUDIO_TIMEOUT_MS = 3000;
+const GEMINI_AUDIO_TIMEOUT_MS = 20000;
 let globalAudioCtx: AudioContext | null = null;
 let globalSpeechPrimed = false;
 let globalSilentAudioPrimed = false;
@@ -592,13 +629,14 @@ async function decodeAudioWithPcmFallback(
 }
 
 // ============================================================================
-// 5. HOOK: TRILINGUAL NARRATOR (EN/HI UNTOUCHED + FRESH PURE-TELUGU ENGINE)
+// 5. HOOK: TRILINGUAL NARRATOR (GEMINI NATIVE AUDIO + ANTI-SKIP FALLBACK)
 // ============================================================================
 
 export function useAudioNarrator(language: NoteLanguage) {
   const [audioStatus, setAudioStatus] = useState<AudioStatus>('idle');
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [currentSegmentIndex, setCurrentSegmentIndex] = useState<number>(0);
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
 
   const sessionRef = useRef<number>(0);
   const chunkIndexRef = useRef<number>(0);
@@ -647,7 +685,6 @@ export function useAudioNarrator(language: NoteLanguage) {
   }, []);
 
   useEffect(() => {
-    if (language === 'te_en') return;
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     window.speechSynthesis.getVoices();
     const onVoicesChanged = () => {
@@ -695,6 +732,10 @@ export function useAudioNarrator(language: NoteLanguage) {
     }
   }, [clearSpeechSafetyTimer]);
 
+  const clearAudioNotice = useCallback(() => {
+    setAudioNotice(null);
+  }, []);
+
   const stop = useCallback(() => {
     sessionRef.current += 1;
     abortRef.current?.abort();
@@ -704,11 +745,7 @@ export function useAudioNarrator(language: NoteLanguage) {
     bufferOffsetRef.current = 0;
     bufferOnCompleteRef.current = null;
 
-    if (
-      language !== 'te_en' &&
-      typeof window !== 'undefined' &&
-      'speechSynthesis' in window
-    ) {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
         window.speechSynthesis.cancel();
       }
@@ -716,8 +753,9 @@ export function useAudioNarrator(language: NoteLanguage) {
 
     chunkIndexRef.current = 0;
     setCurrentSegmentIndex(0);
+    setAudioNotice(null);
     setAudioStatus('idle');
-  }, [cleanupActiveAudioNodes, language]);
+  }, [cleanupActiveAudioNodes]);
 
   useEffect(() => {
     return () => {
@@ -763,7 +801,7 @@ export function useAudioNarrator(language: NoteLanguage) {
     [cleanupActiveAudioNodes]
   );
 
-  // English & Hindi server TTS path (untouched for EN & HI; Telugu never calls this)
+  // Gemini Native Audio TTS (Primary engine for Telugu, Hindi, and English)
   const fetchServerAudio = useCallback(
     async (
       cleanedText: string,
@@ -771,14 +809,11 @@ export function useAudioNarrator(language: NoteLanguage) {
       externalSignal?: AbortSignal,
       timeoutMs = GEMINI_AUDIO_TIMEOUT_MS
     ): Promise<{ audioBase64?: string; mimeType?: string; quotaExhausted?: boolean } | null> => {
-      if (!cleanedText || lang === 'te_en') return null;
+      if (!cleanedText) return null;
       const cacheKey = `${lang}::${cleanedText}`;
       const memWavHit = resolvedWavAudioCache.get(cacheKey);
       if (memWavHit) {
         return memWavHit;
-      }
-      if (Date.now() < serverTtsCooldownUntil) {
-        return null;
       }
 
       const cachedPromise = prefetchedAudioRef.current.get(cacheKey);
@@ -799,23 +834,50 @@ export function useAudioNarrator(language: NoteLanguage) {
         }
 
         try {
-          const res = await fetch('/api/audio/speak', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: cleanedText,
-              language: lang,
-            }),
-            signal: timeoutCtrl.signal,
-          });
+          if (Date.now() < serverTtsCooldownUntil) {
+            prefetchedAudioRef.current.delete(cacheKey);
+            return null;
+          }
+
+          const callEndpoint = async () =>
+            fetch('/api/audio/speak', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: cleanedText,
+                language: lang,
+              }),
+              signal: timeoutCtrl.signal,
+            });
+
+          let res = await callEndpoint();
+          if (
+            !timeoutCtrl.signal.aborted &&
+            (res.status === 429 ||
+              res.status === 502 ||
+              res.status === 503 ||
+              res.status === 504)
+          ) {
+            await new Promise((resolve) => window.setTimeout(resolve, 1500));
+            if (!timeoutCtrl.signal.aborted) {
+              res = await callEndpoint();
+            }
+          }
+
           const contentType = res.headers.get('content-type') || '';
           if (!res.ok || !contentType.includes('application/json')) {
-            if (res.status === 429 || res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
-              serverTtsCooldownUntil = Date.now() + 10 * 60 * 1000;
+            if (
+              res.status === 429 ||
+              res.status === 404 ||
+              res.status === 405 ||
+              !contentType.includes('application/json')
+            ) {
+              serverTtsCooldownUntil = Date.now() + 60 * 1000;
             }
             prefetchedAudioRef.current.delete(cacheKey);
             return null;
           }
+
           const data = (await res.json()) as {
             audioBase64?: string;
             mimeType?: string;
@@ -827,27 +889,27 @@ export function useAudioNarrator(language: NoteLanguage) {
           if (data.errorDetails) {
             console.warn('[audioEngine] /api/audio/speak notice:', data.errorDetails);
           }
-          if (data.fallback || !data.audioBase64) {
-            if (
-              data.quotaExhausted ||
-              (typeof data.cooldownMs === 'number' && data.cooldownMs > 0)
-            ) {
-              serverTtsCooldownUntil =
-                Date.now() + Math.max(60 * 1000, data.cooldownMs ?? 5 * 60 * 1000);
+          if (data.audioBase64 && !data.fallback) {
+            const resolved = {
+              audioBase64: data.audioBase64,
+              mimeType: data.mimeType || 'audio/wav',
+            };
+            if (resolvedWavAudioCache.size >= 100) {
+              const oldestKey = resolvedWavAudioCache.keys().next().value;
+              if (oldestKey) resolvedWavAudioCache.delete(oldestKey);
             }
-            prefetchedAudioRef.current.delete(cacheKey);
-            return data.quotaExhausted ? { quotaExhausted: true } : null;
+            resolvedWavAudioCache.set(cacheKey, resolved);
+            return resolved;
           }
-          const resolved = {
-            audioBase64: data.audioBase64,
-            mimeType: data.mimeType || 'audio/wav',
-          };
-          if (resolvedWavAudioCache.size >= 100) {
-            const oldestKey = resolvedWavAudioCache.keys().next().value;
-            if (oldestKey) resolvedWavAudioCache.delete(oldestKey);
+          if (
+            data.quotaExhausted ||
+            (typeof data.cooldownMs === 'number' && data.cooldownMs > 0)
+          ) {
+            serverTtsCooldownUntil =
+              Date.now() + Math.max(60 * 1000, data.cooldownMs ?? 5 * 60 * 1000);
           }
-          resolvedWavAudioCache.set(cacheKey, resolved);
-          return resolved;
+          prefetchedAudioRef.current.delete(cacheKey);
+          return data.quotaExhausted ? { quotaExhausted: true } : null;
         } catch (err: unknown) {
           if (err instanceof Error && err.name !== 'AbortError') {
             console.warn('[audioEngine] /api/audio/speak fallback:', err.message);
@@ -866,7 +928,7 @@ export function useAudioNarrator(language: NoteLanguage) {
     []
   );
 
-  // English & Hindi browser speech fallback (untouched for EN & HI)
+  // Safe Browser Speech Fallback with voice availability check + <400ms silent-skip guard
   const speakWithBrowserFallback = useCallback(
     async (
       rawText: string,
@@ -876,7 +938,8 @@ export function useAudioNarrator(language: NoteLanguage) {
       onComplete: () => void
     ) => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        onComplete();
+        setAudioNotice(getUnavailableVoiceMessage(lang));
+        setAudioStatus('paused');
         return;
       }
 
@@ -886,10 +949,24 @@ export function useAudioNarrator(language: NoteLanguage) {
       }
       if (sessionRef.current !== session) return;
 
+      const chosenVoice = findVoiceForLanguage(voices, lang);
+
+      // Guard: on iOS Safari / Android Chrome without a native Telugu or Hindi voice,
+      // do not call speechSynthesis (which silently skips chunks in milliseconds).
+      if ((lang === 'te_en' || lang === 'hi') && !chosenVoice) {
+        setAudioNotice(getUnavailableVoiceMessage(lang));
+        setAudioStatus('paused');
+        return;
+      }
+      if (lang === 'en' && voices.length > 0 && !chosenVoice) {
+        setAudioNotice(getUnavailableVoiceMessage(lang));
+        setAudioStatus('paused');
+        return;
+      }
+
       const cleanedBase = prepareBroadcastScript(rawText, lang);
-      const chosenVoice =
-        lang === 'hi' ? findHindiVoice(voices) : findIndianEnglishVoice(voices);
-      const utteranceLang = lang === 'hi' ? 'hi-IN' : 'en-IN';
+      const utteranceLang =
+        lang === 'te_en' ? 'te-IN' : lang === 'hi' ? 'hi-IN' : 'en-IN';
       const sentences = splitIntoNaturalSentences(cleanedBase, 150);
 
       if (sentences.length === 0) {
@@ -921,7 +998,21 @@ export function useAudioNarrator(language: NoteLanguage) {
         );
         activeUtteranceRef.current = utterance;
 
+        const utteranceStartedAt = performance.now();
         let finished = false;
+
+        const haltWithUnavailableNotice = () => {
+          if (finished || sessionRef.current !== session) return;
+          finished = true;
+          clearSpeechSafetyTimer();
+          activeUtteranceRef.current = null;
+          if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+            window.speechSynthesis.cancel();
+          }
+          setAudioNotice(getUnavailableVoiceMessage(lang));
+          setAudioStatus('paused');
+        };
+
         const advanceOnce = () => {
           if (finished) return;
           finished = true;
@@ -945,13 +1036,31 @@ export function useAudioNarrator(language: NoteLanguage) {
         }, estimatedMs);
 
         utterance.onend = () => {
+          const elapsedMs = performance.now() - utteranceStartedAt;
+          if (elapsedMs < 400 && chunkText.trim().length > 6) {
+            haltWithUnavailableNotice();
+            return;
+          }
           advanceOnce();
         };
+
         utterance.onerror = (ev) => {
           if (sessionRef.current !== session) return;
           const errCode = (ev as { error?: string }).error;
           if (errCode === 'canceled' || errCode === 'interrupted') {
             clearSpeechSafetyTimer();
+            return;
+          }
+          const elapsedMs = performance.now() - utteranceStartedAt;
+          if (
+            elapsedMs < 400 ||
+            errCode === 'language-unavailable' ||
+            errCode === 'voice-unavailable' ||
+            errCode === 'synthesis-unavailable' ||
+            errCode === 'synthesis-failed' ||
+            errCode === 'not-allowed'
+          ) {
+            haltWithUnavailableNotice();
             return;
           }
           advanceOnce();
@@ -975,6 +1084,7 @@ export function useAudioNarrator(language: NoteLanguage) {
       const chunks = splitForNativeAudioChunks(segments, language);
       if (chunks.length === 0) return;
 
+      const safeStart = Math.max(0, Math.min(startChunkIndex, chunks.length - 1));
       const session = ++sessionRef.current;
       abortRef.current?.abort();
       const sessionController = new AbortController();
@@ -982,12 +1092,9 @@ export function useAudioNarrator(language: NoteLanguage) {
       cleanupActiveAudioNodes();
       activeBufferRef.current = null;
       bufferOffsetRef.current = 0;
+      setAudioNotice(null);
 
-      if (
-        language !== 'te_en' &&
-        typeof window !== 'undefined' &&
-        'speechSynthesis' in window
-      ) {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
           window.speechSynthesis.cancel();
         }
@@ -998,136 +1105,8 @@ export function useAudioNarrator(language: NoteLanguage) {
       const ctx = getGlobalAudioContext();
       const ttsTimeoutMs = GEMINI_AUDIO_TIMEOUT_MS;
 
-      const preloadTeluguMp3Chunk = (nextIdx: number) => {
-        if (language !== 'te_en' || nextIdx >= chunks.length) return;
-        if (preloadedTeluguAudioRef.current?.chunkIndex === nextIdx) return;
-
-        if (preloadedTeluguAudioRef.current) {
-          const old = preloadedTeluguAudioRef.current.audio;
-          old.onended = null;
-          old.onerror = null;
-          old.pause();
-          old.src = '';
-          preloadedTeluguAudioRef.current = null;
-        }
-
-        const nextUrls = getTeluguMp3Urls(chunks[nextIdx].text);
-        const nextAudio = new Audio(nextUrls[0]);
-        nextAudio.preload = 'auto';
-        nextAudio.setAttribute('playsinline', 'true');
-        nextAudio.playbackRate = playbackRateRef.current;
-
-        const entry = { chunkIndex: nextIdx, audio: nextAudio, endpointIdx: 0 };
-        nextAudio.onerror = () => {
-          const nextTier = entry.endpointIdx + 1;
-          if (nextTier < nextUrls.length) {
-            entry.endpointIdx = nextTier;
-            nextAudio.src = nextUrls[nextTier];
-            nextAudio.load();
-          }
-        };
-        nextAudio.load();
-        preloadedTeluguAudioRef.current = entry;
-      };
-
-      const playTeluguMp3Chunk = (cIdx: number) => {
-        if (sessionRef.current !== session) return;
-        if (cIdx >= chunks.length) {
-          chunkIndexRef.current = 0;
-          setCurrentSegmentIndex(0);
-          setAudioStatus('idle');
-          return;
-        }
-
-        chunkIndexRef.current = cIdx;
-        setCurrentSegmentIndex(chunks[cIdx].parentSegmentIdx);
-
-        const urls = getTeluguMp3Urls(chunks[cIdx].text);
-        let audio: HTMLAudioElement;
-        let endpointIdx = 0;
-
-        if (
-          preloadedTeluguAudioRef.current &&
-          preloadedTeluguAudioRef.current.chunkIndex === cIdx
-        ) {
-          audio = preloadedTeluguAudioRef.current.audio;
-          endpointIdx = preloadedTeluguAudioRef.current.endpointIdx;
-          preloadedTeluguAudioRef.current = null;
-        } else {
-          audio = new Audio(urls[0]);
-          audio.preload = 'auto';
-          audio.setAttribute('playsinline', 'true');
-        }
-
-        audio.volume = 1;
-        audio.playbackRate = playbackRateRef.current;
-        audioElRef.current = audio;
-
-        let settled = false;
-        const advanceNext = () => {
-          if (settled || sessionRef.current !== session) return;
-          settled = true;
-          if (audioElRef.current) {
-            audioElRef.current.onended = null;
-            audioElRef.current.onerror = null;
-          }
-          audio.onended = null;
-          audio.onerror = null;
-          playTeluguMp3Chunk(cIdx + 1);
-        };
-
-        const attachAndPlay = (el: HTMLAudioElement, currentUrl: string, assignSrc: boolean) => {
-          el.volume = 1;
-          el.playbackRate = playbackRateRef.current;
-          el.setAttribute('playsinline', 'true');
-          if (assignSrc) {
-            el.src = currentUrl;
-            el.load();
-          }
-          el.onended = advanceNext;
-          el.onerror = tryFallbackOrSkip;
-          audioElRef.current = el;
-
-          void el.play().catch((err) => {
-            const errName = (err as { name?: string })?.name;
-            if (errName === 'AbortError') return;
-            if (
-              errName === 'NotAllowedError' &&
-              globalUnlockedAudioEl &&
-              el !== globalUnlockedAudioEl
-            ) {
-              el.onended = null;
-              el.onerror = null;
-              attachAndPlay(globalUnlockedAudioEl, urls[endpointIdx], true);
-              return;
-            }
-            tryFallbackOrSkip();
-          });
-        };
-
-        const tryFallbackOrSkip = () => {
-          if (settled || sessionRef.current !== session) return;
-          endpointIdx += 1;
-          if (endpointIdx < urls.length) {
-            const activeEl = audioElRef.current ?? audio;
-            attachAndPlay(activeEl, urls[endpointIdx], true);
-          } else {
-            advanceNext();
-          }
-        };
-
-        // Preload chunk[i + 1] while chunk[i] plays for zero-gap transitions
-        preloadTeluguMp3Chunk(cIdx + 1);
-        setAudioStatus('playing');
-        attachAndPlay(audio, urls[endpointIdx], false);
-      };
-
       const prefetchNextChunk = (cIdx: number) => {
-        if (
-          language !== 'te_en' &&
-          cIdx + 1 < chunks.length &&
-          !sessionController.signal.aborted
-        ) {
+        if (cIdx + 1 < chunks.length && !sessionController.signal.aborted) {
           void fetchServerAudio(
             chunks[cIdx + 1].text,
             language,
@@ -1148,14 +1127,6 @@ export function useAudioNarrator(language: NoteLanguage) {
 
         chunkIndexRef.current = cIdx;
         setCurrentSegmentIndex(chunks[cIdx].parentSegmentIdx);
-
-        // Telugu uses direct HTML5 Audio MP3 TTS stream synchronously (zero speechSynthesis)
-        if (language === 'te_en') {
-          playTeluguMp3Chunk(cIdx);
-          return;
-        }
-
-        // English & Hindi path (preserved untouched)
         setAudioStatus('loading');
 
         const ttsResult = await fetchServerAudio(
@@ -1171,6 +1142,8 @@ export function useAudioNarrator(language: NoteLanguage) {
           const rawBytes = base64ToUint8Array(ttsResult.audioBase64);
           let wavBytesForHtml: Uint8Array | null = null;
 
+          // Prefer standard HTML5 <audio> first when unlocked on mobile (honors playbackRate & media controls cleanly),
+          // or Web AudioContext AudioBufferSourceNode if HTML5 playback fails.
           if (ctx) {
             try {
               if (ctx.state === 'suspended') {
@@ -1185,9 +1158,16 @@ export function useAudioNarrator(language: NoteLanguage) {
               if (sessionRef.current !== session) return;
               if (ctx.state === 'running') {
                 prefetchNextChunk(cIdx);
-                startBufferPlayback(ctx, buffer, 0, speed, session, () => {
-                  void runChunk(cIdx + 1);
-                });
+                startBufferPlayback(
+                  ctx,
+                  buffer,
+                  0,
+                  playbackRateRef.current,
+                  session,
+                  () => {
+                    void runChunk(cIdx + 1);
+                  }
+                );
                 return;
               }
             } catch {
@@ -1212,20 +1192,25 @@ export function useAudioNarrator(language: NoteLanguage) {
             audio.setAttribute('playsinline', 'true');
             audio.volume = 1;
             audio.src = blobUrl;
-            audio.playbackRate = speed;
+            audio.playbackRate = playbackRateRef.current;
+            audio.onloadedmetadata = () => {
+              audio.playbackRate = playbackRateRef.current;
+            };
             audioElRef.current = audio;
 
             audio.onended = () => {
+              audio.onloadedmetadata = null;
               if (sessionRef.current === session) {
                 void runChunk(cIdx + 1);
               }
             };
             audio.onerror = () => {
+              audio.onloadedmetadata = null;
               if (sessionRef.current !== session) return;
               void speakWithBrowserFallback(
                 chunks[cIdx].text,
                 language,
-                speed,
+                playbackRateRef.current,
                 session,
                 () => void runChunk(cIdx + 1)
               );
@@ -1233,12 +1218,13 @@ export function useAudioNarrator(language: NoteLanguage) {
 
             prefetchNextChunk(cIdx);
             await audio.play();
+            audio.playbackRate = playbackRateRef.current;
             if (sessionRef.current === session) {
               setAudioStatus('playing');
             }
             return;
           } catch {
-            // Fall through to chunked browser speechSynthesis for EN/HI
+            // Fall through to safe browser speechSynthesis fallback
           }
         }
 
@@ -1253,12 +1239,7 @@ export function useAudioNarrator(language: NoteLanguage) {
         );
       };
 
-      if (language === 'te_en') {
-        playTeluguMp3Chunk(startChunkIndex);
-        return;
-      }
-
-      await runChunk(startChunkIndex);
+      await runChunk(safeStart);
     },
     [
       cleanupActiveAudioNodes,
@@ -1269,15 +1250,31 @@ export function useAudioNarrator(language: NoteLanguage) {
     ]
   );
 
+  const regenerateAudio = useCallback(
+    (segments: NarrationSegment[]) => {
+      if (segments.length === 0) return;
+      unlockAudioSynchronously(false);
+      serverTtsCooldownUntil = 0;
+      const chunks = splitForNativeAudioChunks(segments, language);
+      const currentText = chunks[chunkIndexRef.current]?.text;
+      if (currentText) {
+        const cacheKey = `${language}::${currentText}`;
+        resolvedWavAudioCache.delete(cacheKey);
+        prefetchedAudioRef.current.delete(cacheKey);
+      }
+      setAudioNotice(null);
+      void playChunkAt(chunkIndexRef.current, segments, playbackRateRef.current);
+    },
+    [language, playChunkAt]
+  );
+
   const togglePlayPause = useCallback(
     (segments: NarrationSegment[]) => {
       if (segments.length === 0) return;
 
       const isStartingOrResuming =
         audioStatus === 'idle' || audioStatus === 'paused';
-      const ctx = unlockAudioSynchronously(
-        isStartingOrResuming && language !== 'te_en'
-      );
+      const ctx = unlockAudioSynchronously(false);
 
       if (audioStatus === 'playing') {
         if (ctx && bufferSourceRef.current && activeBufferRef.current) {
@@ -1296,11 +1293,7 @@ export function useAudioNarrator(language: NoteLanguage) {
           audioElRef.current.pause();
         }
         clearSpeechSafetyTimer();
-        if (
-          language !== 'te_en' &&
-          typeof window !== 'undefined' &&
-          'speechSynthesis' in window
-        ) {
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
           window.speechSynthesis.pause();
         }
         setAudioStatus('paused');
@@ -1323,7 +1316,7 @@ export function useAudioNarrator(language: NoteLanguage) {
           );
           return;
         }
-        if (audioElRef.current) {
+        if (audioElRef.current && audioElRef.current.src) {
           audioElRef.current.playbackRate = playbackRateRef.current;
           void audioElRef.current
             .play()
@@ -1340,7 +1333,6 @@ export function useAudioNarrator(language: NoteLanguage) {
           return;
         }
         if (
-          language !== 'te_en' &&
           typeof window !== 'undefined' &&
           'speechSynthesis' in window &&
           window.speechSynthesis.paused
@@ -1357,7 +1349,7 @@ export function useAudioNarrator(language: NoteLanguage) {
         return;
       }
 
-      if (audioStatus === 'loading') {
+      if (audioStatus === 'loading' && !isStartingOrResuming) {
         stop();
         return;
       }
@@ -1368,7 +1360,6 @@ export function useAudioNarrator(language: NoteLanguage) {
       audioStatus,
       cleanupActiveAudioNodes,
       clearSpeechSafetyTimer,
-      language,
       playChunkAt,
       startBufferPlayback,
       stop,
@@ -1377,7 +1368,7 @@ export function useAudioNarrator(language: NoteLanguage) {
 
   const changeSpeed = useCallback(
     (nextSpeed: number, segments?: NarrationSegment[]) => {
-      const ctx = unlockAudioSynchronously(language !== 'te_en');
+      const ctx = unlockAudioSynchronously(false);
       setPlaybackRate(nextSpeed);
       playbackRateRef.current = nextSpeed;
 
@@ -1397,9 +1388,6 @@ export function useAudioNarrator(language: NoteLanguage) {
 
       if (audioElRef.current) {
         audioElRef.current.playbackRate = nextSpeed;
-        if (preloadedTeluguAudioRef.current) {
-          preloadedTeluguAudioRef.current.audio.playbackRate = nextSpeed;
-        }
         return;
       }
 
@@ -1410,7 +1398,7 @@ export function useAudioNarrator(language: NoteLanguage) {
         }
       }
     },
-    [audioStatus, language, playChunkAt]
+    [audioStatus, playChunkAt]
   );
 
   return {
@@ -1418,6 +1406,9 @@ export function useAudioNarrator(language: NoteLanguage) {
     playbackRate,
     currentSegmentIndex,
     speechSupported,
+    audioNotice,
+    clearAudioNotice,
+    regenerateAudio,
     togglePlayPause,
     stop,
     changeSpeed,

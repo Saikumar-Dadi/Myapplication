@@ -1,12 +1,11 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
-export const PRIMARY_MODEL = "gemini-2.5-flash";
-export const FALLBACK_LITE_MODEL = "gemini-3.1-flash-lite";
+export const PRIMARY_MODEL = "gemini-3.1-flash-lite";
+export const FALLBACK_LITE_MODEL = "gemini-4-hydrogen";
 export const MODEL_CANDIDATES = [
   PRIMARY_MODEL,
-  "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite",
   "gemini-4-hydrogen",
+  "gemini-3.5-flash-lite",
 ] as const;
 export const MAX_OUTPUT_TOKENS = 8192;
 export const TRANSIENT_RETRY_DELAY_MS = 1500;
@@ -19,20 +18,10 @@ let serverActiveCount = 0;
 const serverWaitQueue: Array<() => void> = [];
 
 export function resolveGeminiApiKey(): string {
-  const metaEnv =
-    typeof import.meta !== "undefined" &&
-    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
-      ? (import.meta as unknown as { env: Record<string, string | undefined> }).env
-      : undefined;
-  const nodeEnv =
-    typeof process !== "undefined" && process.env ? process.env : undefined;
-
   const raw =
-    metaEnv?.VITE_GEMINI_API_KEY ||
-    metaEnv?.GEMINI_API_KEY ||
-    nodeEnv?.GEMINI_API_KEY ||
-    nodeEnv?.VITE_GEMINI_API_KEY ||
-    "";
+    typeof process !== "undefined" && process.env
+      ? process.env.GEMINI_API_KEY || ""
+      : "";
   return typeof raw === "string" ? raw.trim() : "";
 }
 
@@ -156,9 +145,7 @@ function getCandidateModels(): string[] {
 export function getServerAiClient(): GoogleGenAI {
   const apiKey = resolveGeminiApiKey();
   if (!apiKey) {
-    throw new Error(
-      "GEMINI_API_KEY is not configured. Set GEMINI_API_KEY or VITE_GEMINI_API_KEY."
-    );
+    throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
   return new GoogleGenAI({
     apiKey,
@@ -324,10 +311,10 @@ export interface ReliableAIOptions<T> {
 }
 
 /**
- * Reliable `@google/genai` (`gemini-2.5-flash`) orchestrator:
- *  1. Strict JSON mode (`gemini-2.5-flash`), with automatic 1.5s retry on transient 429/network error.
- *  2. Schema-relaxed JSON mode (`gemini-2.5-flash`) if strict schema validation fails.
- *  3. Lenient Markdown/Text fallback (`gemini-2.5-flash`).
+ * Reliable `@google/genai` orchestrator:
+ *  1. Strict JSON mode, with automatic 1.5s retry on transient 429/network error.
+ *  2. Schema-relaxed JSON mode if strict schema validation fails.
+ *  3. Lenient Markdown/Text fallback.
  */
 export async function generateReliableAI<T>(
   options: ReliableAIOptions<T>
@@ -460,7 +447,7 @@ export async function generateReliableAI<T>(
 
     const errors: string[] = [];
 
-    // Step 1: Primary gemini-2.5-flash JSON (with automatic 404 fallback & 1.5s transient retry)
+    // Step 1: Primary Flash JSON (with automatic 404 fallback & 1.5s transient retry)
     if (expectJson) {
       try {
         const { text, modelUsed } = await callWithRetryAndModelFallback(
@@ -670,7 +657,7 @@ export function extractGroundingMetadata(resp: unknown): {
 }
 
 /**
- * Mandatory Web-Grounded Daily News generator using `@google/genai` (`gemini-2.5-flash`)
+ * Mandatory Web-Grounded Daily News generator using `@google/genai`
  * with `tools: [{ googleSearch: {} }]` + 1.5s automatic retry on transient errors,
  * plus verified Live RSS backstop.
  */

@@ -1,7 +1,7 @@
 import { GoogleGenAI } from "@google/genai";
 
-export const ACTIVE_FLASH_MODEL = "gemini-2.5-flash";
-export const ACTIVE_LITE_MODEL = "gemini-2.5-flash";
+export const ACTIVE_FLASH_MODEL = "gemini-4-hydrogen";
+export const ACTIVE_LITE_MODEL = "gemini-3.1-flash-lite";
 export const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
 export const TRANSIENT_RETRY_DELAY_MS = 1500;
 
@@ -14,20 +14,10 @@ const waitQueue: Array<() => void> = [];
 const inFlightRequests = new Map<string, Promise<unknown>>();
 
 export function resolveGeminiApiKey(): string {
-  const metaEnv =
-    typeof import.meta !== "undefined" &&
-    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
-      ? (import.meta as unknown as { env: Record<string, string | undefined> }).env
-      : undefined;
-  const nodeEnv =
-    typeof process !== "undefined" && process.env ? process.env : undefined;
-
   const raw =
-    metaEnv?.VITE_GEMINI_API_KEY ||
-    metaEnv?.GEMINI_API_KEY ||
-    nodeEnv?.GEMINI_API_KEY ||
-    nodeEnv?.VITE_GEMINI_API_KEY ||
-    "";
+    typeof process !== "undefined" && process.env
+      ? process.env.GEMINI_API_KEY || ""
+      : "";
   return typeof raw === "string" ? raw.trim() : "";
 }
 
@@ -80,9 +70,7 @@ function releaseConcurrencySlot(): void {
 export function getGeminiClient(): GoogleGenAI {
   const apiKey = resolveGeminiApiKey();
   if (!apiKey) {
-    throw new Error(
-      "GEMINI_API_KEY is not configured. Please add GEMINI_API_KEY or VITE_GEMINI_API_KEY."
-    );
+    throw new Error("GEMINI_API_KEY is not configured on the server.");
   }
   return new GoogleGenAI({
     apiKey,
@@ -279,7 +267,7 @@ export async function generateReliableAI<T>(
       }
     };
 
-    // Step 1: Primary gemini-2.5-flash JSON
+    // Step 1: Primary Flash JSON
     try {
       const resp = await callWithRetry(
         options.jsonPrompt,

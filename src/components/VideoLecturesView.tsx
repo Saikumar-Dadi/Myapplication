@@ -33,6 +33,7 @@ import {
   TELUGU_CACHE_VERSION,
   generateReliableAI,
 } from '../utils/geminiService';
+import { AudioNoticeBanner } from './AudioNoticeBanner';
 import { AudioWaveform } from './AudioWaveform';
 
 interface GeneratedVideoNotes {
@@ -127,6 +128,9 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
     playbackRate,
     currentSegmentIndex,
     speechSupported,
+    audioNotice,
+    clearAudioNotice,
+    regenerateAudio,
     togglePlayPause,
     stop: stopSpeech,
     changeSpeed,
@@ -479,6 +483,12 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
               </div>
             )}
           </div>
+
+          <AudioNoticeBanner
+            notice={audioNotice}
+            onRetry={() => regenerateAudio(speechSegments)}
+            onDismiss={clearAudioNotice}
+          />
 
           {activeNotes && (
             <div className="space-y-4 pt-2">

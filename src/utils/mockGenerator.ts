@@ -16,11 +16,11 @@ import {
   QuizQuestion,
 } from '../types';
 import { getCached, setCached } from './cache';
-import {
-  getErrorMessage,
-  resolveGeminiApiKey,
-  runClientGeminiFallback,
-} from './clientGeminiFallback';
+
+function formatBatchError(err: unknown): string {
+  if (err instanceof Error) return err.message || err.name;
+  return String(err ?? 'Unknown error');
+}
 import {
   hasTargetLanguageScript,
   PROD_CACHE_VERSION,
@@ -94,21 +94,6 @@ async function fetchMockBatch(params: {
     }
 
     if (!res.ok || !parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
-      const noBackend =
-        !parsed ||
-        res.status === 404 ||
-        res.status === 405 ||
-        String(parsed?.error || '').toLowerCase().includes('gemini_api_key');
-      if (noBackend && resolveGeminiApiKey()) {
-        const direct = (await runClientGeminiFallback(
-          '/api/test-series/generate-batch',
-          payloadBody,
-          params.signal
-        )) as BatchResponse;
-        if (Array.isArray(direct?.questions) && direct.questions.length > 0) {
-          return direct.questions;
-        }
-      }
       throw new Error(
         parsed?.error || `Batch ${params.batchIndex + 1} failed (${res.status})`
       );
@@ -122,7 +107,7 @@ async function fetchMockBatch(params: {
     if (err instanceof Error && err.name === 'AbortError') throw err;
     console.warn(
       `[mockGenerator] Batch ${params.batchIndex + 1} error, retrying after 1.5s:`,
-      getErrorMessage(err)
+      formatBatchError(err)
     );
     await new Promise((r) => window.setTimeout(r, 1500));
     return await runOnce();

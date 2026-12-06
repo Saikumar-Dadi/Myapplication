@@ -58,6 +58,7 @@ import {
   generateReliableAI,
   hasTargetLanguageScript,
 } from '../utils/geminiService';
+import { AudioNoticeBanner } from './AudioNoticeBanner';
 import { AudioWaveform } from './AudioWaveform';
 import { ConceptVisualizer } from './ConceptVisualizer';
 import { EbooksView } from './EbooksView';
@@ -158,6 +159,9 @@ export const LearnTab: React.FC<LearnTabProps> = ({
     playbackRate,
     currentSegmentIndex,
     speechSupported,
+    audioNotice,
+    clearAudioNotice,
+    regenerateAudio,
     togglePlayPause,
     stop: stopSpeech,
     changeSpeed,
@@ -976,6 +980,13 @@ export const LearnTab: React.FC<LearnTabProps> = ({
               />
             </div>
           )}
+
+          <AudioNoticeBanner
+            notice={audioNotice}
+            onRetry={() => regenerateAudio(narrationSegments)}
+            onDismiss={clearAudioNotice}
+            dark
+          />
         </section>
 
         {/* Shimmer Loading Skeleton / Retry Card / 4 Deep Concept Teaching Accordions */}

@@ -32,6 +32,7 @@ import {
   TELUGU_CACHE_VERSION,
   generateReliableAI,
 } from '../utils/geminiService';
+import { AudioNoticeBanner } from './AudioNoticeBanner';
 import { AudioWaveform } from './AudioWaveform';
 
 const EBOOK_CATEGORIES: Array<'All' | EbookCategory> = [
@@ -128,6 +129,9 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
     playbackRate,
     currentSegmentIndex,
     speechSupported,
+    audioNotice,
+    clearAudioNotice,
+    regenerateAudio,
     togglePlayPause,
     stop: stopSpeech,
     changeSpeed,
@@ -750,6 +754,12 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
                 </div>
               )}
             </div>
+
+            <AudioNoticeBanner
+              notice={audioNotice}
+              onRetry={() => regenerateAudio(speechSegments)}
+              onDismiss={clearAudioNotice}
+            />
 
             {isGeneratingNotes && !activeNotes ? (
               <div className="p-6 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-center gap-2 text-xs font-semibold text-indigo-700">

@@ -3982,17 +3982,12 @@ async function startServer() {
     });
 
     const rawText = typeof req.body?.text === "string" ? req.body.text : "";
-    const isTelugu = req.body?.language === "te_en" || req.body?.language === "te";
-    if (isTelugu) {
-      res.json({
-        fallback: true,
-        mp3StreamOnly: true,
-        cleanedScript: rawText.trim(),
-      });
-      return;
-    }
-
-    const language = req.body?.language === "hi" ? "hi" : "en";
+    const language: "te_en" | "hi" | "en" =
+      req.body?.language === "te_en" || req.body?.language === "te"
+        ? "te_en"
+        : req.body?.language === "hi"
+        ? "hi"
+        : "en";
 
     const spokenScript = rawText
       .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
@@ -4015,7 +4010,8 @@ async function startServer() {
       return;
     }
 
-    const primaryVoice = language === "hi" ? "Zephyr" : "Kore";
+    const primaryVoice = "Aoede";
+    const secondaryVoice = language === "hi" ? "Zephyr" : "Kore";
 
     const allTtsAttempts: Array<{
       model: string;
@@ -4025,17 +4021,17 @@ async function startServer() {
       {
         model: TTS_MODEL,
         voiceName: primaryVoice,
-        timeoutMs: 3200,
+        timeoutMs: 8000,
+      },
+      {
+        model: "gemini-3.8-flash-tts",
+        voiceName: secondaryVoice,
+        timeoutMs: 8000,
       },
       {
         model: "gemini-2.5-flash-preview-tts",
         voiceName: primaryVoice,
-        timeoutMs: 3200,
-      },
-      {
-        model: "gemini-3.8-flash-tts",
-        voiceName: primaryVoice,
-        timeoutMs: 3200,
+        timeoutMs: 8000,
       },
     ];
 
@@ -4073,7 +4069,7 @@ async function startServer() {
 
       for (const attempt of availableAttempts) {
         if (clientClosed || res.writableEnded) return;
-        if (Date.now() - reqStartedAt > 9500) break;
+        if (Date.now() - reqStartedAt > 24000) break;
         if (isTtsModelInCooldown(attempt.model)) continue;
 
         const callTtsOnce = () =>
@@ -4106,11 +4102,14 @@ async function startServer() {
           } catch (firstErr: unknown) {
             const firstMsg =
               firstErr instanceof Error ? firstErr.message : String(firstErr ?? "");
+            const firstLower = firstMsg.toLowerCase();
             if (
               !clientClosed &&
+              !firstLower.includes("timed out after") &&
               (firstMsg.includes("429") ||
-                firstMsg.toLowerCase().includes("network") ||
-                firstMsg.toLowerCase().includes("timed out"))
+                firstMsg.includes("503") ||
+                firstLower.includes("network") ||
+                firstLower.includes("unavailable"))
             ) {
               console.warn(
                 `[/api/audio/speak] Transient error on ${attempt.model}, retrying after 1.5s:`,

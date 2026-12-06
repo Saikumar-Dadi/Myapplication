@@ -4,12 +4,46 @@ import {
   writeSharedCacheToSupabase,
 } from '../lib/supabase';
 import { getCached, setCached } from './cache';
-import {
-  getErrorMessage,
-  isTransientRateOrNetworkError,
-  resolveGeminiApiKey,
-  runClientGeminiFallback,
-} from './clientGeminiFallback';
+
+function getErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message || err.name;
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.error === 'string') return rec.error;
+    if (typeof rec.message === 'string') return rec.message;
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
+  return String(err ?? 'Unknown error');
+}
+
+function isTransientRateOrNetworkError(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = getErrorMessage(err).toLowerCase();
+  return (
+    status === 429 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('rate limit') ||
+    msg.includes('quota') ||
+    msg.includes('network') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('fetch failed') ||
+    msg.includes('timed out') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504') ||
+    msg.includes('unavailable') ||
+    msg.includes('overloaded')
+  );
+}
 
 export const PROD_CACHE_VERSION = 'v16_prod_trilingual';
 export const LEARN_CACHE_VERSION = 'v25_full_textbook_mastery';
@@ -84,9 +118,7 @@ export interface ReliableClientAIOptions<T> {
  *  2. Deduplicates rapid simultaneous clicks on identical cache keys.
  *  3. Queues concurrent AI calls (max 2 active) to eliminate 429 rate-limit collisions.
  *  4. Calls backend `/api/*` (with automatic 1.5s retry once on transient rate-limit/network/gateway errors).
- *  5. If backend `/api/*` is absent (static Cloudflare Pages deploy) or missing server key while a client key is configured,
- *     automatically executes `@google/genai` (`gemini-2.5-flash`) directly with 1.5s retry.
- *  6. Logs `error.message` and propagates `errorMessage` cleanly so callers can display the underlying reason.
+ *  5. Logs `error.message` and propagates `errorMessage` cleanly so callers can display the underlying reason.
  */
 export async function generateReliableAI<T>(
   opts: ReliableClientAIOptions<T>
@@ -264,40 +296,6 @@ export async function generateReliableAI<T>(
           `HTTP ${fetchOutcome.res.status} (${fetchOutcome.res.statusText || 'Backend unavailable'})`;
       } else if (fetchNetworkError) {
         capturedErrorMessage = getErrorMessage(fetchNetworkError);
-      }
-
-      // If no backend server handled `/api/*` (e.g. Cloudflare Pages static hosting returning 404/405/HTML)
-      // OR backend lacks a server key while client key is configured, execute direct `@google/genai` (`gemini-2.5-flash`).
-      const clientApiKey = resolveGeminiApiKey();
-      const isStaticHostOrNoBackend =
-        !fetchOutcome ||
-        fetchOutcome.parsed === null ||
-        fetchOutcome.res.status === 404 ||
-        fetchOutcome.res.status === 405 ||
-        capturedErrorMessage.toLowerCase().includes('gemini_api_key is missing') ||
-        capturedErrorMessage.toLowerCase().includes('gemini_api_key is not configured');
-
-      if (isStaticHostOrNoBackend && clientApiKey && !signal?.aborted) {
-        try {
-          const directRaw = await runClientGeminiFallback(endpoint, body, signal);
-          const validDirect = validatePayload(directRaw);
-          if (validDirect !== null) {
-            const ts = persistValidResult(validDirect);
-            return { data: validDirect, timestamp: ts, source: 'live' };
-          }
-          capturedErrorMessage = `Direct Gemini response for ${endpoint} did not match expected schema.`;
-        } catch (directErr: unknown) {
-          if (directErr instanceof Error && directErr.name === 'AbortError') {
-            throw directErr;
-          }
-          capturedErrorMessage = getErrorMessage(directErr);
-          console.error(
-            `[geminiService] Direct Gemini fallback failed for ${endpoint}:`,
-            capturedErrorMessage
-          );
-        }
-      } else if (isStaticHostOrNoBackend && !clientApiKey) {
-        capturedErrorMessage = `API endpoint ${endpoint} is unavailable on this host (${capturedErrorMessage || 'no backend'}) and VITE_GEMINI_API_KEY / GEMINI_API_KEY is not configured.`;
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {

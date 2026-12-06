@@ -33,6 +33,7 @@ import {
   DAILY_CA_CACHE_VERSION,
   PROD_CACHE_VERSION,
 } from '../utils/geminiService';
+import { AudioNoticeBanner } from './AudioNoticeBanner';
 import { AudioWaveform } from './AudioWaveform';
 
 interface DashboardHomeProps {
@@ -100,6 +101,9 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
     audioStatus,
     currentSegmentIndex,
     speechSupported,
+    audioNotice,
+    clearAudioNotice,
+    regenerateAudio,
     togglePlayPause,
     stop,
   } = useAudioNarrator(language);
@@ -483,6 +487,16 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
             )}
           </div>
         </div>
+        {audioNotice && !isHardLocked && (
+          <div className="px-4 pb-3">
+            <AudioNoticeBanner
+              notice={audioNotice}
+              onRetry={() => regenerateAudio(dailyNewsSegments)}
+              onDismiss={clearAudioNotice}
+              dark
+            />
+          </div>
+        )}
       </section>
 
       {/* Prominent Full-Length Exam Test Series Quick-Launch Card */}
