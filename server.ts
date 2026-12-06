@@ -6,16 +6,13 @@ import fs from "fs";
 import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
-import { GoogleGenAI, Type } from "@google/genai";
+import { Type } from "@google/genai";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import {
   extractJsonArraySafe,
   extractJsonObjectSafe,
   generateGroundedDailyNews,
   generateReliableAI,
-  resolveGeminiApiKey,
-  sleep,
-  withTimeout,
 } from "./server/geminiService.ts";
 import { fetchLiveNewsRssGroundings } from "./server/liveNewsGrounder.ts";
 
@@ -23,7 +20,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const TTS_MODEL = "gemini-3.8-flash-lite-tts";
 const FRIENDLY_BUSY_MESSAGE =
   "Loaded built-in exam content cleanly.";
 
@@ -301,7 +297,6 @@ const studyPlanCache = new Map<string, CacheEntry<unknown>>();
 const currentAffairsCache = new Map<string, CacheEntry<unknown>>();
 const learnNotesCache = new Map<string, CacheEntry<unknown>>();
 const testSeriesCache = new Map<string, CacheEntry<unknown>>();
-const ttsAudioCache = new Map<string, CacheEntry<{ audioBase64: string; mimeType: string; cleanedScript: string }>>();
 const CACHE_TTL_MS = 30 * 60 * 1000;
 
 function getErrorStatusAndMessage(err: unknown): {
@@ -3834,94 +3829,22 @@ async function startServer() {
     }
   });
 
-  const wrapPcmAsWavBase64 = (
-    rawBase64: string,
-    mimeType?: string
-  ): { audioBase64: string; mimeType: string } => {
-    const buf = Buffer.from(rawBase64, "base64");
-    // Already a valid WAV container ("RIFF")
-    if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF") {
-      return { audioBase64: rawBase64, mimeType: "audio/wav" };
-    }
-    // Otherwise wrap raw 16-bit mono PCM (L16) with a 44-byte WAV header
-    const rateMatch = mimeType?.match(/rate=(\d+)/i);
-    const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
-    const numChannels = 1;
-    const bitsPerSample = 16;
-    const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
-    const blockAlign = (numChannels * bitsPerSample) / 8;
-    const evenDataSize = buf.length - (buf.length % 2);
-    const pcmBuf = evenDataSize === buf.length ? buf : buf.subarray(0, evenDataSize);
+  // 6. Zero-Quota Trilingual MP3 TTS Fallback Proxy (te, hi, en)
+  const mp3TtsCache = new Map<string, { buf: Buffer; expiresAt: number }>();
 
-    const header = Buffer.alloc(44);
-    header.write("RIFF", 0);
-    header.writeUInt32LE(36 + evenDataSize, 4);
-    header.write("WAVE", 8);
-    header.write("fmt ", 12);
-    header.writeUInt32LE(16, 16); // PCM chunk size
-    header.writeUInt16LE(1, 20); // AudioFormat = PCM
-    header.writeUInt16LE(numChannels, 22);
-    header.writeUInt32LE(sampleRate, 24);
-    header.writeUInt32LE(byteRate, 28);
-    header.writeUInt16LE(blockAlign, 32);
-    header.writeUInt16LE(bitsPerSample, 34);
-    header.write("data", 36);
-    header.writeUInt32LE(evenDataSize, 40);
+  const handleTtsMp3Proxy = async (req: Request, res: Response) => {
+    const q = typeof req.query?.q === "string" ? req.query.q.trim().slice(0, 170) : "";
+    const rawTl = typeof req.query?.tl === "string" ? req.query.tl.trim().toLowerCase() : "te";
+    const tl: "te" | "hi" | "en" =
+      rawTl === "hi" ? "hi" : rawTl === "en" ? "en" : "te";
 
-    return {
-      audioBase64: Buffer.concat([header, pcmBuf]).toString("base64"),
-      mimeType: "audio/wav",
-    };
-  };
-
-  const ttsModelCooldownUntil = new Map<string, number>();
-
-  const isTtsModelInCooldown = (model: string): boolean => {
-    const until = ttsModelCooldownUntil.get(model) ?? 0;
-    if (until <= Date.now()) {
-      ttsModelCooldownUntil.delete(model);
-      return false;
-    }
-    return true;
-  };
-
-  const markTtsModelCooldown = (model: string, err: unknown): boolean => {
-    const msg = err instanceof Error ? err.message : String(err || "");
-    const status = (err as { status?: number })?.status;
-    const isNotFound =
-      status === 404 ||
-      msg.includes("404") ||
-      msg.includes("NOT_FOUND") ||
-      msg.includes("is not found for API version");
-    if (isNotFound) {
-      ttsModelCooldownUntil.set(model, Date.now() + 60 * 60 * 1000);
-      return false;
-    }
-    const isQuota =
-      status === 429 ||
-      msg.includes("429") ||
-      msg.includes("RESOURCE_EXHAUSTED");
-    if (!isQuota) return false;
-    const isDaily =
-      msg.includes("PerDay") ||
-      msg.includes("GenerateRequestsPerDay") ||
-      msg.includes("per day limit");
-    const durationMs = isDaily ? 15 * 60 * 1000 : 60 * 1000;
-    ttsModelCooldownUntil.set(model, Date.now() + durationMs);
-    return true;
-  };
-
-  // 6a. Telugu MP3 TTS Fallback Proxy (used only if direct browser HTML5 Audio MP3 URLs fail)
-  const teluguMp3Cache = new Map<string, { buf: Buffer; expiresAt: number }>();
-
-  app.get("/api/audio/te-mp3", async (req: Request, res: Response) => {
-    const q = typeof req.query?.q === "string" ? req.query.q.trim().slice(0, 200) : "";
     if (!q) {
       res.status(400).end();
       return;
     }
 
-    const cached = teluguMp3Cache.get(q);
+    const cacheKey = `${tl}::${q}`;
+    const cached = mp3TtsCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       res.setHeader("Content-Type", "audio/mpeg");
       res.setHeader("Cache-Control", "public, max-age=86400");
@@ -3930,14 +3853,15 @@ async function startServer() {
     }
 
     const urls = [
-      `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=te&q=${encodeURIComponent(q)}`,
-      `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=te&q=${encodeURIComponent(q)}`,
+      `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${encodeURIComponent(q)}`,
+      `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${encodeURIComponent(q)}`,
+      `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${encodeURIComponent(q)}`,
     ];
 
     for (const targetUrl of urls) {
       try {
         const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), 5000);
+        const tid = setTimeout(() => ctrl.abort(), 6000);
         const upstream = await fetch(targetUrl, {
           headers: {
             "User-Agent":
@@ -3952,11 +3876,14 @@ async function startServer() {
           const arrBuf = await upstream.arrayBuffer();
           const buf = Buffer.from(arrBuf);
           if (buf.length > 100) {
-            if (teluguMp3Cache.size >= 150) {
-              const oldest = teluguMp3Cache.keys().next().value;
-              if (oldest) teluguMp3Cache.delete(oldest);
+            if (mp3TtsCache.size >= 250) {
+              const oldest = mp3TtsCache.keys().next().value;
+              if (oldest) mp3TtsCache.delete(oldest);
             }
-            teluguMp3Cache.set(q, { buf, expiresAt: Date.now() + 24 * 60 * 60 * 1000 });
+            mp3TtsCache.set(cacheKey, {
+              buf,
+              expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+            });
             res.setHeader("Content-Type", "audio/mpeg");
             res.setHeader("Cache-Control", "public, max-age=86400");
             res.send(buf);
@@ -3969,26 +3896,16 @@ async function startServer() {
     }
 
     res.status(502).end();
-  });
+  };
 
-  // 6b. Natural English / Hindi Native Audio Synthesis (Telugu uses direct MP3 Audio streams)
+  app.get("/api/audio/tts", handleTtsMp3Proxy);
+  app.get("/api/audio/te-mp3", handleTtsMp3Proxy);
+
   app.post("/api/audio/speak", async (req: Request, res: Response) => {
-    const reqStartedAt = Date.now();
-    let clientClosed = false;
-    res.on("close", () => {
-      if (!res.writableEnded) {
-        clientClosed = true;
-      }
-    });
-
     const rawText = typeof req.body?.text === "string" ? req.body.text : "";
-    const language: "te_en" | "hi" | "en" =
-      req.body?.language === "te_en" || req.body?.language === "te"
-        ? "te_en"
-        : req.body?.language === "hi"
-        ? "hi"
-        : "en";
-
+    const rawLang = typeof req.body?.language === "string" ? req.body.language : "en";
+    const tl: "te" | "hi" | "en" =
+      rawLang === "te_en" || rawLang === "te" ? "te" : rawLang === "hi" ? "hi" : "en";
     const spokenScript = rawText
       .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
       .replace(/https?:\/\/\S+/gi, "")
@@ -3996,190 +3913,17 @@ async function startServer() {
       .replace(/[_`~#|]/g, " ")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, 1200);
+      .slice(0, 170);
 
     if (!spokenScript) {
       res.status(400).json({ error: "Text is required for audio narration." });
       return;
     }
 
-    const ttsCacheKey = `${language}::${spokenScript}`;
-    const cachedTts = ttsAudioCache.get(ttsCacheKey);
-    if (cachedTts && cachedTts.expiresAt > Date.now()) {
-      res.json(cachedTts.data);
-      return;
-    }
-
-    const primaryVoice = "Aoede";
-    const secondaryVoice = language === "hi" ? "Zephyr" : "Kore";
-
-    const allTtsAttempts: Array<{
-      model: string;
-      voiceName: string;
-      timeoutMs: number;
-    }> = [
-      {
-        model: TTS_MODEL,
-        voiceName: primaryVoice,
-        timeoutMs: 8000,
-      },
-      {
-        model: "gemini-3.8-flash-tts",
-        voiceName: secondaryVoice,
-        timeoutMs: 8000,
-      },
-      {
-        model: "gemini-2.5-flash-preview-tts",
-        voiceName: primaryVoice,
-        timeoutMs: 8000,
-      },
-    ];
-
-    const availableAttempts = allTtsAttempts.filter(
-      (a) => !isTtsModelInCooldown(a.model)
-    );
-    const resolvedGeminiKey = resolveGeminiApiKey();
-
-    if (availableAttempts.length === 0 || !resolvedGeminiKey) {
-      const missingKeyMsg = !resolvedGeminiKey
-        ? "GEMINI_API_KEY is missing."
-        : "All Gemini TTS models reached temporary quota cooldown.";
-      const maxRemainingCooldown = Math.max(
-        0,
-        ...allTtsAttempts.map((a) => (ttsModelCooldownUntil.get(a.model) ?? 0) - Date.now())
-      );
-      res.json({
-        fallback: true,
-        quotaExhausted: availableAttempts.length === 0,
-        cooldownMs: availableAttempts.length === 0 ? maxRemainingCooldown : 0,
-        cleanedScript: spokenScript,
-        errorDetails: missingKeyMsg,
-      });
-      return;
-    }
-
-    let hitQuota429 = false;
-    const attemptErrors: string[] = [];
-    try {
-      const aiV1Beta = new GoogleGenAI({
-        apiKey: resolvedGeminiKey,
-        apiVersion: "v1beta",
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-      });
-
-      for (const attempt of availableAttempts) {
-        if (clientClosed || res.writableEnded) return;
-        if (Date.now() - reqStartedAt > 24000) break;
-        if (isTtsModelInCooldown(attempt.model)) continue;
-
-        const callTtsOnce = () =>
-          withTimeout(
-            aiV1Beta.models.generateContent({
-              model: attempt.model,
-              contents: [
-                {
-                  role: "user",
-                  parts: [{ text: spokenScript }],
-                },
-              ],
-              config: {
-                responseModalities: ["AUDIO"],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName: attempt.voiceName },
-                  },
-                },
-              },
-            }),
-            attempt.timeoutMs,
-            `TTS (${attempt.model})`
-          );
-
-        try {
-          let response;
-          try {
-            response = await callTtsOnce();
-          } catch (firstErr: unknown) {
-            const firstMsg =
-              firstErr instanceof Error ? firstErr.message : String(firstErr ?? "");
-            const firstLower = firstMsg.toLowerCase();
-            if (
-              !clientClosed &&
-              !firstLower.includes("timed out after") &&
-              (firstMsg.includes("429") ||
-                firstMsg.includes("503") ||
-                firstLower.includes("network") ||
-                firstLower.includes("unavailable"))
-            ) {
-              console.warn(
-                `[/api/audio/speak] Transient error on ${attempt.model}, retrying after 1.5s:`,
-                firstMsg
-              );
-              await sleep(1500);
-              response = await callTtsOnce();
-            } else {
-              throw firstErr;
-            }
-          }
-
-          const audioPart = response.candidates?.[0]?.content?.parts?.find(
-            (p) => p.inlineData?.data
-          );
-          const rawBase64 = audioPart?.inlineData?.data;
-          const rawMime = audioPart?.inlineData?.mimeType;
-
-          if (rawBase64) {
-            const wavPayload = wrapPcmAsWavBase64(rawBase64, rawMime);
-            const resultPayload = {
-              audioBase64: wavPayload.audioBase64,
-              mimeType: wavPayload.mimeType,
-              cleanedScript: spokenScript,
-            };
-            if (ttsAudioCache.size >= 80) {
-              const oldestKey = ttsAudioCache.keys().next().value;
-              if (oldestKey) ttsAudioCache.delete(oldestKey);
-            }
-            ttsAudioCache.set(ttsCacheKey, {
-              data: resultPayload,
-              expiresAt: Date.now() + CACHE_TTL_MS,
-            });
-            if (!res.writableEnded) {
-              res.json(resultPayload);
-            }
-            return;
-          }
-          attemptErrors.push(`${attempt.model} (${attempt.voiceName}): empty audio part returned`);
-        } catch (tierErr: unknown) {
-          const errMsg = tierErr instanceof Error ? tierErr.message : String(tierErr || "Unknown TTS error");
-          attemptErrors.push(`${attempt.model} (${attempt.voiceName}): ${errMsg}`);
-          if (markTtsModelCooldown(attempt.model, tierErr)) {
-            hitQuota429 = true;
-          }
-        }
-      }
-
-      if (!res.writableEnded) {
-        const allCooled = allTtsAttempts.every((a) => isTtsModelInCooldown(a.model));
-        res.json({
-          fallback: true,
-          quotaExhausted: allCooled || hitQuota429,
-          cooldownMs: allCooled ? 15 * 60 * 1000 : hitQuota429 ? 60 * 1000 : 0,
-          cleanedScript: spokenScript,
-          ...(attemptErrors.length > 0 ? { errorDetails: attemptErrors.join(" | ") } : {}),
-        });
-      }
-    } catch (outerErr: unknown) {
-      const outerMsg = outerErr instanceof Error ? outerErr.message : String(outerErr || "Unknown outer TTS error");
-      if (!res.writableEnded) {
-        res.json({
-          fallback: true,
-          quotaExhausted: hitQuota429,
-          cooldownMs: hitQuota429 ? 60 * 1000 : 0,
-          cleanedScript: spokenScript,
-          errorDetails: outerMsg,
-        });
-      }
-    }
+    res.json({
+      streamUrl: `/api/audio/tts?tl=${tl}&q=${encodeURIComponent(spokenScript)}`,
+      cleanedScript: spokenScript,
+    });
   });
 
   // 7. Video Lecture AI Notes Generator (`_v16_prod_trilingual` / `_v17_pure_telugu`)

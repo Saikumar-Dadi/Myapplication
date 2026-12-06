@@ -9,15 +9,16 @@ export interface NarrationSegment {
 export type AudioStatus = 'idle' | 'loading' | 'playing' | 'paused';
 
 // ============================================================================
-// 1. PURE TELUGU SCRIPT CLEANER & PHRASE SPLITTER (speakTeluguFresh)
+// 1. PURE TELUGU SCRIPT CLEANER & PHRASE SPLITTER
 // ============================================================================
 
 const TELUGU_PERCENT_READABLE = 'శాతం';
+const MAX_STREAM_CHUNK_CHARS = 170;
 
 /**
  * Strips URLs, parenthetical English translations `( ... )` (even nested),
  * bracketed glosses `[ ... ]`, markdown symbols (`#`, `*`, `•`, etc.),
- * and all stray English letters `[a-zA-Z]` so `te-IN` reads 100% pure Telugu script.
+ * and stray English letters `[a-zA-Z]` so `te` reads 100% pure Telugu script.
  */
 export function cleanTeluguSpeechText(rawText: string): string {
   let out = rawText
@@ -29,7 +30,6 @@ export function cleanTeluguSpeechText(rawText: string): string {
     .replace(/\s*->\s*/g, ', ')
     .replace(/\s*=>\s*/g, ', ');
 
-  // Remove parenthetical English / Latin translations (including nested parens)
   while (/\s*\([^()]*[A-Za-z][^()]*\)/.test(out)) {
     out = out.replace(/\s*\([^()]*[A-Za-z][^()]*\)/g, '');
   }
@@ -59,7 +59,10 @@ export function normalizeTeluguForNarration(rawText: string): string {
   return cleanTeluguSpeechText(rawText);
 }
 
-export function splitTeluguPhrases(rawText: string, maxChunkChars = 180): string[] {
+export function splitTeluguPhrases(
+  rawText: string,
+  maxChunkChars = MAX_STREAM_CHUNK_CHARS
+): string[] {
   const lines = rawText
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1')
     .replace(/https?:\/\/\S+/gi, '')
@@ -126,7 +129,7 @@ export function splitTeluguPhrases(rawText: string, maxChunkChars = 180): string
 }
 
 // ============================================================================
-// 2. SHARED BROADCAST SCRIPT CLEANER & CHUNKING (ENGLISH / HINDI)
+// 2. SHARED BROADCAST SCRIPT CLEANER & <=170 CHAR SENTENCE CHUNKING
 // ============================================================================
 
 export function prepareBroadcastScript(
@@ -148,10 +151,16 @@ export function prepareBroadcastScript(
     .replace(/\s+/g, ' ')
     .trim();
 
-  return baseCleaned.replace(/(\d+)%/g, '$1 percent').replace(/\s+/g, ' ').trim();
+  return baseCleaned
+    .replace(/(\d+)%/g, '$1 percent')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-export function splitIntoNaturalSentences(text: string, maxLen = 150): string[] {
+export function splitIntoNaturalSentences(
+  text: string,
+  maxLen = MAX_STREAM_CHUNK_CHARS
+): string[] {
   const normalized = text.replace(/\s+/g, ' ').trim();
   if (!normalized) return [];
 
@@ -224,10 +233,10 @@ export function splitIntoNaturalSentences(text: string, maxLen = 150): string[] 
   return chunks;
 }
 
-function splitForNativeAudioChunks(
+function splitForSpeechChunks(
   segments: NarrationSegment[],
   language: NoteLanguage,
-  maxChunkChars = 420
+  maxChunkChars = MAX_STREAM_CHUNK_CHARS
 ): Array<{ parentSegmentIdx: number; text: string }> {
   const result: Array<{ parentSegmentIdx: number; text: string }> = [];
 
@@ -251,24 +260,42 @@ function splitForNativeAudioChunks(
       return;
     }
 
-    const sentences = splitIntoNaturalSentences(cleaned, 150);
-    let buffer = '';
+    const sentences = splitIntoNaturalSentences(cleaned, maxChunkChars);
     for (const sentence of sentences) {
-      if (!buffer) {
-        buffer = sentence;
-      } else if (buffer.length + sentence.length + 1 <= maxChunkChars) {
-        buffer = `${buffer} ${sentence}`;
-      } else {
-        result.push({ parentSegmentIdx: segIdx, text: buffer });
-        buffer = sentence;
+      if (sentence) {
+        result.push({ parentSegmentIdx: segIdx, text: sentence });
       }
-    }
-    if (buffer) {
-      result.push({ parentSegmentIdx: segIdx, text: buffer });
     }
   });
 
   return result;
+}
+
+// ============================================================================
+// 3. NATIVE DEVICE VOICE DETECTION & UNLIMITED MP3 STREAM URLS
+// ============================================================================
+
+function getLangCode(lang: NoteLanguage): 'te' | 'hi' | 'en' {
+  if (lang === 'te_en') return 'te';
+  if (lang === 'hi') return 'hi';
+  return 'en';
+}
+
+export function getTtsStreamUrls(
+  chunkText: string,
+  lang: NoteLanguage
+): string[] {
+  const tl = getLangCode(lang);
+  const q = encodeURIComponent(chunkText.slice(0, MAX_STREAM_CHUNK_CHARS));
+  return [
+    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${q}`,
+    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${q}`,
+    `/api/audio/tts?tl=${tl}&q=${q}`,
+  ];
+}
+
+export function getTeluguMp3Urls(chunkText: string): string[] {
+  return getTtsStreamUrls(chunkText, 'te_en');
 }
 
 function getSpeechVoicesSync(): SpeechSynthesisVoice[] {
@@ -300,7 +327,9 @@ function loadSpeechVoicesFast(): Promise<SpeechSynthesisVoice[]> {
   });
 }
 
-function findTeluguVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+function findTeluguVoice(
+  voices: SpeechSynthesisVoice[]
+): SpeechSynthesisVoice | null {
   const googleTe = voices.find(
     (v) =>
       (v.lang.toLowerCase().startsWith('te') ||
@@ -312,13 +341,16 @@ function findTeluguVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice |
   return (
     voices.find(
       (v) =>
+        v.lang.toLowerCase() === 'te-in' ||
         v.lang.toLowerCase().startsWith('te') ||
         v.name.toLowerCase().includes('telugu')
     ) || null
   );
 }
 
-function findHindiVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+function findHindiVoice(
+  voices: SpeechSynthesisVoice[]
+): SpeechSynthesisVoice | null {
   const googleHi = voices.find(
     (v) =>
       (v.lang.toLowerCase().startsWith('hi') ||
@@ -330,13 +362,14 @@ function findHindiVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | 
   return (
     voices.find(
       (v) =>
+        v.lang.toLowerCase() === 'hi-in' ||
         v.lang.toLowerCase().startsWith('hi') ||
         v.name.toLowerCase().includes('hindi')
     ) || null
   );
 }
 
-function findIndianEnglishVoice(
+function findEnglishVoice(
   voices: SpeechSynthesisVoice[]
 ): SpeechSynthesisVoice | null {
   const googleIn = voices.find(
@@ -349,63 +382,33 @@ function findIndianEnglishVoice(
   const anyIn = voices.find((v) => v.lang.toLowerCase().startsWith('en-in'));
   if (anyIn) return anyIn;
 
-  const naturalEn = voices.find(
-    (v) =>
-      v.lang.toLowerCase().startsWith('en') &&
-      (v.name.toLowerCase().includes('google') ||
-        v.name.toLowerCase().includes('natural'))
-  );
-  if (naturalEn) return naturalEn;
+  const usOrGb = voices.find((v) => {
+    const l = v.lang.toLowerCase();
+    return l === 'en-us' || l === 'en-gb';
+  });
+  if (usOrGb) return usOrGb;
 
   return voices.find((v) => v.lang.toLowerCase().startsWith('en')) || null;
 }
 
-function findVoiceForLanguage(
+function findGenuineVoice(
   voices: SpeechSynthesisVoice[],
   lang: NoteLanguage
 ): SpeechSynthesisVoice | null {
+  if (voices.length === 0) return null;
   if (lang === 'te_en') return findTeluguVoice(voices);
   if (lang === 'hi') return findHindiVoice(voices);
-  return findIndianEnglishVoice(voices);
-}
-
-function getUnavailableVoiceMessage(lang: NoteLanguage): string {
-  if (lang === 'te_en') {
-    return 'Telugu voice unavailable on this device browser—try regenerating audio or switching language.';
-  }
-  if (lang === 'hi') {
-    return 'Hindi voice unavailable on this device browser—try regenerating audio or switching language.';
-  }
-  return 'Voice playback unavailable on this device browser—try regenerating audio or switching language.';
+  return findEnglishVoice(voices);
 }
 
 // ============================================================================
-// 3. DIRECT TELUGU MP3 TTS STREAM URLS (LEGACY EXPORT)
+// 4. SYNCHRONOUS iOS SAFARI AUDIO UNLOCK
 // ============================================================================
 
-export function getTeluguMp3Urls(chunkText: string): string[] {
-  const q = encodeURIComponent(chunkText.slice(0, 180));
-  return [
-    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=te&q=${q}`,
-    `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=te&q=${q}`,
-    `/api/audio/te-mp3?q=${q}`,
-  ];
-}
-
-// ============================================================================
-// 4. GLOBAL AUDIO UNLOCK & WAV/PCM DECODERS (ALL LANGUAGES GEMINI TTS)
-// ============================================================================
-
-const GEMINI_AUDIO_TIMEOUT_MS = 20000;
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 let globalAudioCtx: AudioContext | null = null;
-let globalSpeechPrimed = false;
-let globalSilentAudioPrimed = false;
 let globalUnlockedAudioEl: HTMLAudioElement | null = null;
-let serverTtsCooldownUntil = 0;
-const resolvedWavAudioCache = new Map<
-  string,
-  { audioBase64: string; mimeType: string }
->();
 
 function getGlobalAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -421,14 +424,15 @@ function getGlobalAudioContext(): AudioContext | null {
 }
 
 /**
- * Must be called SYNCHRONOUSLY inside user tap/click BEFORE any await!
- * Unlocks Web AudioContext, primes speechSynthesis, and unlocks a persistent HTMLAudioElement.
+ * Must run SYNCHRONOUSLY inside the Play/Resume click handler BEFORE any await!
+ * Resumes shared AudioContext and unlocks the persistent HTML5 <audio> element
+ * with a silent buffer/WAV so iOS Safari allows all subsequent async chunk plays.
  */
-function unlockAudioSynchronously(primeSpeech: boolean): AudioContext | null {
+export function unlockAudioSynchronously(primeHtmlAudio = true): void {
   const ctx = getGlobalAudioContext();
   if (ctx) {
     try {
-      if (ctx.state === 'suspended') {
+      if (ctx.state !== 'running') {
         void ctx.resume().catch(() => {});
       }
       const silentBuffer = ctx.createBuffer(1, 1, 22050);
@@ -437,199 +441,28 @@ function unlockAudioSynchronously(primeSpeech: boolean): AudioContext | null {
       silentSrc.connect(ctx.destination);
       silentSrc.start(0);
     } catch {
-      // Ignore Web Audio unlock error
+      // Ignore AudioContext unlock error
     }
   }
 
-  if (typeof window !== 'undefined' && (!globalUnlockedAudioEl || !globalSilentAudioPrimed)) {
+  if (typeof window !== 'undefined' && primeHtmlAudio) {
     try {
-      globalSilentAudioPrimed = true;
-      const silentWavUrl =
-        'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
       const el = globalUnlockedAudioEl ?? new Audio();
       el.setAttribute('playsinline', 'true');
-      el.volume = 0.001;
-      el.src = silentWavUrl;
+      el.preload = 'auto';
+      el.volume = 1;
+      el.muted = false;
+      el.src = SILENT_WAV_DATA_URI;
       globalUnlockedAudioEl = el;
       void el.play().catch(() => {});
     } catch {
-      // Ignore
+      // Ignore HTMLAudioElement unlock error
     }
-  }
-
-  if (
-    primeSpeech &&
-    typeof window !== 'undefined' &&
-    'speechSynthesis' in window
-  ) {
-    try {
-      window.speechSynthesis.getVoices();
-      if (!globalSpeechPrimed && !window.speechSynthesis.speaking) {
-        const primer = new SpeechSynthesisUtterance(' ');
-        primer.volume = 0;
-        primer.rate = 10;
-        window.speechSynthesis.speak(primer);
-        globalSpeechPrimed = true;
-      }
-    } catch {
-      // Ignore speech primer error
-    }
-  }
-
-  return ctx;
-}
-
-function base64ToUint8Array(base64: string): Uint8Array {
-  const binary = window.atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-function parseSampleRateFromMime(mimeType?: string): number {
-  const match = mimeType?.match(/rate=(\d+)/i);
-  const parsed = match ? Number(match[1]) : 24000;
-  return Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000
-    ? parsed
-    : 24000;
-}
-
-function isWavContainer(bytes: Uint8Array): boolean {
-  return (
-    bytes.length >= 44 &&
-    bytes[0] === 0x52 && // R
-    bytes[1] === 0x49 && // I
-    bytes[2] === 0x46 && // F
-    bytes[3] === 0x46 && // F
-    bytes[8] === 0x57 && // W
-    bytes[9] === 0x41 && // A
-    bytes[10] === 0x56 && // V
-    bytes[11] === 0x45 // E
-  );
-}
-
-function writeAscii(view: DataView, offset: number, str: string): void {
-  for (let i = 0; i < str.length; i++) {
-    view.setUint8(offset + i, str.charCodeAt(i));
-  }
-}
-
-function ensureWavBytes(
-  rawBytes: Uint8Array,
-  mimeType?: string
-): { wavBytes: Uint8Array; sampleRate: number } {
-  if (isWavContainer(rawBytes)) {
-    const view = new DataView(
-      rawBytes.buffer,
-      rawBytes.byteOffset,
-      rawBytes.byteLength
-    );
-    const wavSampleRate = view.getUint32(24, true) || 24000;
-    return { wavBytes: rawBytes, sampleRate: wavSampleRate };
-  }
-
-  const sampleRate = parseSampleRateFromMime(mimeType);
-  const numChannels = 1;
-  const bitsPerSample = 16;
-  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
-  const blockAlign = (numChannels * bitsPerSample) / 8;
-  const evenByteLen = rawBytes.byteLength - (rawBytes.byteLength % 2);
-  const pcmSlice =
-    evenByteLen === rawBytes.byteLength
-      ? rawBytes
-      : rawBytes.subarray(0, evenByteLen);
-  const dataSize = pcmSlice.byteLength;
-
-  const wavBytes = new Uint8Array(44 + dataSize);
-  const view = new DataView(wavBytes.buffer);
-  writeAscii(view, 0, 'RIFF');
-  view.setUint32(4, 36 + dataSize, true);
-  writeAscii(view, 8, 'WAVE');
-  writeAscii(view, 12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, byteRate, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bitsPerSample, true);
-  writeAscii(view, 36, 'data');
-  view.setUint32(40, dataSize, true);
-  wavBytes.set(pcmSlice, 44);
-
-  return { wavBytes, sampleRate };
-}
-
-async function decodeAudioWithPcmFallback(
-  ctx: AudioContext,
-  rawBytes: Uint8Array,
-  mimeType?: string
-): Promise<{ buffer: AudioBuffer; wavBytes: Uint8Array }> {
-  const { wavBytes, sampleRate } = ensureWavBytes(rawBytes, mimeType);
-
-  try {
-    const copy = new Uint8Array(wavBytes.byteLength);
-    copy.set(wavBytes);
-    const decoded = await ctx.decodeAudioData(copy.buffer);
-    return { buffer: decoded, wavBytes };
-  } catch {
-    let pcmOffset = 0;
-    let pcmLen = rawBytes.byteLength;
-    let pcmSampleRate = sampleRate;
-
-    if (isWavContainer(wavBytes)) {
-      const view = new DataView(
-        wavBytes.buffer,
-        wavBytes.byteOffset,
-        wavBytes.byteLength
-      );
-      pcmSampleRate = view.getUint32(24, true) || sampleRate;
-      let pos = 12;
-      while (pos + 8 <= wavBytes.byteLength) {
-        const id =
-          String.fromCharCode(wavBytes[pos]) +
-          String.fromCharCode(wavBytes[pos + 1]) +
-          String.fromCharCode(wavBytes[pos + 2]) +
-          String.fromCharCode(wavBytes[pos + 3]);
-        const chunkSize = view.getUint32(pos + 4, true);
-        if (id === 'data') {
-          pcmOffset = pos + 8;
-          pcmLen = Math.min(chunkSize, wavBytes.byteLength - pcmOffset);
-          break;
-        }
-        pos += 8 + chunkSize;
-      }
-      if (pcmOffset === 0) {
-        pcmOffset = 44;
-        pcmLen = Math.max(0, wavBytes.byteLength - 44);
-      }
-    }
-
-    const sourceBytes = isWavContainer(wavBytes) ? wavBytes : rawBytes;
-    const sampleCount = Math.floor(pcmLen / 2);
-    if (sampleCount <= 0) {
-      throw new Error('Empty PCM audio payload');
-    }
-
-    const audioBuffer = ctx.createBuffer(1, sampleCount, pcmSampleRate);
-    const channelData = audioBuffer.getChannelData(0);
-    const dataView = new DataView(
-      sourceBytes.buffer,
-      sourceBytes.byteOffset + pcmOffset,
-      sampleCount * 2
-    );
-    for (let i = 0; i < sampleCount; i++) {
-      channelData[i] = dataView.getInt16(i * 2, true) / 32768;
-    }
-
-    return { buffer: audioBuffer, wavBytes };
   }
 }
 
 // ============================================================================
-// 5. HOOK: TRILINGUAL NARRATOR (GEMINI NATIVE AUDIO + ANTI-SKIP FALLBACK)
+// 5. HOOK: UNLIMITED TRILINGUAL NARRATOR (NATIVE VOICE + MP3 STREAM CHUNKS)
 // ============================================================================
 
 export function useAudioNarrator(language: NoteLanguage) {
@@ -640,42 +473,21 @@ export function useAudioNarrator(language: NoteLanguage) {
 
   const sessionRef = useRef<number>(0);
   const chunkIndexRef = useRef<number>(0);
+  const playbackModeRef = useRef<'native' | 'stream' | null>(null);
   const playbackRateRef = useRef<number>(1);
   const segmentsRef = useRef<NarrationSegment[]>([]);
   const chunksRef = useRef<Array<{ parentSegmentIdx: number; text: string }>>([]);
 
   const audioElRef = useRef<HTMLAudioElement | null>(null);
-  const preloadedTeluguAudioRef = useRef<{
-    chunkIndex: number;
-    audio: HTMLAudioElement;
-    endpointIdx: number;
-  } | null>(null);
-  const audioObjectUrlRef = useRef<string | null>(null);
-  const activeBufferRef = useRef<AudioBuffer | null>(null);
-  const bufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const bufferOffsetRef = useRef<number>(0);
-  const bufferStartedAtRef = useRef<number>(0);
-  const bufferRateAtStartRef = useRef<number>(1);
-  const bufferOnCompleteRef = useRef<(() => void) | null>(null);
-
-  const abortRef = useRef<AbortController | null>(null);
+  const preloaderAudioRef = useRef<{ url: string; audio: HTMLAudioElement } | null>(null);
   const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const speechSafetyTimerRef = useRef<number | null>(null);
-  const prefetchedAudioRef = useRef<
-    Map<
-      string,
-      Promise<{ audioBase64?: string; mimeType?: string; quotaExhausted?: boolean } | null>
-    >
-  >(new Map());
 
   playbackRateRef.current = playbackRate;
 
   const speechSupported =
     typeof window !== 'undefined' &&
-    ('Audio' in window ||
-      'AudioContext' in window ||
-      'webkitAudioContext' in window ||
-      'speechSynthesis' in window);
+    ('Audio' in window || 'speechSynthesis' in window);
 
   const clearSpeechSafetyTimer = useCallback(() => {
     if (speechSafetyTimerRef.current !== null) {
@@ -699,36 +511,20 @@ export function useAudioNarrator(language: NoteLanguage) {
   const cleanupActiveAudioNodes = useCallback(() => {
     clearSpeechSafetyTimer();
     activeUtteranceRef.current = null;
-    if (bufferSourceRef.current) {
-      try {
-        bufferSourceRef.current.onended = null;
-        bufferSourceRef.current.stop();
-        bufferSourceRef.current.disconnect();
-      } catch {
-        // Ignore already stopped source
-      }
-      bufferSourceRef.current = null;
-    }
     if (audioElRef.current) {
       audioElRef.current.onended = null;
       audioElRef.current.onerror = null;
+      audioElRef.current.onloadedmetadata = null;
       audioElRef.current.pause();
       if (audioElRef.current !== globalUnlockedAudioEl) {
         audioElRef.current.src = '';
       }
       audioElRef.current = null;
     }
-    if (preloadedTeluguAudioRef.current) {
-      const pre = preloadedTeluguAudioRef.current.audio;
-      pre.onended = null;
-      pre.onerror = null;
-      pre.pause();
+    if (preloaderAudioRef.current) {
+      const pre = preloaderAudioRef.current.audio;
       pre.src = '';
-      preloadedTeluguAudioRef.current = null;
-    }
-    if (audioObjectUrlRef.current) {
-      URL.revokeObjectURL(audioObjectUrlRef.current);
-      audioObjectUrlRef.current = null;
+      preloaderAudioRef.current = null;
     }
   }, [clearSpeechSafetyTimer]);
 
@@ -738,12 +534,8 @@ export function useAudioNarrator(language: NoteLanguage) {
 
   const stop = useCallback(() => {
     sessionRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
+    playbackModeRef.current = null;
     cleanupActiveAudioNodes();
-    activeBufferRef.current = null;
-    bufferOffsetRef.current = 0;
-    bufferOnCompleteRef.current = null;
 
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
@@ -763,335 +555,237 @@ export function useAudioNarrator(language: NoteLanguage) {
     };
   }, [stop]);
 
-  const startBufferPlayback = useCallback(
+  const preloadNextChunkStream = useCallback(
+    (nextChunkText: string | undefined) => {
+      if (!nextChunkText || typeof window === 'undefined') return;
+      const nextUrl = getTtsStreamUrls(nextChunkText, language)[0];
+      if (!nextUrl || preloaderAudioRef.current?.url === nextUrl) return;
+      try {
+        if (preloaderAudioRef.current) {
+          preloaderAudioRef.current.audio.src = '';
+        }
+        const pre = new Audio();
+        pre.preload = 'auto';
+        pre.setAttribute('playsinline', 'true');
+        pre.src = nextUrl;
+        pre.load();
+        preloaderAudioRef.current = { url: nextUrl, audio: pre };
+      } catch {
+        // Ignore preload error
+      }
+    },
+    [language]
+  );
+
+  // Step B: Unlimited Sentence-Chunked HTML5 <audio> MP3 Stream (iOS Safari & fallback)
+  const playStreamChunk = useCallback(
     (
-      ctx: AudioContext,
-      buffer: AudioBuffer,
-      offsetSec: number,
-      speed: number,
-      session: number,
-      onComplete: () => void
+      cIdx: number,
+      chunks: Array<{ parentSegmentIdx: number; text: string }>,
+      session: number
     ) => {
-      cleanupActiveAudioNodes();
-      activeBufferRef.current = buffer;
-      bufferOffsetRef.current = Math.max(0, Math.min(offsetSec, buffer.duration));
-      bufferStartedAtRef.current = ctx.currentTime;
-      bufferRateAtStartRef.current = speed;
-      bufferOnCompleteRef.current = onComplete;
-
-      const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      source.playbackRate.value = speed;
-      source.connect(ctx.destination);
-
-      source.onended = () => {
-        if (sessionRef.current !== session) return;
-        if (bufferSourceRef.current === source) {
-          bufferSourceRef.current = null;
-          activeBufferRef.current = null;
-          bufferOffsetRef.current = 0;
-          onComplete();
-        }
-      };
-
-      bufferSourceRef.current = source;
-      source.start(0, bufferOffsetRef.current);
-      setAudioStatus('playing');
-    },
-    [cleanupActiveAudioNodes]
-  );
-
-  // Gemini Native Audio TTS (Primary engine for Telugu, Hindi, and English)
-  const fetchServerAudio = useCallback(
-    async (
-      cleanedText: string,
-      lang: NoteLanguage,
-      externalSignal?: AbortSignal,
-      timeoutMs = GEMINI_AUDIO_TIMEOUT_MS
-    ): Promise<{ audioBase64?: string; mimeType?: string; quotaExhausted?: boolean } | null> => {
-      if (!cleanedText) return null;
-      const cacheKey = `${lang}::${cleanedText}`;
-      const memWavHit = resolvedWavAudioCache.get(cacheKey);
-      if (memWavHit) {
-        return memWavHit;
-      }
-
-      const cachedPromise = prefetchedAudioRef.current.get(cacheKey);
-      if (cachedPromise) {
-        return cachedPromise;
-      }
-
-      const promise = (async () => {
-        const timeoutCtrl = new AbortController();
-        const timerId = window.setTimeout(() => timeoutCtrl.abort(), timeoutMs);
-        const onExternalAbort = () => timeoutCtrl.abort();
-        if (externalSignal) {
-          if (externalSignal.aborted) {
-            timeoutCtrl.abort();
-          } else {
-            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-          }
-        }
-
-        try {
-          if (Date.now() < serverTtsCooldownUntil) {
-            prefetchedAudioRef.current.delete(cacheKey);
-            return null;
-          }
-
-          const callEndpoint = async () =>
-            fetch('/api/audio/speak', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                text: cleanedText,
-                language: lang,
-              }),
-              signal: timeoutCtrl.signal,
-            });
-
-          let res = await callEndpoint();
-          if (
-            !timeoutCtrl.signal.aborted &&
-            (res.status === 429 ||
-              res.status === 502 ||
-              res.status === 503 ||
-              res.status === 504)
-          ) {
-            await new Promise((resolve) => window.setTimeout(resolve, 1500));
-            if (!timeoutCtrl.signal.aborted) {
-              res = await callEndpoint();
-            }
-          }
-
-          const contentType = res.headers.get('content-type') || '';
-          if (!res.ok || !contentType.includes('application/json')) {
-            if (
-              res.status === 429 ||
-              res.status === 404 ||
-              res.status === 405 ||
-              !contentType.includes('application/json')
-            ) {
-              serverTtsCooldownUntil = Date.now() + 60 * 1000;
-            }
-            prefetchedAudioRef.current.delete(cacheKey);
-            return null;
-          }
-
-          const data = (await res.json()) as {
-            audioBase64?: string;
-            mimeType?: string;
-            fallback?: boolean;
-            quotaExhausted?: boolean;
-            cooldownMs?: number;
-            errorDetails?: string;
-          };
-          if (data.errorDetails) {
-            console.warn('[audioEngine] /api/audio/speak notice:', data.errorDetails);
-          }
-          if (data.audioBase64 && !data.fallback) {
-            const resolved = {
-              audioBase64: data.audioBase64,
-              mimeType: data.mimeType || 'audio/wav',
-            };
-            if (resolvedWavAudioCache.size >= 100) {
-              const oldestKey = resolvedWavAudioCache.keys().next().value;
-              if (oldestKey) resolvedWavAudioCache.delete(oldestKey);
-            }
-            resolvedWavAudioCache.set(cacheKey, resolved);
-            return resolved;
-          }
-          if (
-            data.quotaExhausted ||
-            (typeof data.cooldownMs === 'number' && data.cooldownMs > 0)
-          ) {
-            serverTtsCooldownUntil =
-              Date.now() + Math.max(60 * 1000, data.cooldownMs ?? 5 * 60 * 1000);
-          }
-          prefetchedAudioRef.current.delete(cacheKey);
-          return data.quotaExhausted ? { quotaExhausted: true } : null;
-        } catch (err: unknown) {
-          if (err instanceof Error && err.name !== 'AbortError') {
-            console.warn('[audioEngine] /api/audio/speak fallback:', err.message);
-          }
-          prefetchedAudioRef.current.delete(cacheKey);
-          return null;
-        } finally {
-          window.clearTimeout(timerId);
-          externalSignal?.removeEventListener('abort', onExternalAbort);
-        }
-      })();
-
-      prefetchedAudioRef.current.set(cacheKey, promise);
-      return promise;
-    },
-    []
-  );
-
-  // Safe Browser Speech Fallback with voice availability check + <400ms silent-skip guard
-  const speakWithBrowserFallback = useCallback(
-    async (
-      rawText: string,
-      lang: NoteLanguage,
-      speedMultiplier: number,
-      session: number,
-      onComplete: () => void
-    ) => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        setAudioNotice(getUnavailableVoiceMessage(lang));
-        setAudioStatus('paused');
-        return;
-      }
-
-      let voices = getSpeechVoicesSync();
-      if (voices.length === 0) {
-        voices = await loadSpeechVoicesFast();
-      }
       if (sessionRef.current !== session) return;
-
-      const chosenVoice = findVoiceForLanguage(voices, lang);
-
-      // Guard: on iOS Safari / Android Chrome without a native Telugu or Hindi voice,
-      // do not call speechSynthesis (which silently skips chunks in milliseconds).
-      if ((lang === 'te_en' || lang === 'hi') && !chosenVoice) {
-        setAudioNotice(getUnavailableVoiceMessage(lang));
-        setAudioStatus('paused');
-        return;
-      }
-      if (lang === 'en' && voices.length > 0 && !chosenVoice) {
-        setAudioNotice(getUnavailableVoiceMessage(lang));
-        setAudioStatus('paused');
+      if (cIdx >= chunks.length) {
+        playbackModeRef.current = null;
+        chunkIndexRef.current = 0;
+        setCurrentSegmentIndex(0);
+        setAudioStatus('idle');
         return;
       }
 
-      const cleanedBase = prepareBroadcastScript(rawText, lang);
-      const utteranceLang =
-        lang === 'te_en' ? 'te-IN' : lang === 'hi' ? 'hi-IN' : 'en-IN';
-      const sentences = splitIntoNaturalSentences(cleanedBase, 150);
+      playbackModeRef.current = 'stream';
+      chunkIndexRef.current = cIdx;
+      setCurrentSegmentIndex(chunks[cIdx].parentSegmentIdx);
+      setAudioStatus('loading');
 
-      if (sentences.length === 0) {
-        onComplete();
-        return;
-      }
+      const urls = getTtsStreamUrls(chunks[cIdx].text, language);
 
-      if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
-        window.speechSynthesis.cancel();
-      }
-
-      const speakSentence = (sIdx: number) => {
-        clearSpeechSafetyTimer();
+      const tryUrl = (urlIdx: number) => {
         if (sessionRef.current !== session) return;
-        if (sIdx >= sentences.length) {
-          activeUtteranceRef.current = null;
-          onComplete();
+        if (urlIdx >= urls.length) {
+          setAudioNotice(
+            'Network connection interrupted during audio playback. Tap Retry Audio.'
+          );
+          setAudioStatus('paused');
           return;
         }
 
-        const chunkText = sentences[sIdx];
-        const utterance = new SpeechSynthesisUtterance(chunkText);
-        if (chosenVoice) utterance.voice = chosenVoice;
-        utterance.lang = utteranceLang;
-        utterance.pitch = 1.0;
-        utterance.volume = 1.0;
-        utterance.rate = Number(
-          Math.max(0.5, Math.min(2.0, speedMultiplier)).toFixed(2)
-        );
-        activeUtteranceRef.current = utterance;
+        const audio = globalUnlockedAudioEl ?? new Audio();
+        globalUnlockedAudioEl = audio;
+        audio.setAttribute('playsinline', 'true');
+        audio.preload = 'auto';
+        audio.volume = 1;
+        audio.muted = false;
+        audio.onended = null;
+        audio.onerror = null;
+        audio.onloadedmetadata = null;
 
-        const utteranceStartedAt = performance.now();
-        let finished = false;
+        audio.src = urls[urlIdx];
+        audio.playbackRate = playbackRateRef.current;
+        audioElRef.current = audio;
 
-        const haltWithUnavailableNotice = () => {
-          if (finished || sessionRef.current !== session) return;
-          finished = true;
-          clearSpeechSafetyTimer();
-          activeUtteranceRef.current = null;
-          if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
-            window.speechSynthesis.cancel();
-          }
-          setAudioNotice(getUnavailableVoiceMessage(lang));
-          setAudioStatus('paused');
+        let settled = false;
+
+        audio.onloadedmetadata = () => {
+          audio.playbackRate = playbackRateRef.current;
         };
 
-        const advanceOnce = () => {
-          if (finished) return;
-          finished = true;
-          clearSpeechSafetyTimer();
-          if (sessionRef.current === session) {
-            speakSentence(sIdx + 1);
-          }
+        audio.onended = () => {
+          if (settled || sessionRef.current !== session) return;
+          settled = true;
+          audio.onloadedmetadata = null;
+          playStreamChunk(cIdx + 1, chunks, session);
         };
 
-        const estimatedMs = Math.max(
-          5500,
-          Math.ceil((chunkText.length / Math.max(0.5, utterance.rate)) * 170) + 2500
-        );
-        speechSafetyTimerRef.current = window.setTimeout(() => {
-          if (finished || sessionRef.current !== session) return;
-          if (window.speechSynthesis.paused) return;
-          if (window.speechSynthesis.speaking) {
-            window.speechSynthesis.cancel();
-          }
-          advanceOnce();
-        }, estimatedMs);
-
-        utterance.onend = () => {
-          const elapsedMs = performance.now() - utteranceStartedAt;
-          if (elapsedMs < 400 && chunkText.trim().length > 6) {
-            haltWithUnavailableNotice();
-            return;
-          }
-          advanceOnce();
+        audio.onerror = () => {
+          if (settled || sessionRef.current !== session) return;
+          settled = true;
+          audio.onloadedmetadata = null;
+          tryUrl(urlIdx + 1);
         };
 
-        utterance.onerror = (ev) => {
-          if (sessionRef.current !== session) return;
-          const errCode = (ev as { error?: string }).error;
-          if (errCode === 'canceled' || errCode === 'interrupted') {
-            clearSpeechSafetyTimer();
-            return;
-          }
-          const elapsedMs = performance.now() - utteranceStartedAt;
-          if (
-            elapsedMs < 400 ||
-            errCode === 'language-unavailable' ||
-            errCode === 'voice-unavailable' ||
-            errCode === 'synthesis-unavailable' ||
-            errCode === 'synthesis-failed' ||
-            errCode === 'not-allowed'
-          ) {
-            haltWithUnavailableNotice();
-            return;
-          }
-          advanceOnce();
-        };
+        // Preload next sentence chunk while current chunk plays for gapless playback
+        preloadNextChunkStream(chunks[cIdx + 1]?.text);
 
-        window.speechSynthesis.speak(utterance);
+        void audio
+          .play()
+          .then(() => {
+            if (sessionRef.current !== session || settled) return;
+            audio.playbackRate = playbackRateRef.current;
+            setAudioNotice(null);
+            setAudioStatus('playing');
+          })
+          .catch(() => {
+            if (settled || sessionRef.current !== session) return;
+            settled = true;
+            tryUrl(urlIdx + 1);
+          });
       };
 
-      setAudioStatus('playing');
-      speakSentence(0);
+      tryUrl(0);
     },
-    [clearSpeechSafetyTimer]
+    [language, preloadNextChunkStream]
   );
 
-  const playChunkAt = useCallback(
+  // Step A: Native Device Voice Playback via speechSynthesis (with auto-handoff to Step B)
+  const playNativeSpeechChunk = useCallback(
+    (
+      cIdx: number,
+      chunks: Array<{ parentSegmentIdx: number; text: string }>,
+      voice: SpeechSynthesisVoice,
+      session: number
+    ) => {
+      clearSpeechSafetyTimer();
+      if (sessionRef.current !== session) return;
+      if (cIdx >= chunks.length) {
+        playbackModeRef.current = null;
+        chunkIndexRef.current = 0;
+        setCurrentSegmentIndex(0);
+        setAudioStatus('idle');
+        return;
+      }
+
+      playbackModeRef.current = 'native';
+      chunkIndexRef.current = cIdx;
+      setCurrentSegmentIndex(chunks[cIdx].parentSegmentIdx);
+      setAudioStatus('playing');
+
+      const chunkText = chunks[cIdx].text;
+      const utterance = new SpeechSynthesisUtterance(chunkText);
+      utterance.voice = voice;
+      utterance.lang =
+        language === 'te_en' ? 'te-IN' : language === 'hi' ? 'hi-IN' : 'en-IN';
+      utterance.pitch = 1.0;
+      utterance.volume = 1.0;
+      utterance.rate = Number(
+        Math.max(0.5, Math.min(2.0, playbackRateRef.current)).toFixed(2)
+      );
+      activeUtteranceRef.current = utterance;
+
+      const utteranceStartedAt = performance.now();
+      let finished = false;
+
+      const handoffToStream = () => {
+        if (finished || sessionRef.current !== session) return;
+        finished = true;
+        clearSpeechSafetyTimer();
+        activeUtteranceRef.current = null;
+        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+          window.speechSynthesis.cancel();
+        }
+        playStreamChunk(cIdx, chunks, session);
+      };
+
+      const advanceNext = () => {
+        if (finished || sessionRef.current !== session) return;
+        finished = true;
+        clearSpeechSafetyTimer();
+        playNativeSpeechChunk(cIdx + 1, chunks, voice, session);
+      };
+
+      const estimatedMs = Math.max(
+        5500,
+        Math.ceil((chunkText.length / Math.max(0.5, utterance.rate)) * 170) + 2500
+      );
+      speechSafetyTimerRef.current = window.setTimeout(() => {
+        if (finished || sessionRef.current !== session) return;
+        if (window.speechSynthesis.paused) return;
+        if (window.speechSynthesis.speaking) {
+          window.speechSynthesis.cancel();
+        }
+        advanceNext();
+      }, estimatedMs);
+
+      utterance.onend = () => {
+        const elapsedMs = performance.now() - utteranceStartedAt;
+        // Anti-skip guard: if device claims a voice exists but skips silently in <350ms,
+        // seamlessly switch to the unlimited MP3 stream engine.
+        if (elapsedMs < 350 && chunkText.trim().length > 6) {
+          handoffToStream();
+          return;
+        }
+        advanceNext();
+      };
+
+      utterance.onerror = (ev) => {
+        if (sessionRef.current !== session) return;
+        const errCode = (ev as { error?: string }).error;
+        if (errCode === 'canceled' || errCode === 'interrupted') {
+          clearSpeechSafetyTimer();
+          return;
+        }
+        const elapsedMs = performance.now() - utteranceStartedAt;
+        if (
+          elapsedMs < 350 ||
+          errCode === 'language-unavailable' ||
+          errCode === 'voice-unavailable' ||
+          errCode === 'synthesis-unavailable' ||
+          errCode === 'synthesis-failed' ||
+          errCode === 'not-allowed'
+        ) {
+          handoffToStream();
+          return;
+        }
+        advanceNext();
+      };
+
+      window.speechSynthesis.speak(utterance);
+    },
+    [clearSpeechSafetyTimer, language, playStreamChunk]
+  );
+
+  const playFromChunk = useCallback(
     async (
       startChunkIndex: number,
       segments: NarrationSegment[],
-      speed: number
+      forceStreamOnly = false
     ) => {
-      const chunks = splitForNativeAudioChunks(segments, language);
+      const chunks = splitForSpeechChunks(segments, language, MAX_STREAM_CHUNK_CHARS);
       if (chunks.length === 0) return;
 
       const safeStart = Math.max(0, Math.min(startChunkIndex, chunks.length - 1));
       const session = ++sessionRef.current;
-      abortRef.current?.abort();
-      const sessionController = new AbortController();
-      abortRef.current = sessionController;
       cleanupActiveAudioNodes();
-      activeBufferRef.current = null;
-      bufferOffsetRef.current = 0;
       setAudioNotice(null);
 
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -1102,199 +796,60 @@ export function useAudioNarrator(language: NoteLanguage) {
 
       segmentsRef.current = segments;
       chunksRef.current = chunks;
-      const ctx = getGlobalAudioContext();
-      const ttsTimeoutMs = GEMINI_AUDIO_TIMEOUT_MS;
 
-      const prefetchNextChunk = (cIdx: number) => {
-        if (cIdx + 1 < chunks.length && !sessionController.signal.aborted) {
-          void fetchServerAudio(
-            chunks[cIdx + 1].text,
-            language,
-            sessionController.signal,
-            ttsTimeoutMs
-          );
+      if (!forceStreamOnly && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        let voices = getSpeechVoicesSync();
+        if (voices.length === 0) {
+          voices = await loadSpeechVoicesFast();
         }
-      };
-
-      const runChunk = async (cIdx: number) => {
         if (sessionRef.current !== session) return;
-        if (cIdx >= chunks.length) {
-          chunkIndexRef.current = 0;
-          setCurrentSegmentIndex(0);
-          setAudioStatus('idle');
+
+        const genuineVoice = findGenuineVoice(voices, language);
+        if (genuineVoice) {
+          playNativeSpeechChunk(safeStart, chunks, genuineVoice, session);
           return;
         }
+      }
 
-        chunkIndexRef.current = cIdx;
-        setCurrentSegmentIndex(chunks[cIdx].parentSegmentIdx);
-        setAudioStatus('loading');
-
-        const ttsResult = await fetchServerAudio(
-          chunks[cIdx].text,
-          language,
-          sessionController.signal,
-          ttsTimeoutMs
-        );
-
-        if (sessionRef.current !== session) return;
-
-        if (ttsResult?.audioBase64) {
-          const rawBytes = base64ToUint8Array(ttsResult.audioBase64);
-          let wavBytesForHtml: Uint8Array | null = null;
-
-          // Prefer standard HTML5 <audio> first when unlocked on mobile (honors playbackRate & media controls cleanly),
-          // or Web AudioContext AudioBufferSourceNode if HTML5 playback fails.
-          if (ctx) {
-            try {
-              if (ctx.state === 'suspended') {
-                await ctx.resume();
-              }
-              const { buffer, wavBytes } = await decodeAudioWithPcmFallback(
-                ctx,
-                rawBytes,
-                ttsResult.mimeType
-              );
-              wavBytesForHtml = wavBytes;
-              if (sessionRef.current !== session) return;
-              if (ctx.state === 'running') {
-                prefetchNextChunk(cIdx);
-                startBufferPlayback(
-                  ctx,
-                  buffer,
-                  0,
-                  playbackRateRef.current,
-                  session,
-                  () => {
-                    void runChunk(cIdx + 1);
-                  }
-                );
-                return;
-              }
-            } catch {
-              // Fall through to HTML5 Audio element
-            }
-          }
-
-          try {
-            const wavBytes =
-              wavBytesForHtml ?? ensureWavBytes(rawBytes, ttsResult.mimeType).wavBytes;
-            const blobBuffer = new ArrayBuffer(wavBytes.byteLength);
-            new Uint8Array(blobBuffer).set(wavBytes);
-            const blob = new Blob([blobBuffer], { type: 'audio/wav' });
-            const blobUrl = URL.createObjectURL(blob);
-            if (audioObjectUrlRef.current) {
-              URL.revokeObjectURL(audioObjectUrlRef.current);
-            }
-            audioObjectUrlRef.current = blobUrl;
-
-            const audio = globalUnlockedAudioEl ?? new Audio();
-            globalUnlockedAudioEl = audio;
-            audio.setAttribute('playsinline', 'true');
-            audio.volume = 1;
-            audio.src = blobUrl;
-            audio.playbackRate = playbackRateRef.current;
-            audio.onloadedmetadata = () => {
-              audio.playbackRate = playbackRateRef.current;
-            };
-            audioElRef.current = audio;
-
-            audio.onended = () => {
-              audio.onloadedmetadata = null;
-              if (sessionRef.current === session) {
-                void runChunk(cIdx + 1);
-              }
-            };
-            audio.onerror = () => {
-              audio.onloadedmetadata = null;
-              if (sessionRef.current !== session) return;
-              void speakWithBrowserFallback(
-                chunks[cIdx].text,
-                language,
-                playbackRateRef.current,
-                session,
-                () => void runChunk(cIdx + 1)
-              );
-            };
-
-            prefetchNextChunk(cIdx);
-            await audio.play();
-            audio.playbackRate = playbackRateRef.current;
-            if (sessionRef.current === session) {
-              setAudioStatus('playing');
-            }
-            return;
-          } catch {
-            // Fall through to safe browser speechSynthesis fallback
-          }
-        }
-
-        if (sessionRef.current !== session) return;
-
-        await speakWithBrowserFallback(
-          chunks[cIdx].text,
-          language,
-          speed,
-          session,
-          () => void runChunk(cIdx + 1)
-        );
-      };
-
-      await runChunk(safeStart);
+      playStreamChunk(safeStart, chunks, session);
     },
-    [
-      cleanupActiveAudioNodes,
-      fetchServerAudio,
-      language,
-      speakWithBrowserFallback,
-      startBufferPlayback,
-    ]
+    [cleanupActiveAudioNodes, language, playNativeSpeechChunk, playStreamChunk]
   );
 
   const regenerateAudio = useCallback(
     (segments: NarrationSegment[]) => {
       if (segments.length === 0) return;
-      unlockAudioSynchronously(false);
-      serverTtsCooldownUntil = 0;
-      const chunks = splitForNativeAudioChunks(segments, language);
-      const currentText = chunks[chunkIndexRef.current]?.text;
-      if (currentText) {
-        const cacheKey = `${language}::${currentText}`;
-        resolvedWavAudioCache.delete(cacheKey);
-        prefetchedAudioRef.current.delete(cacheKey);
-      }
+      unlockAudioSynchronously(true);
       setAudioNotice(null);
-      void playChunkAt(chunkIndexRef.current, segments, playbackRateRef.current);
+      void playFromChunk(chunkIndexRef.current, segments, false);
     },
-    [language, playChunkAt]
+    [playFromChunk]
   );
 
   const togglePlayPause = useCallback(
     (segments: NarrationSegment[]) => {
       if (segments.length === 0) return;
 
-      const isStartingOrResuming =
-        audioStatus === 'idle' || audioStatus === 'paused';
-      const ctx = unlockAudioSynchronously(false);
+      const isResumingPausedStream =
+        audioStatus === 'paused' &&
+        playbackModeRef.current === 'stream' &&
+        Boolean(
+          audioElRef.current &&
+            audioElRef.current.src &&
+            !audioElRef.current.src.startsWith('data:')
+        );
+
+      unlockAudioSynchronously(!isResumingPausedStream && audioStatus !== 'playing');
 
       if (audioStatus === 'playing') {
-        if (ctx && bufferSourceRef.current && activeBufferRef.current) {
-          const elapsed =
-            (ctx.currentTime - bufferStartedAtRef.current) *
-            bufferRateAtStartRef.current;
-          bufferOffsetRef.current = Math.min(
-            activeBufferRef.current.duration,
-            bufferOffsetRef.current + Math.max(0, elapsed)
-          );
-          cleanupActiveAudioNodes();
-          setAudioStatus('paused');
-          return;
-        }
         if (audioElRef.current) {
           audioElRef.current.pause();
         }
         clearSpeechSafetyTimer();
         if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-          window.speechSynthesis.pause();
+          if (window.speechSynthesis.speaking) {
+            window.speechSynthesis.pause();
+          }
         }
         setAudioStatus('paused');
         return;
@@ -1302,37 +857,25 @@ export function useAudioNarrator(language: NoteLanguage) {
 
       if (audioStatus === 'paused') {
         if (
-          ctx &&
-          activeBufferRef.current &&
-          bufferOnCompleteRef.current
+          playbackModeRef.current === 'stream' &&
+          audioElRef.current &&
+          audioElRef.current.src &&
+          !audioElRef.current.src.startsWith('data:')
         ) {
-          startBufferPlayback(
-            ctx,
-            activeBufferRef.current,
-            bufferOffsetRef.current,
-            playbackRateRef.current,
-            sessionRef.current,
-            bufferOnCompleteRef.current
-          );
-          return;
-        }
-        if (audioElRef.current && audioElRef.current.src) {
           audioElRef.current.playbackRate = playbackRateRef.current;
           void audioElRef.current
             .play()
             .then(() => {
+              setAudioNotice(null);
               setAudioStatus('playing');
             })
             .catch(() => {
-              void playChunkAt(
-                chunkIndexRef.current,
-                segments,
-                playbackRateRef.current
-              );
+              void playFromChunk(chunkIndexRef.current, segments, true);
             });
           return;
         }
         if (
+          playbackModeRef.current === 'native' &&
           typeof window !== 'undefined' &&
           'speechSynthesis' in window &&
           window.speechSynthesis.paused
@@ -1341,64 +884,39 @@ export function useAudioNarrator(language: NoteLanguage) {
           setAudioStatus('playing');
           return;
         }
-        void playChunkAt(
-          chunkIndexRef.current,
-          segments,
-          playbackRateRef.current
-        );
+        void playFromChunk(chunkIndexRef.current, segments, false);
         return;
       }
 
-      if (audioStatus === 'loading' && !isStartingOrResuming) {
+      if (audioStatus === 'loading') {
         stop();
         return;
       }
 
-      void playChunkAt(0, segments, playbackRateRef.current);
+      void playFromChunk(0, segments, false);
     },
-    [
-      audioStatus,
-      cleanupActiveAudioNodes,
-      clearSpeechSafetyTimer,
-      playChunkAt,
-      startBufferPlayback,
-      stop,
-    ]
+    [audioStatus, clearSpeechSafetyTimer, playFromChunk, stop]
   );
 
   const changeSpeed = useCallback(
     (nextSpeed: number, segments?: NarrationSegment[]) => {
-      const ctx = unlockAudioSynchronously(false);
+      unlockAudioSynchronously(false);
       setPlaybackRate(nextSpeed);
       playbackRateRef.current = nextSpeed;
 
-      if (ctx && bufferSourceRef.current && activeBufferRef.current) {
-        const elapsed =
-          (ctx.currentTime - bufferStartedAtRef.current) *
-          bufferRateAtStartRef.current;
-        bufferOffsetRef.current = Math.min(
-          activeBufferRef.current.duration,
-          bufferOffsetRef.current + Math.max(0, elapsed)
-        );
-        bufferStartedAtRef.current = ctx.currentTime;
-        bufferRateAtStartRef.current = nextSpeed;
-        bufferSourceRef.current.playbackRate.value = nextSpeed;
-        return;
-      }
-
-      if (audioElRef.current) {
+      if (playbackModeRef.current === 'stream' && audioElRef.current) {
         audioElRef.current.playbackRate = nextSpeed;
         return;
       }
 
-      if (audioStatus === 'playing') {
+      if (audioStatus === 'playing' || playbackModeRef.current === 'native') {
         const activeSegments = segments ?? segmentsRef.current;
-        if (activeSegments.length > 0) {
-          void playChunkAt(chunkIndexRef.current, activeSegments, nextSpeed);
+        if (activeSegments.length > 0 && audioStatus === 'playing') {
+          void playFromChunk(chunkIndexRef.current, activeSegments, false);
         }
       }
     },
-    [audioStatus, playChunkAt]
+    [audioStatus, playFromChunk]
   );
 
   return {
