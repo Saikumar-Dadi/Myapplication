@@ -23,11 +23,6 @@ import {
   translateSectionToLanguage,
 } from './geminiService';
 
-function formatBatchError(err: unknown): string {
-  if (err instanceof Error) return err.message || err.name;
-  return String(err ?? 'Unknown error');
-}
-
 export interface MockGenerationProgress {
   completedBatches: number;
   totalBatches: number;
@@ -71,32 +66,18 @@ async function fetchMockBatch(params: {
     forceRefresh: Boolean(params.forceRefresh),
   };
 
-  const runOnce = async (): Promise<QuizQuestion[]> => {
-    const parsed = (await dispatchClientGeminiRequest(
-      'test-series/generate-batch',
-      payloadBody,
-      params.signal
-    )) as BatchResponse | null;
+  const parsed = (await dispatchClientGeminiRequest(
+    'test-series/generate-batch',
+    payloadBody,
+    params.signal
+  )) as BatchResponse | null;
 
-    if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
-      throw new Error(
-        parsed?.error || `Batch ${params.batchIndex + 1} returned empty questions`
-      );
-    }
-    return parsed.questions;
-  };
-
-  try {
-    return await runOnce();
-  } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') throw err;
-    console.warn(
-      `[mockGenerator] Batch ${params.batchIndex + 1} error, retrying after 1.5s:`,
-      formatBatchError(err)
+  if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+    throw new Error(
+      parsed?.error || `Batch ${params.batchIndex + 1} returned empty questions`
     );
-    await new Promise((r) => window.setTimeout(r, 1500));
-    return await runOnce();
   }
+  return parsed.questions;
 }
 
 export function getFullMockStorageKey(

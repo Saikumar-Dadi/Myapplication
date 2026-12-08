@@ -1,3 +1,4 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   getSupabaseClient,
   readSharedCacheFromSupabase,
@@ -22,38 +23,12 @@ function getErrorMessage(err: unknown): string {
   return String(err ?? 'Unknown error');
 }
 
-function isTransientRateOrNetworkError(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  const msg = getErrorMessage(err).toLowerCase();
-  return (
-    status === 429 ||
-    status === 502 ||
-    status === 503 ||
-    status === 504 ||
-    msg.includes('429') ||
-    msg.includes('resource_exhausted') ||
-    msg.includes('rate limit') ||
-    msg.includes('quota') ||
-    msg.includes('network') ||
-    msg.includes('failed to fetch') ||
-    msg.includes('fetch failed') ||
-    msg.includes('load failed') ||
-    msg.includes('timed out') ||
-    msg.includes('502') ||
-    msg.includes('503') ||
-    msg.includes('504') ||
-    msg.includes('unavailable') ||
-    msg.includes('overloaded')
-  );
-}
-
 export const PROD_CACHE_VERSION = 'v16_prod_trilingual';
 export const LEARN_CACHE_VERSION = 'v25_full_textbook_mastery';
 export const DAILY_CA_CACHE_VERSION = 'v23_real_events_trilingual';
 export const TELUGU_CACHE_VERSION = 'v17_pure_telugu';
 export const TRILINGUAL_CACHE_VERSION = 'v16_prod_trilingual';
 
-const RETRY_DELAY_MS = 1500;
 const inFlightClientRequests = new Map<string, Promise<unknown>>();
 const MAX_CONCURRENT_REQUESTS = 2;
 let activeCount = 0;
@@ -78,27 +53,11 @@ function releaseSlot(): void {
   if (next) next();
 }
 
-function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'));
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      window.clearTimeout(timer);
-      reject(new DOMException('Aborted', 'AbortError'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 export interface ReliableClientAIOptions<T> {
   cacheKey: string;
   cloudCacheKey?: string;
+  readCloudCache?: (client: SupabaseClient) => Promise<unknown | null>;
+  writeCloudCache?: (client: SupabaseClient, valid: T) => Promise<void>;
   contentType?:
     | 'learn_note'
     | 'current_affairs'
@@ -116,11 +75,11 @@ export interface ReliableClientAIOptions<T> {
 
 /**
  * Centralized client-side AI request orchestrator:
- *  1. Checks localStorage & Supabase `cached_content` FIRST.
+ *  1. Checks localStorage & Supabase cache FIRST (0.1s instant load, zero API quota).
  *  2. Deduplicates rapid simultaneous clicks on identical cache keys.
- *  3. Queues concurrent AI calls (max 2 active) to minimize rate-limit collisions.
- *  4. Calls direct browser Gemini REST API handlers (with automatic 1.5s retry once on transient errors).
- *  5. Logs `error.message` and propagates `errorMessage` cleanly so callers can display the underlying reason.
+ *  3. Queues concurrent AI calls (max 2 active) to prevent burst rate-limit collisions.
+ *  4. Makes at most 1 single Gemini request per user action (no retry loops).
+ *  5. Logs error.message and propagates errorMessage cleanly so callers can display it.
  */
 export async function generateReliableAI<T>(
   opts: ReliableClientAIOptions<T>
@@ -133,6 +92,8 @@ export async function generateReliableAI<T>(
   const {
     cacheKey,
     cloudCacheKey,
+    readCloudCache,
+    writeCloudCache,
     contentType = 'learn_note',
     endpoint,
     body,
@@ -151,14 +112,13 @@ export async function generateReliableAI<T>(
       }
     }
 
-    if (cloudCacheKey) {
+    if (readCloudCache || cloudCacheKey) {
       try {
         const client = await getSupabaseClient();
         if (client) {
-          const cloudData = await readSharedCacheFromSupabase<unknown>(
-            client,
-            cloudCacheKey
-          );
+          const cloudData = readCloudCache
+            ? await readCloudCache(client)
+            : await readSharedCacheFromSupabase<unknown>(client, cloudCacheKey!);
           const validCloud = cloudData ? validatePayload(cloudData) : null;
           if (validCloud !== null) {
             const ts = setCached(cacheKey, validCloud);
@@ -184,9 +144,12 @@ export async function generateReliableAI<T>(
 
   const persistValidResult = (valid: T): number => {
     const ts = setCached(cacheKey, valid);
-    if (cloudCacheKey) {
+    if (writeCloudCache || cloudCacheKey) {
       void getSupabaseClient().then((client) => {
-        if (client) {
+        if (!client) return;
+        if (writeCloudCache) {
+          void writeCloudCache(client, valid);
+        } else if (cloudCacheKey) {
           void writeSharedCacheToSupabase(
             client,
             cloudCacheKey,
@@ -209,38 +172,13 @@ export async function generateReliableAI<T>(
     let capturedErrorMessage = '';
 
     try {
-      const runDirect = async () =>
-        dispatchClientGeminiRequest(endpoint, { ...body, forceRefresh }, signal);
+      const outcome = await dispatchClientGeminiRequest(
+        endpoint,
+        { ...body, forceRefresh },
+        signal
+      );
 
-      let outcome: unknown = null;
-      let directError: unknown = null;
-
-      try {
-        outcome = await runDirect();
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          throw err;
-        }
-        if (isTransientRateOrNetworkError(err) && !signal?.aborted) {
-          console.warn(
-            `[geminiService] Transient error for ${endpoint}, retrying after ${RETRY_DELAY_MS}ms:`,
-            getErrorMessage(err)
-          );
-          await sleepAbortable(RETRY_DELAY_MS, signal);
-          try {
-            outcome = await runDirect();
-          } catch (retryErr: unknown) {
-            if (retryErr instanceof Error && retryErr.name === 'AbortError') {
-              throw retryErr;
-            }
-            directError = retryErr;
-          }
-        } else {
-          directError = err;
-        }
-      }
-
-      if (outcome && !directError) {
+      if (outcome) {
         const parsedErr =
           typeof outcome === 'object' &&
           typeof (outcome as { error?: unknown }).error === 'string'
@@ -256,8 +194,6 @@ export async function generateReliableAI<T>(
           }
           capturedErrorMessage = `Response from ${endpoint} failed payload validation.`;
         }
-      } else if (directError) {
-        capturedErrorMessage = getErrorMessage(directError);
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {

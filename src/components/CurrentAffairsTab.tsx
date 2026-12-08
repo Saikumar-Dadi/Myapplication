@@ -45,8 +45,8 @@ import { formatCacheTimestamp, getCached, setCached } from '../utils/cache';
 import {
   getSupabaseClient,
   getTodayISTISO,
-  readSharedCacheFromSupabase,
-  writeSharedCacheToSupabase,
+  readDailyNewsFromCloud,
+  writeDailyNewsToCloud,
 } from '../lib/supabase';
 import {
   DAILY_CA_CACHE_VERSION,
@@ -55,6 +55,7 @@ import {
   hasTargetLanguageScript,
   translateSectionToLanguage,
 } from '../utils/geminiService';
+import { sanitizeUserErrorMessage } from '../utils/errorSanitizer';
 
 const DAILY_SUBJECT_CHIPS: CurrentAffairsSubject[] = [
   'All Subjects',
@@ -187,10 +188,10 @@ function formatMonthFull(monthISO: string): string {
 
 function getCaStorageKey(
   dateISO: string,
-  exam: ExamId,
+  _exam: ExamId,
   lang: NoteLanguage = 'en'
 ): string {
-  return `ca_daily_${dateISO}_${exam}_${lang}_${DAILY_CA_CACHE_VERSION}`;
+  return `sankalp_daily_news_${dateISO}_${lang}`;
 }
 
 function getMonthlyCaStorageKey(
@@ -261,24 +262,13 @@ async function translateCaItemsBatch(params: {
     mainsPoints: item.mainsPointsEn || [],
   }));
 
-  const batchSize = 5;
-  const batches: Array<typeof chunkItems> = [];
-  for (let i = 0; i < chunkItems.length; i += batchSize) {
-    batches.push(chunkItems.slice(i, i + batchSize));
-  }
-
-  const batchResults = await Promise.all(
-    batches.map((batch, bIdx) =>
-      translateSectionToLanguage<typeof chunkItems>({
-        cacheKey: `${cacheKeyPrefix}_b${bIdx}_${DAILY_CA_CACHE_VERSION}`,
-        sectionName,
-        payload: batch,
-        targetLanguage,
-        accessToken,
-      })
-    )
-  );
-  const translated = batchResults.flat();
+  const translated = await translateSectionToLanguage<typeof chunkItems>({
+    cacheKey: `${cacheKeyPrefix}_${DAILY_CA_CACHE_VERSION}`,
+    sectionName,
+    payload: chunkItems,
+    targetLanguage,
+    accessToken,
+  });
   if (!Array.isArray(translated) || translated.length === 0) return items;
   if (!hasTargetLanguageScript(JSON.stringify(translated), targetLanguage)) {
     return items;
@@ -503,7 +493,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
   const examConfig = EXAM_CONFIGS[selectedExam];
   const cacheKey =
     caMode === 'daily'
-      ? `daily::${selectedExam}::${selectedDateISO}`
+      ? `daily::${selectedDateISO}::${language}`
       : `monthly::${selectedExam}::${selectedMonthISO}::${selectedMonthlySubject}`;
   const currentFeed = feedCache[cacheKey];
 
@@ -557,95 +547,97 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
 
   const fetchDailyNews = useCallback(
     async (exam: ExamId, dateISO: string, forceRefresh = false) => {
-      const memKey = `daily::${exam}::${dateISO}`;
-      const baseStorageKey = getCaStorageKey(dateISO, exam, 'en');
+      const memKey = `daily::${dateISO}::${language}`;
       const langStorageKey = getCaStorageKey(dateISO, exam, language);
-      const baseCloudKey = `${dateISO}_${exam}_en_${DAILY_CA_CACHE_VERSION}`;
-      const langCloudKey = `${dateISO}_${exam}_${language}_${DAILY_CA_CACHE_VERSION}`;
+      const legacyStorageKey = `ca_daily_${dateISO}_${exam}_${language}_${DAILY_CA_CACHE_VERSION}`;
+
+      const isValidFeedPayload = (
+        payload:
+          | {
+              items?: CurrentAffairsItem[];
+              sources?: GroundingSource[];
+              tePureV17Translated?: boolean;
+            }
+          | null
+          | undefined
+      ): payload is {
+        items: CurrentAffairsItem[];
+        sources: GroundingSource[];
+        tePureV17Translated?: boolean;
+      } => {
+        if (!payload || !Array.isArray(payload.items) || payload.items.length === 0) {
+          return false;
+        }
+        if (language !== 'en' && itemsNeedTranslation(payload.items, language)) {
+          return false;
+        }
+        return true;
+      };
 
       if (!forceRefresh) {
-        const storedLang =
-          language !== 'en'
-            ? getCached<{
-                items: CurrentAffairsItem[];
-                sources: GroundingSource[];
-                tePureV17Translated?: boolean;
-              }>(langStorageKey)
-            : null;
-        const storedEn = getCached<{
+        const storedPrimary = getCached<{
           items: CurrentAffairsItem[];
           sources: GroundingSource[];
           tePureV17Translated?: boolean;
-        }>(baseStorageKey);
+        }>(langStorageKey);
+        const storedLegacy = !storedPrimary
+          ? getCached<{
+              items: CurrentAffairsItem[];
+              sources: GroundingSource[];
+              tePureV17Translated?: boolean;
+            }>(legacyStorageKey)
+          : null;
+        const storedHit = storedPrimary || storedLegacy;
 
-        if (
-          language === 'en' &&
-          storedEn?.data?.items &&
-          storedEn.data.items.length > 0
-        ) {
-          setFeedCache((prev) => ({
-            ...prev,
-            [memKey]: {
-              items: storedEn.data.items,
-              sources: storedEn.data.sources || [],
-              timestamp: storedEn.timestamp,
-              isFallback: false,
-              tePureV17Translated: Boolean(storedEn.data.tePureV17Translated),
-            },
-          }));
-          return;
-        }
-
-        if (
-          language !== 'en' &&
-          storedLang?.data?.items &&
-          storedLang.data.items.length > 0 &&
-          !itemsNeedTranslation(storedLang.data.items, language)
-        ) {
-          setFeedCache((prev) => ({
-            ...prev,
-            [memKey]: {
-              items: storedLang.data.items,
-              sources: storedLang.data.sources || [],
-              timestamp: storedLang.timestamp,
-              isFallback: false,
-              tePureV17Translated: Boolean(storedLang.data.tePureV17Translated),
-            },
-          }));
-          return;
-        }
-
-        if (language !== 'en') {
-          try {
-            const client = await getSupabaseClient();
-            if (client) {
-              const langCloud = await readSharedCacheFromSupabase<{
-                items?: CurrentAffairsItem[];
-                sources?: GroundingSource[];
-                tePureV17Translated?: boolean;
-              }>(client, langCloudKey);
-              if (
-                langCloud?.items &&
-                langCloud.items.length > 0 &&
-                !itemsNeedTranslation(langCloud.items, language)
-              ) {
-                const ts = setCached(langStorageKey, langCloud);
-                setFeedCache((prev) => ({
-                  ...prev,
-                  [memKey]: {
-                    items: langCloud.items!,
-                    sources: langCloud.sources || [],
-                    timestamp: ts,
-                    isFallback: false,
-                    tePureV17Translated: Boolean(langCloud.tePureV17Translated),
-                  },
-                }));
-                return;
-              }
-            }
-          } catch {
-            // Fall through to fetch/translate
+        if (storedHit && isValidFeedPayload(storedHit.data)) {
+          if (storedLegacy && !storedPrimary) {
+            setCached(langStorageKey, storedHit.data);
           }
+          setFeedCache((prev) => ({
+            ...prev,
+            [memKey]: {
+              items: storedHit.data.items,
+              sources: storedHit.data.sources || [],
+              timestamp: storedHit.timestamp,
+              isFallback: false,
+              tePureV17Translated:
+                language === 'te_en' || Boolean(storedHit.data.tePureV17Translated),
+            },
+          }));
+          return;
+        }
+
+        try {
+          const client = await getSupabaseClient();
+          if (client) {
+            const cloudData = await readDailyNewsFromCloud<{
+              items?: CurrentAffairsItem[];
+              sources?: GroundingSource[];
+              tePureV17Translated?: boolean;
+            }>(client, dateISO, language);
+            if (isValidFeedPayload(cloudData)) {
+              const normalized = {
+                items: cloudData.items,
+                sources: Array.isArray(cloudData.sources) ? cloudData.sources : [],
+                tePureV17Translated:
+                  language === 'te_en' || Boolean(cloudData.tePureV17Translated),
+              };
+              const ts = setCached(langStorageKey, normalized);
+              setFeedCache((prev) => ({
+                ...prev,
+                [memKey]: {
+                  items: normalized.items,
+                  sources: normalized.sources,
+                  timestamp: ts,
+                  isFallback: false,
+                  tePureV17Translated: normalized.tePureV17Translated,
+                },
+              }));
+              return;
+            }
+          }
+        } catch {
+          // Gracefully continue if Supabase table is unavailable
         }
       }
 
@@ -656,9 +648,6 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
       abortRef.current = controller;
 
       setIsLoadingFeed(true);
-      if (language !== 'en') {
-        setIsTranslatingFeed(true);
-      }
       setFeedErrors((prev) => ({ ...prev, [memKey]: null }));
       setFeedErrorReasons((prev) => ({ ...prev, [memKey]: null }));
 
@@ -668,8 +657,10 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
           sources: GroundingSource[];
           unavailable?: boolean;
         }>({
-          cacheKey: language === 'en' ? baseStorageKey : langStorageKey,
-          cloudCacheKey: language === 'en' ? baseCloudKey : langCloudKey,
+          cacheKey: langStorageKey,
+          readCloudCache: (client) => readDailyNewsFromCloud(client, dateISO, language),
+          writeCloudCache: (client, valid) =>
+            writeDailyNewsToCloud(client, dateISO, language, valid),
           contentType: 'current_affairs',
           endpoint: 'current-affairs/fetch',
           body: { examId: exam, subject: 'All Subjects', dateISO, language },
@@ -699,52 +690,34 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
           }
           setFeedErrors((prev) => ({
             ...prev,
-            [memKey]: `No grounded updates were returned for ${formatFullDate(
+            [memKey]: `Unable to load ${formatFullDate(
               dateISO
-            )} right now. Tap Retry to query live PIB / The Hindu / Indian Express feeds.`,
+            )} updates right now. Tap Retry to reload from The Hindu & Indian Express feeds.`,
           }));
           setFeedErrorReasons((prev) => ({
             ...prev,
-            [memKey]: result.errorMessage || null,
+            [memKey]: result.errorMessage
+              ? sanitizeUserErrorMessage(result.errorMessage)
+              : null,
           }));
         } else {
-          let finalItems = result.data.items;
-          if (language !== 'en' && itemsNeedTranslation(finalItems, language)) {
-            finalItems = await translateCaItemsBatch({
-              items: finalItems,
-              targetLanguage: language,
-              cacheKeyPrefix: `ca_d_${exam}_${dateISO}_all`,
-              sectionName: 'Daily Current Affairs',
-              accessToken,
-            });
-          }
           const finalPayload = {
-            items: finalItems,
+            items: result.data.items,
             sources: result.data.sources,
             tePureV17Translated:
-              language === 'te_en' && !itemsNeedTranslation(finalItems, 'te_en'),
+              language === 'te_en' && !itemsNeedTranslation(result.data.items, 'te_en'),
           };
-          setCached(
-            language === 'en' ? baseStorageKey : langStorageKey,
-            finalPayload
-          );
-          if (language !== 'en' && !itemsNeedTranslation(finalItems, language)) {
-            void getSupabaseClient().then((client) => {
-              if (client) {
-                void writeSharedCacheToSupabase(
-                  client,
-                  langCloudKey,
-                  finalPayload,
-                  'current_affairs'
-                );
-              }
-            });
-          }
+          setCached(langStorageKey, finalPayload);
+          void getSupabaseClient().then((client) => {
+            if (client) {
+              void writeDailyNewsToCloud(client, dateISO, language, finalPayload);
+            }
+          });
           setFeedCache((prev) => ({
             ...prev,
             [memKey]: {
-              items: finalItems,
-              sources: result.data.sources,
+              items: finalPayload.items,
+              sources: finalPayload.sources,
               timestamp: result.timestamp,
               isFallback: false,
               tePureV17Translated: finalPayload.tePureV17Translated,
@@ -757,13 +730,13 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         console.error('[CurrentAffairsTab] Daily CA error:', errMsg);
         setFeedErrors((prev) => ({
           ...prev,
-          [memKey]: `Live search connection interrupted for ${formatFullDate(
+          [memKey]: `Could not load ${formatFullDate(
             dateISO
-          )}. Tap Retry to reload verified updates.`,
+          )} updates right now. Tap Retry to try again.`,
         }));
         setFeedErrorReasons((prev) => ({
           ...prev,
-          [memKey]: errMsg,
+          [memKey]: sanitizeUserErrorMessage(errMsg),
         }));
       } finally {
         if (abortRef.current === controller) {
@@ -861,7 +834,9 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
           }));
           setFeedErrorReasons((prev) => ({
             ...prev,
-            [memKey]: result.errorMessage || null,
+            [memKey]: result.errorMessage
+              ? sanitizeUserErrorMessage(result.errorMessage)
+              : null,
           }));
         } else {
           setCached(storageKey, result.data);
@@ -881,13 +856,13 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         console.error('[CurrentAffairsTab] Monthly CA error:', errMsg);
         setFeedErrors((prev) => ({
           ...prev,
-          [memKey]: `Live search connection interrupted for ${formatMonthFull(
+          [memKey]: `Could not load ${formatMonthFull(
             monthISO
-          )}. Tap Retry to reload verified updates.`,
+          )} compilation. Tap Retry to reload updates.`,
         }));
         setFeedErrorReasons((prev) => ({
           ...prev,
-          [memKey]: errMsg,
+          [memKey]: sanitizeUserErrorMessage(errMsg),
         }));
       } finally {
         if (abortRef.current === controller) {
@@ -919,9 +894,10 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     fetchMonthlyCompilation,
   ]);
 
-  // Auto-translate Daily or Monthly CA items when switching language to Telugu ('te_en') or Hindi ('hi')
+  // Auto-translate Monthly CA items when switching language to Telugu ('te_en') or Hindi ('hi')
   useEffect(() => {
     if (
+      caMode === 'daily' ||
       (language !== 'te_en' && language !== 'hi') ||
       !currentFeed?.items?.length ||
       isLoadingFeed
@@ -948,17 +924,13 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     inFlightCaTranslateRef.current.add(translateKey);
     setIsTranslatingFeed(true);
 
-    const subjectSlug =
-      caMode === 'daily' ? 'all' : SUBJECT_KEY_SLUG[selectedMonthlySubject];
-    const modePrefix = caMode === 'daily' ? 'ca_d' : 'ca_m';
+    const subjectSlug = SUBJECT_KEY_SLUG[selectedMonthlySubject];
 
     void translateCaItemsBatch({
       items: currentFeed.items,
       targetLanguage: language,
-      cacheKeyPrefix: `${modePrefix}_${selectedExam}_${activePeriodKey}_${subjectSlug}`,
-      sectionName: `${
-        caMode === 'daily' ? 'Daily' : `${selectedMonthlySubject} Monthly`
-      } Current Affairs`,
+      cacheKeyPrefix: `ca_m_${selectedExam}_${activePeriodKey}_${subjectSlug}`,
+      sectionName: `${selectedMonthlySubject} Monthly Current Affairs`,
       accessToken,
     })
       .then((mergedItems) => {
@@ -967,14 +939,11 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         setFeedCache((prev) => {
           const existing = prev[cacheKey];
           if (!existing) return prev;
-          const storageKey =
-            caMode === 'daily'
-              ? getCaStorageKey(selectedDateISO, selectedExam, language)
-              : getMonthlyCaStorageKey(
-                  selectedMonthISO,
-                  selectedMonthlySubject,
-                  selectedExam
-                );
+          const storageKey = getMonthlyCaStorageKey(
+            selectedMonthISO,
+            selectedMonthlySubject,
+            selectedExam
+          );
           const nextTePureFlag =
             language === 'te_en' ? true : existing.tePureV17Translated;
           const cachePayload = {
@@ -983,19 +952,6 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             tePureV17Translated: nextTePureFlag,
           };
           setCached(storageKey, cachePayload);
-          if (caMode === 'daily') {
-            const cloudLangKey = `${selectedDateISO}_${selectedExam}_${language}_${DAILY_CA_CACHE_VERSION}`;
-            void getSupabaseClient().then((client) => {
-              if (client) {
-                void writeSharedCacheToSupabase(
-                  client,
-                  cloudLangKey,
-                  cachePayload,
-                  'current_affairs'
-                );
-              }
-            });
-          }
           return {
             ...prev,
             [cacheKey]: {
@@ -1018,7 +974,6 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     caMode,
     activePeriodKey,
     selectedExam,
-    selectedDateISO,
     selectedMonthISO,
     selectedMonthlySubject,
     accessToken,
@@ -1851,14 +1806,13 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         {caMode === 'daily' ? (
           <div className="space-y-1.5">
             <div className="text-xs font-semibold text-slate-600">
-              Select News Date (Live Grounded Digest: PIB · The Hindu · Indian Express · RBI)
+              Select News Date (Daily UPSC Digest: The Hindu · The Indian Express)
             </div>
             <div className="flex items-center gap-2 overflow-x-auto pb-1">
               {dateChips.map((chip) => {
                 const active = chip.iso === selectedDateISO;
                 const isCachedForDate = Boolean(
-                  getCached(getCaStorageKey(chip.iso, selectedExam, language)) ||
-                    getCached(getCaStorageKey(chip.iso, selectedExam, 'en'))
+                  getCached(getCaStorageKey(chip.iso, selectedExam, language))
                 );
                 return (
                   <button
@@ -2494,7 +2448,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         <section className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-3">
           <div className="text-sm font-bold text-slate-900">
             {feedErrors[cacheKey] ||
-              `No live-grounded ${activeSubject} updates loaded for ${activePeriodLabel} yet.`}
+              `No ${activeSubject} updates loaded for ${activePeriodLabel} yet.`}
           </div>
           {feedErrorReasons[cacheKey] && (
             <p className="text-xs text-slate-500 font-mono max-w-lg mx-auto break-words">
@@ -2502,7 +2456,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             </p>
           )}
           <p className="text-xs text-slate-600 max-w-lg mx-auto">
-            Verified live news from PIB, The Hindu, Indian Express, and RBI is shown here.
+            Verified UPSC & State PCS news from The Hindu and The Indian Express is shown here.
           </p>
           <button
             type="button"
@@ -2522,7 +2476,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             className="min-h-[42px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60"
           >
             <RefreshCw className={`w-4 h-4 ${isLoadingFeed ? 'animate-spin' : ''}`} aria-hidden="true" />
-            <span>Retry Live Grounded Search</span>
+            <span>Retry Loading News</span>
           </button>
         </section>
       )}

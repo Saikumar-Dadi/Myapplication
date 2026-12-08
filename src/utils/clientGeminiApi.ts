@@ -1,11 +1,6 @@
 import { ExamId, NoteLanguage } from '../types';
 
-const PRIMARY_GEMINI_MODEL = 'gemini-3.8-flash';
-const FALLBACK_GEMINI_MODELS = [
-  'gemini-3.8-flash',
-  'gemini-3.5-flash-lite',
-] as const;
-const FALLBACK_RETRY_DELAY_MS = 2000;
+const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 function getGeminiRestEndpoint(model: string): string {
   return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -40,24 +35,6 @@ function toErrorMessage(err: unknown): string {
   return String(err ?? 'Unknown error');
 }
 
-function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'));
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      window.clearTimeout(timer);
-      reject(new DOMException('Aborted', 'AbortError'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 async function inFlightDedupe<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const existing = inFlightMap.get(key);
   if (existing) {
@@ -82,15 +59,6 @@ interface GeminiRestResponse {
     content?: {
       parts?: GeminiRestPart[];
     };
-    groundingMetadata?: {
-      groundingChunks?: Array<{
-        web?: { uri?: string; title?: string };
-      }>;
-      groundingSupports?: Array<{
-        segment?: { text?: string };
-        groundingChunkIndices?: number[];
-      }>;
-    };
   }>;
   error?: {
     code?: number;
@@ -109,12 +77,11 @@ function extractRestText(data: GeminiRestResponse): string {
     .trim();
 }
 
-async function callGeminiRestOnce(
+async function callGeminiRestSingle(
   params: {
     prompt: string;
     systemInstruction?: string;
     useJsonMode?: boolean;
-    useGoogleSearch?: boolean;
     maxOutputTokens?: number;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -135,7 +102,7 @@ async function callGeminiRestOnce(
   const generationConfig: Record<string, unknown> = {
     maxOutputTokens: Math.min(params.maxOutputTokens ?? 8192, 8192),
   };
-  if (params.useJsonMode && !params.useGoogleSearch) {
+  if (params.useJsonMode) {
     generationConfig.responseMimeType = 'application/json';
   }
 
@@ -153,10 +120,6 @@ async function callGeminiRestOnce(
     body.systemInstruction = {
       parts: [{ text: params.systemInstruction }],
     };
-  }
-
-  if (params.useGoogleSearch) {
-    body.tools = [{ google_search: {} }];
   }
 
   const controller = new AbortController();
@@ -217,91 +180,7 @@ async function callGeminiRestOnce(
   }
 }
 
-function isRetryableServiceError(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  const msg = toErrorMessage(err).toLowerCase();
-  if (msg.includes('timed out after')) return false;
-  return (
-    status === 429 ||
-    status === 502 ||
-    status === 503 ||
-    status === 504 ||
-    msg.includes('429') ||
-    msg.includes('503') ||
-    msg.includes('unavailable') ||
-    msg.includes('high demand') ||
-    msg.includes('overloaded') ||
-    msg.includes('quota') ||
-    msg.includes('resource_exhausted') ||
-    msg.includes('network') ||
-    msg.includes('failed to fetch') ||
-    msg.includes('load failed')
-  );
-}
 
-function shouldFailoverModel(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  const msg = toErrorMessage(err).toLowerCase();
-  return (
-    status === 404 ||
-    isRetryableServiceError(err) ||
-    msg.includes('not_found') ||
-    msg.includes('no longer available') ||
-    msg.includes('timed out after')
-  );
-}
-
-async function callGeminiRestWithRetry(params: {
-  prompt: string;
-  systemInstruction?: string;
-  useJsonMode?: boolean;
-  useGoogleSearch?: boolean;
-  maxOutputTokens?: number;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}): Promise<{ text: string; raw: GeminiRestResponse }> {
-  let lastError: unknown = null;
-
-  for (let mIdx = 0; mIdx < FALLBACK_GEMINI_MODELS.length; mIdx += 1) {
-    const modelName = FALLBACK_GEMINI_MODELS[mIdx];
-    const maxAttempts = modelName === PRIMARY_GEMINI_MODEL ? 1 : 2;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        return await callGeminiRestOnce(params, modelName);
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') throw err;
-        lastError = err;
-
-        if (
-          modelName !== PRIMARY_GEMINI_MODEL &&
-          attempt < maxAttempts &&
-          isRetryableServiceError(err) &&
-          !params.signal?.aborted
-        ) {
-          console.warn(
-            `[clientGeminiApi] ${modelName} attempt ${attempt}/${maxAttempts} failed (${toErrorMessage(err)}), retrying after ${FALLBACK_RETRY_DELAY_MS}ms...`
-          );
-          await sleepAbortable(FALLBACK_RETRY_DELAY_MS, params.signal);
-          continue;
-        }
-
-        if (shouldFailoverModel(err) && mIdx < FALLBACK_GEMINI_MODELS.length - 1) {
-          console.warn(
-            `[clientGeminiApi] ${modelName} failed (${toErrorMessage(err)}), failing over to ${FALLBACK_GEMINI_MODELS[mIdx + 1]}...`
-          );
-          break;
-        }
-
-        throw err;
-      }
-    }
-  }
-
-  throw lastError instanceof Error
-    ? lastError
-    : new Error(toErrorMessage(lastError ?? 'All Gemini models failed.'));
-}
 
 function extractJsonObjectSafe(rawText: string): Record<string, unknown> | null {
   const trimmed = rawText.trim();
@@ -415,52 +294,23 @@ async function generateReliableClient<T>(
 ): Promise<{ data: T }> {
   const exec = async (): Promise<{ data: T }> => {
     const expectJson = options.expectJson !== false;
-    const mdPrompt = options.markdownPrompt ?? options.prompt;
-    const errors: string[] = [];
+    const { text } = await callGeminiRestSingle({
+      prompt: options.prompt,
+      systemInstruction: options.systemInstruction,
+      useJsonMode: expectJson,
+      timeoutMs: options.timeoutMs ?? 45000,
+      maxOutputTokens: options.maxOutputTokens ?? 8192,
+      signal: options.signal,
+    });
 
-    if (expectJson) {
-      try {
-        const { text } = await callGeminiRestWithRetry({
-          prompt: options.prompt,
-          systemInstruction: options.systemInstruction,
-          useJsonMode: true,
-          timeoutMs: options.timeoutMs ?? 45000,
-          maxOutputTokens: options.maxOutputTokens ?? 8192,
-          signal: options.signal,
-        });
-        const parsed = options.parseJson(text);
-        if (parsed !== null) {
-          return { data: parsed };
-        }
-        errors.push(`JSON parse returned null (len=${text.length})`);
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') throw err;
-        errors.push(`JSON: ${toErrorMessage(err)}`);
-      }
+    const parsed =
+      options.parseJson(text) ??
+      (options.parseMarkdown ? options.parseMarkdown(text) : null);
+    if (parsed !== null) {
+      return { data: parsed };
     }
 
-    try {
-      const { text } = await callGeminiRestWithRetry({
-        prompt: mdPrompt,
-        systemInstruction: options.systemInstruction,
-        useJsonMode: false,
-        timeoutMs: options.timeoutMs ?? 45000,
-        maxOutputTokens: options.maxOutputTokens ?? 8192,
-        signal: options.signal,
-      });
-      const parsed =
-        options.parseJson(text) ??
-        (options.parseMarkdown ? options.parseMarkdown(text) : null);
-      if (parsed !== null) {
-        return { data: parsed };
-      }
-      errors.push(`Markdown parse returned null (len=${text.length})`);
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') throw err;
-      errors.push(`Markdown: ${toErrorMessage(err)}`);
-    }
-
-    throw new Error(errors.join(' | ') || 'Gemini request failed.');
+    throw new Error(`Response parse returned null (len=${text.length})`);
   };
 
   if (options.dedupeKey) {
@@ -1209,82 +1059,124 @@ interface GroundedSourceLink {
   uri: string;
 }
 
-interface GroundedTextSupport {
-  text: string;
-  chunkIndices: number[];
+interface RssHeadlineItem {
+  rssIndex: number;
+  title: string;
+  sourceName: string;
+  pubDate: string;
+  link: string;
+  snippet: string;
 }
 
-function getSourceDomainRank(uri: string, title: string): number {
-  const hay = `${uri} ${title}`.toLowerCase();
-  if (
-    hay.includes('pib.gov.in') ||
-    hay.includes('rbi.org.in') ||
-    hay.includes('thehindu.com') ||
-    hay.includes('indianexpress.com') ||
-    hay.includes('livemint.com')
-  ) {
-    return 0;
-  }
-  if (
-    hay.includes('news.google.com') ||
-    hay.includes('vertexaisearch.cloud.google.com')
-  ) {
-    return 2;
-  }
-  return 1;
+const UPSC_RSS_FEEDS: Array<{ url: string; sourceName: string }> = [
+  {
+    url: 'https://api.rss2json.com/v1/api.json?rss_url=https://www.thehindu.com/news/national/feeder/default.rss',
+    sourceName: 'The Hindu',
+  },
+  {
+    url: 'https://api.rss2json.com/v1/api.json?rss_url=https://indianexpress.com/section/india/feed/',
+    sourceName: 'The Indian Express',
+  },
+];
+
+function stripHtmlTags(raw: string): string {
+  return raw
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-function extractGroundingMetadata(resp: GeminiRestResponse): {
-  sources: GroundedSourceLink[];
-  supports: GroundedTextSupport[];
-} {
-  const meta = resp?.candidates?.[0]?.groundingMetadata;
-  const chunks = Array.isArray(meta?.groundingChunks) ? meta.groundingChunks : [];
-  const rawIndexToUri = new Map<number, string>();
-  const seen = new Map<string, GroundedSourceLink>();
+function isRoutineNonExamHeadline(title: string): boolean {
+  const t = title.toLowerCase();
+  return /\b(gold rate|silver rate|horoscope|zodiac|bollywood|tollywood|box office|trailer|actress|actor|ipl|cricket score|weather update|petrol diesel price)\b/i.test(
+    t
+  );
+}
 
-  chunks.forEach((ch, rawIdx) => {
-    const uri = typeof ch?.web?.uri === 'string' ? ch.web.uri.trim() : '';
-    if (!uri || !/^https?:\/\//i.test(uri)) return;
-    rawIndexToUri.set(rawIdx, uri);
-    if (seen.has(uri)) return;
-    const title =
-      typeof ch?.web?.title === 'string' && ch.web.title.trim()
-        ? ch.web.title.trim()
-        : uri.replace(/^https?:\/\/(www\.)?/i, '').split('/')[0];
-    seen.set(uri, { title, uri });
-  });
-
-  const sortedSources = Array.from(seen.values())
-    .sort(
-      (a, b) =>
-        getSourceDomainRank(a.uri, a.title) - getSourceDomainRank(b.uri, b.title)
-    )
-    .slice(0, 16);
-
-  const uriToSortedIndex = new Map<string, number>();
-  sortedSources.forEach((src, idx) => uriToSortedIndex.set(src.uri, idx));
-
-  const rawSupports = Array.isArray(meta?.groundingSupports)
-    ? meta.groundingSupports
-    : [];
-  const supports: GroundedTextSupport[] = [];
-  for (const sup of rawSupports) {
-    const text = typeof sup?.segment?.text === 'string' ? sup.segment.text : '';
-    const mapped = Array.isArray(sup?.groundingChunkIndices)
-      ? sup.groundingChunkIndices
-          .map((idx) => {
-            const uri = rawIndexToUri.get(idx);
-            return uri ? uriToSortedIndex.get(uri) : undefined;
-          })
-          .filter((idx): idx is number => typeof idx === 'number')
-      : [];
-    if (text && mapped.length > 0) {
-      supports.push({ text, chunkIndices: mapped });
+async function fetchPublicUpscRssHeadlines(
+  parentSignal?: AbortSignal
+): Promise<{ headlines: RssHeadlineItem[]; sources: GroundedSourceLink[] }> {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
   }
+  const timer = window.setTimeout(() => controller.abort(), 9000);
 
-  return { sources: sortedSources, supports };
+  try {
+    const responses = await Promise.allSettled(
+      UPSC_RSS_FEEDS.map(async (feed) => {
+        const res = await fetch(feed.url, { signal: controller.signal });
+        if (!res.ok) return [];
+        const json = (await res.json()) as {
+          status?: string;
+          items?: Array<{
+            title?: string;
+            pubDate?: string;
+            link?: string;
+            description?: string;
+            content?: string;
+          }>;
+        };
+        const rawItems = Array.isArray(json?.items) ? json.items : [];
+        return rawItems.map((it) => ({
+          title: stripHtmlTags(String(it?.title || '')),
+          pubDate: String(it?.pubDate || '').trim(),
+          link: String(it?.link || '').trim(),
+          snippet: stripHtmlTags(
+            String(it?.description || it?.content || '')
+          ).slice(0, 220),
+          sourceName: feed.sourceName,
+        }));
+      })
+    );
+
+    const combined: Omit<RssHeadlineItem, 'rssIndex'>[] = [];
+    const seenTitles = new Set<string>();
+
+    for (const r of responses) {
+      if (r.status !== 'fulfilled') continue;
+      for (const item of r.value) {
+        if (!item.title || isRoutineNonExamHeadline(item.title)) continue;
+        const normKey = item.title.toLowerCase().slice(0, 70);
+        if (seenTitles.has(normKey)) continue;
+        seenTitles.add(normKey);
+        combined.push(item);
+      }
+    }
+
+    const capped = combined.slice(0, 14).map((item, idx) => ({
+      ...item,
+      rssIndex: idx + 1,
+    }));
+
+    const sources: GroundedSourceLink[] = capped
+      .filter((item) => /^https?:\/\//i.test(item.link))
+      .map((item) => ({
+        title: `${item.sourceName}: ${item.title}`.slice(0, 110),
+        uri: item.link,
+      }));
+
+    return { headlines: capped, sources };
+  } catch (err: unknown) {
+    if (parentSignal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    console.warn('[clientGeminiApi] RSS feed fetch fallback:', toErrorMessage(err));
+    return { headlines: [], sources: [] };
+  } finally {
+    window.clearTimeout(timer);
+    parentSignal?.removeEventListener('abort', onParentAbort);
+  }
 }
 
 function parseCaMarkdown(
@@ -1400,7 +1292,6 @@ function normalizeCaItems(params: {
   defaultDateLabel: string;
   maxItems: number;
   groundedSources: GroundedSourceLink[];
-  supports: GroundedTextSupport[];
 }) {
   const {
     rawItems,
@@ -1410,7 +1301,6 @@ function normalizeCaItems(params: {
     defaultDateLabel,
     maxItems,
     groundedSources,
-    supports,
   } = params;
   const examInfo = EXAM_META[examId];
 
@@ -1464,33 +1354,12 @@ function normalizeCaItems(params: {
   };
 
   const resolveSourceLink = (
-    headline: string,
-    coreEvents: string[],
+    _headline: string,
+    _coreEvents: string[],
     sourceName: string,
     idx: number
   ): { sourceUrl?: string; sourceTitle?: string } => {
     if (groundedSources.length === 0) return {};
-    const needle = `${headline} ${coreEvents[0] || ''}`.toLowerCase();
-    const words = needle
-      .split(/[^a-z0-9]+/)
-      .filter((w) => w.length >= 5)
-      .slice(0, 8);
-
-    for (const sup of supports) {
-      const supLower = sup.text.toLowerCase();
-      const matches = words.filter((w) => supLower.includes(w)).length;
-      if (matches >= 2 && sup.chunkIndices.length > 0) {
-        const directIdx = sup.chunkIndices.find((cIdx) => {
-          const candidate = groundedSources[cIdx];
-          return candidate && !isRedirectSource(candidate.uri);
-        });
-        const src =
-          directIdx !== undefined
-            ? groundedSources[directIdx]
-            : groundedSources[sup.chunkIndices[0]];
-        if (src) return { sourceUrl: src.uri, sourceTitle: src.title };
-      }
-    }
 
     const srcLower = sourceName.toLowerCase();
     const domainMatch = groundedSources.find((src) => {
@@ -1582,7 +1451,12 @@ function normalizeCaItems(params: {
       const headline = String(
         obj.headline ?? obj.title ?? obj.heading ?? obj.topic ?? obj.newsTitle ?? ''
       ).trim();
-      if (!headline || isGenericRoundupHeadline(headline)) return null;
+      const headlineTeEn = String(obj.headlineTeEn || '').trim();
+      const headlineHi = String(obj.headlineHi || '').trim();
+      const effectiveHeadline = headline || headlineTeEn || headlineHi;
+      if (!effectiveHeadline || isGenericRoundupHeadline(effectiveHeadline)) {
+        return null;
+      }
 
       const date = String(
         obj.date ?? obj.published ?? obj.publishedDate ?? defaultDateLabel
@@ -1597,9 +1471,13 @@ function normalizeCaItems(params: {
           obj.staticLinkage ??
           `${subject === 'All Subjects' ? 'GS Current Affairs' : subject} -> Core Syllabus`
       ).trim();
+      const staticSyllabusLinkTeEn = String(
+        obj.staticSyllabusLinkTeEn || ''
+      ).trim();
+      const staticSyllabusLinkHi = String(obj.staticSyllabusLinkHi || '').trim();
       const itemSubject = resolveCanonicalSubject(
         obj.subject ?? obj.category,
-        headline,
+        effectiveHeadline,
         staticSyllabusLink
       );
 
@@ -1619,7 +1497,10 @@ function normalizeCaItems(params: {
         4
       ).filter((b) => !isPlaceholderBullet(b));
 
-      const coreEventTeEn = cleanBullets(obj.coreEventTeEn ?? obj.bulletsTeEn, 4);
+      const coreEventTeEn = cleanBullets(
+        obj.coreEventTeEn ?? obj.bulletsTeEn ?? obj.coreEventTe,
+        4
+      );
       const coreEventHi = cleanBullets(obj.coreEventHi, 4);
       const prelimsFactSheetEn = cleanBullets(
         obj.prelimsFactSheetEn ??
@@ -1660,26 +1541,42 @@ function normalizeCaItems(params: {
           ? rawCoreBullets
           : prelimsFactSheetEn.length > 0
           ? prelimsFactSheetEn
+          : coreEventTeEn.length > 0
+          ? coreEventTeEn
+          : coreEventHi.length > 0
+          ? coreEventHi
           : examTakeawayEn
           ? [examTakeawayEn]
+          : examTakeawayTeEn
+          ? [examTakeawayTeEn]
+          : examTakeawayHi
+          ? [examTakeawayHi]
           : [];
 
       if (coreEventEn.length === 0) return null;
+
+      const rssIdxNum = Number(obj.rssIndex);
+      const matchedRssSource =
+        Number.isInteger(rssIdxNum) &&
+        rssIdxNum >= 1 &&
+        rssIdxNum <= groundedSources.length
+          ? groundedSources[rssIdxNum - 1]
+          : undefined;
 
       const explicitUrl =
         typeof obj.sourceUrl === 'string' && /^https?:\/\//i.test(obj.sourceUrl)
           ? obj.sourceUrl.trim()
           : typeof obj.url === 'string' && /^https?:\/\//i.test(obj.url)
           ? obj.url.trim()
-          : undefined;
+          : matchedRssSource?.uri;
       const explicitTitle =
         typeof obj.sourceTitle === 'string' && obj.sourceTitle.trim()
           ? obj.sourceTitle.trim()
-          : undefined;
+          : matchedRssSource?.title;
       const resolved =
         explicitUrl && !isRedirectSource(explicitUrl)
           ? { sourceUrl: explicitUrl, sourceTitle: explicitTitle }
-          : resolveSourceLink(headline, coreEventEn, sourceName, idx);
+          : resolveSourceLink(effectiveHeadline, coreEventEn, sourceName, idx);
 
       let cleanSourceTitle = resolved.sourceTitle;
       if (resolved.sourceUrl && !cleanSourceTitle) {
@@ -1693,19 +1590,27 @@ function normalizeCaItems(params: {
 
       return {
         id: `${keyPrefix}-${examId}-${idx}-${Date.now()}`,
-        headline,
+        headline: effectiveHeadline,
+        ...(headlineTeEn ? { headlineTeEn } : {}),
+        ...(headlineHi ? { headlineHi } : {}),
         date,
         subject: itemSubject,
         sourceName,
         ...(resolved.sourceUrl ? { sourceUrl: resolved.sourceUrl } : {}),
         ...(cleanSourceTitle ? { sourceTitle: cleanSourceTitle } : {}),
         staticSyllabusLink,
+        ...(staticSyllabusLinkTeEn ? { staticSyllabusLinkTeEn } : {}),
+        ...(staticSyllabusLinkHi ? { staticSyllabusLinkHi } : {}),
         coreEventEn,
         coreEventTeEn: coreEventTeEn.length > 0 ? coreEventTeEn : coreEventEn,
         ...(coreEventHi.length > 0 ? { coreEventHi } : {}),
         prelimsFactSheetEn:
           prelimsFactSheetEn.length > 0
             ? prelimsFactSheetEn
+            : prelimsFactSheetTeEn.length > 0
+            ? prelimsFactSheetTeEn
+            : prelimsFactSheetHi.length > 0
+            ? prelimsFactSheetHi
             : [`Published ${date} · Linked to ${staticSyllabusLink}`],
         prelimsFactSheetTeEn:
           prelimsFactSheetTeEn.length > 0
@@ -1723,6 +1628,8 @@ function normalizeCaItems(params: {
         ...(prelimsTrapsHi.length > 0 ? { prelimsTrapsHi } : {}),
         examTakeawayEn:
           examTakeawayEn ||
+          examTakeawayTeEn ||
+          examTakeawayHi ||
           `Important for ${examInfo.label} Prelims & Mains governance analysis.`,
         examTakeawayTeEn:
           examTakeawayTeEn ||
@@ -1742,182 +1649,7 @@ function normalizeCaItems(params: {
     .slice(0, maxItems);
 }
 
-async function translateCaItemsClient(
-  items: Array<Record<string, unknown>>,
-  targetLang: 'te_en' | 'hi',
-  dedupeKey: string,
-  signal?: AbortSignal
-): Promise<Array<Record<string, unknown>>> {
-  const isHindi = targetLang === 'hi';
-  const scriptRegex = isHindi ? /[\u0900-\u097F]/ : /[\u0C00-\u0C7F]/;
 
-  const payloadToTranslate = items.map((item, idx) => ({
-    idx,
-    headline: String(item.headline || ''),
-    staticSyllabusLink: String(item.staticSyllabusLink || ''),
-    coreEvent: Array.isArray(item.coreEventEn) ? item.coreEventEn : [],
-    prelimsFactSheet: Array.isArray(item.prelimsFactSheetEn)
-      ? item.prelimsFactSheetEn
-      : [],
-    prelimsTraps: Array.isArray(item.prelimsTrapsEn) ? item.prelimsTrapsEn : [],
-    examTakeaway: String(item.examTakeawayEn || ''),
-    mainsPoints: Array.isArray(item.mainsPointsEn) ? item.mainsPointsEn : [],
-  }));
-
-  const prompt = isHindi
-    ? [
-        `Translate every item in the JSON array below into authoritative UPSC/NCERT/Drishti IAS standard Hindi (देवनागरी लिपि), keeping Constitutional Articles, Acts, Ministries, and English exam keywords in brackets where helpful.`,
-        `CRITICAL RULES:`,
-        `- Preserve exact array length (${payloadToTranslate.length}), exact "idx", and exact JSON keys ("idx", "headline", "staticSyllabusLink", "coreEvent", "prelimsFactSheet", "prelimsTraps", "examTakeaway", "mainsPoints").`,
-        `- Translate "headline" and "staticSyllabusLink" into natural Hindi too.`,
-        `- Output ONLY a valid JSON array.`,
-        '',
-        JSON.stringify(payloadToTranslate),
-      ].join('\n')
-    : [
-        `Translate and rewrite every item in the JSON array below into natural, authoritative Telugu Akademi & Eenadu editorial standard Telugu (తెలుగు లిపి) suitable for UPSC, APPSC Group-1/2, and TGPSC aspirants.`,
-        `CRITICAL RULES:`,
-        `- Preserve exact array length (${payloadToTranslate.length}), exact "idx", and exact JSON keys ("idx", "headline", "staticSyllabusLink", "coreEvent", "prelimsFactSheet", "prelimsTraps", "examTakeaway", "mainsPoints").`,
-        `- Translate "headline" and "staticSyllabusLink" into crisp, authentic Telugu too.`,
-        `- Keep English technical terms in brackets ONLY once where needed so sentences flow naturally in Telugu.`,
-        `- Output ONLY a valid JSON array.`,
-        '',
-        JSON.stringify(payloadToTranslate),
-      ].join('\n');
-
-  const sysInst = isHindi
-    ? 'You are a senior Drishti IAS Hindi Current Affairs editor. Always return a valid JSON array preserving keys and producing natural Devanagari Hindi script.'
-    : 'You are a senior Telugu Akademi and Eenadu Current Affairs editor. Always return a valid JSON array preserving keys and producing natural Telugu script.';
-
-  const parseTranslatedArray = (
-    rawText: string
-  ): Array<Record<string, unknown>> | null => {
-    const arr = extractJsonArraySafe(rawText);
-    if (!arr || arr.length === 0) return null;
-    if (!scriptRegex.test(JSON.stringify(arr))) return null;
-    return arr.filter((x): x is Record<string, unknown> =>
-      Boolean(x && typeof x === 'object')
-    );
-  };
-
-  try {
-    const { data: translatedArr } = await generateReliableClient<
-      Array<Record<string, unknown>>
-    >({
-      dedupeKey: `ca_tr_${targetLang}::${dedupeKey}`,
-      systemInstruction: sysInst,
-      prompt,
-      markdownPrompt: prompt,
-      timeoutMs: 32000,
-      signal,
-      parseJson: parseTranslatedArray,
-      parseMarkdown: parseTranslatedArray,
-    });
-
-    return items.map((orig, idx) => {
-      const tr =
-        translatedArr.find((t) => Number(t.idx) === idx) || translatedArr[idx];
-      if (!tr) return orig;
-      const asArr = (val: unknown, fallback: unknown): string[] =>
-        Array.isArray(val) && val.length > 0
-          ? val.map((v) => String(v || '').trim()).filter(Boolean)
-          : Array.isArray(fallback)
-          ? fallback.map((v) => String(v || '').trim()).filter(Boolean)
-          : [];
-      const asStr = (val: unknown, fallback: unknown): string =>
-        typeof val === 'string' && val.trim()
-          ? val.trim()
-          : typeof fallback === 'string'
-          ? fallback
-          : '';
-
-      if (isHindi) {
-        return {
-          ...orig,
-          headlineHi: asStr(tr.headline, orig.headline),
-          staticSyllabusLinkHi: asStr(
-            tr.staticSyllabusLink,
-            orig.staticSyllabusLink
-          ),
-          coreEventHi: asArr(tr.coreEvent, orig.coreEventEn),
-          prelimsFactSheetHi: asArr(tr.prelimsFactSheet, orig.prelimsFactSheetEn),
-          prelimsTrapsHi: asArr(tr.prelimsTraps, orig.prelimsTrapsEn),
-          examTakeawayHi: asStr(tr.examTakeaway, orig.examTakeawayEn),
-          mainsPointsHi: asArr(tr.mainsPoints, orig.mainsPointsEn),
-        };
-      }
-      return {
-        ...orig,
-        headlineTeEn: asStr(tr.headline, orig.headline),
-        staticSyllabusLinkTeEn: asStr(
-          tr.staticSyllabusLink,
-          orig.staticSyllabusLink
-        ),
-        coreEventTeEn: asArr(tr.coreEvent, orig.coreEventEn),
-        prelimsFactSheetTeEn: asArr(
-          tr.prelimsFactSheet,
-          orig.prelimsFactSheetEn
-        ),
-        prelimsTrapsTeEn: asArr(tr.prelimsTraps, orig.prelimsTrapsEn),
-        examTakeawayTeEn: asStr(tr.examTakeaway, orig.examTakeawayEn),
-        mainsPointsTeEn: asArr(tr.mainsPoints, orig.mainsPointsEn),
-      };
-    });
-  } catch (err) {
-    console.warn('[clientGeminiApi] CA translation skipped:', err);
-    return items;
-  }
-}
-
-async function generateGroundedSearchItems<T>(params: {
-  dedupeKey: string;
-  systemInstruction: string;
-  prompt: string;
-  markdownPrompt: string;
-  timeoutMs: number;
-  maxOutputTokens: number;
-  signal?: AbortSignal;
-  parseJson: (raw: string) => T | null;
-  parseMarkdown: (raw: string) => T | null;
-}): Promise<{
-  data: T;
-  sources: GroundedSourceLink[];
-  supports: GroundedTextSupport[];
-  grounded: boolean;
-}> {
-  return inFlightDedupe(params.dedupeKey, async () => {
-    const attempts = [params.prompt, params.markdownPrompt];
-    const errors: string[] = [];
-
-    for (const attemptPrompt of attempts) {
-      try {
-        const { text, raw } = await callGeminiRestWithRetry({
-          prompt: attemptPrompt,
-          systemInstruction: params.systemInstruction,
-          useJsonMode: false,
-          useGoogleSearch: true,
-          timeoutMs: params.timeoutMs,
-          maxOutputTokens: params.maxOutputTokens,
-          signal: params.signal,
-        });
-        const parsed =
-          params.parseJson(text) ?? params.parseMarkdown(text);
-        if (parsed !== null) {
-          const { sources, supports } = extractGroundingMetadata(raw);
-          return { data: parsed, sources, supports, grounded: true };
-        }
-        errors.push(`Grounded response parse returned null (len=${text.length})`);
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') throw err;
-        errors.push(toErrorMessage(err));
-      }
-    }
-
-    throw new Error(
-      errors.join(' | ') || 'Google Search grounded request failed.'
-    );
-  });
-}
 
 async function handleStudyPlan(body: Record<string, unknown>, signal?: AbortSignal) {
   const { examId, startDateISO, examDateISO, dailyHours } = body;
@@ -2378,64 +2110,120 @@ async function handleCurrentAffairsFetch(
   const examInfo = EXAM_META[examId];
   const isStatePsc =
     examId === 'APPSC_G1' || examId === 'APPSC_G2' || examId === 'TGPSC';
-  const searchQuerySpec = `India current affairs news PIB The Hindu Indian Express RBI ${fullReadableDate}`;
+
+  const { headlines: rssHeadlines, sources: rssSources } =
+    await fetchPublicUpscRssHeadlines(signal);
+
+  const rssContextBlock =
+    rssHeadlines.length > 0
+      ? [
+          `LIVE PUBLIC UPSC RSS HEADLINES (The Hindu & The Indian Express):`,
+          JSON.stringify(
+            rssHeadlines.map((h) => ({
+              rssIndex: h.rssIndex,
+              source: h.sourceName,
+              pubDate: h.pubDate,
+              title: h.title,
+              snippet: h.snippet,
+            })),
+            null,
+            2
+          ),
+          `Select the TOP 6 to 8 most UPSC / APPSC / TGPSC exam-relevant policy, economy, polity, environment, science, or international headlines from the RSS list above (and include matching "rssIndex" for each item so the original article link attaches automatically).`,
+        ].join('\n')
+      : [
+          `Compile the TOP 6 to 8 exam-relevant Indian & global current affairs developments for ${fullReadableDate} relevant to ${examInfo.fullName} covering Union Cabinet/PIB releases, Supreme Court rulings, RBI monetary/banking updates, major science/environment news, and international summits.`,
+        ].join('\n');
+
+  const languageFormatBlock =
+    reqLang === 'te_en'
+      ? [
+          `LANGUAGE REQUIREMENT (TELUGU AKADEMI EDITORIAL STANDARD):`,
+          `Write ALL analysis fields in natural, authoritative Telugu script (తెలుగు లిపి): "headlineTeEn", "staticSyllabusLinkTeEn", "coreEventTeEn", "prelimsFactSheetTeEn", "prelimsTrapsTeEn", "examTakeawayTeEn", "mainsPointsTeEn".`,
+          `Also keep a concise English "headline" and "rssIndex" (if matched from RSS) and "staticSyllabusLink" for indexing.`,
+        ].join('\n')
+      : reqLang === 'hi'
+      ? [
+          `LANGUAGE REQUIREMENT (DRISHTI IAS / UPSC STANDARD HINDI):`,
+          `Write ALL analysis fields in authoritative Hindi Devanagari script (देवनागरी लिपि): "headlineHi", "staticSyllabusLinkHi", "coreEventHi", "prelimsFactSheetHi", "prelimsTrapsHi", "examTakeawayHi", "mainsPointsHi".`,
+          `Also keep a concise English "headline" and "rssIndex" (if matched from RSS) and "staticSyllabusLink" for indexing.`,
+        ].join('\n')
+      : `LANGUAGE REQUIREMENT: Write all fields in crisp, authoritative UPSC/APPSC exam English.`;
+
+  const jsonSchemaBlock =
+    reqLang === 'te_en'
+      ? `[
+  {
+    "rssIndex": 1,
+    "headline": "concise English headline",
+    "headlineTeEn": "తెలుగులో స్పష్టమైన వార్త శీర్షిక",
+    "date": "${fullReadableDate}",
+    "subject": "Polity & Governance | Economy & Banking | Environment & Ecology | Science & Tech | International Relations | AP/TS State Affairs",
+    "sourceName": "Source: The Hindu | Source: The Indian Express | Source: PIB | Source: RBI",
+    "staticSyllabusLink": "Subject -> Connected Syllabus Topic",
+    "staticSyllabusLinkTeEn": "విషయం -> సంబంధిత సిలబస్ అంశం",
+    "coreEventTeEn": ["తెలుగులో 3 ముఖ్య పరీక్షా సంబంధిత వాస్తవాలు"],
+    "prelimsFactSheetTeEn": ["తెలుగులో 2 నుండి 3 ప్రిలిమ్స్ ముఖ్యాంశాలు (చట్టాలు/ఆర్టికల్స్/సంఖ్యలు)"],
+    "prelimsTrapsTeEn": ["తెలుగులో 1-2 సాధారణ పరీక్షా ట్రాప్‌లు"],
+    "examTakeawayTeEn": "మెయిన్స్ సమాధాన విశ్లేషణ సారాంశం (2 వాక్యాలు)",
+    "mainsPointsTeEn": ["GS పేపర్ ప్రాముఖ్యత మరియు ముందున్న మార్గం"]
+  }
+]`
+      : reqLang === 'hi'
+      ? `[
+  {
+    "rssIndex": 1,
+    "headline": "concise English headline",
+    "headlineHi": "हिंदी में स्पष्ट समाचार शीर्षक",
+    "date": "${fullReadableDate}",
+    "subject": "Polity & Governance | Economy & Banking | Environment & Ecology | Science & Tech | International Relations | AP/TS State Affairs",
+    "sourceName": "Source: The Hindu | Source: The Indian Express | Source: PIB | Source: RBI",
+    "staticSyllabusLink": "Subject -> Connected Syllabus Topic",
+    "staticSyllabusLinkHi": "विषय -> संबंधित पाठ्यक्रम विषय",
+    "coreEventHi": ["हिंदी में 3 मुख्य परीक्षा-उपयोगी तथ्य"],
+    "prelimsFactSheetHi": ["हिंदी में 2 से 3 प्रारंभिक परीक्षा तथ्य (अनुच्छेद/अधिनियम/आंकड़े)"],
+    "prelimsTrapsHi": ["हिंदी में 1-2 सामान्य परीक्षा ट्रैप"],
+    "examTakeawayHi": "मुख्य परीक्षा उत्तर-लेखन विश्लेषण (2 पंक्तियाँ)",
+    "mainsPointsHi": ["GS पेपर महत्व और आगे की राह"]
+  }
+]`
+      : `[
+  {
+    "rssIndex": 1,
+    "headline": "specific factual news headline",
+    "date": "${fullReadableDate}",
+    "subject": "Polity & Governance | Economy & Banking | Environment & Ecology | Science & Tech | International Relations | AP/TS State Affairs",
+    "sourceName": "Source: The Hindu | Source: The Indian Express | Source: PIB | Source: RBI",
+    "staticSyllabusLink": "Subject -> Specific Connected Topic / Article / Act",
+    "coreEventEn": ["3 to 4 crisp exam-ready bullets explaining facts, numbers, and policy details"],
+    "prelimsFactSheetEn": ["2 to 3 punchy Prelims facts: ministries, statutes, articles, dates, or indices"],
+    "prelimsTrapsEn": ["1 to 2 likely UPSC/PSC examiner traps on this topic"],
+    "examTakeawayEn": "Mains Answer-Writing Blueprint: significance, governance linkage, and way forward (2 lines)",
+    "mainsPointsEn": ["GS Paper tag + key significance/challenge bullet", "Way forward / committee recommendation bullet"]
+  }
+]`;
 
   const prompt = [
-    `Execute a live Google Search in English for: "${searchQuerySpec}".`,
-    `Extract ONLY specific real-world government policies, Supreme Court judgments, RBI/economic decisions, international summits, or science/environment events published on ${fullReadableDate}. NEVER return generic coaching roundup titles like 'Daily Editorial Analysis' or 'Current Affairs Roundup', and NEVER write placeholder text like 'Reported via...'.`,
-    `Compile the TOP 6 to 8 specific real news developments published on ${fullReadableDate} relevant to ${examInfo.fullName}:`,
+    rssContextBlock,
+    `Target Exam: ${examInfo.fullName}.`,
     `Allowed "subject" tags: "Polity & Governance", "Economy & Banking", "Environment & Ecology", "Science & Tech", "International Relations", "AP/TS State Affairs".`,
-    `Include Union Cabinet/PIB releases, Supreme Court rulings, RBI monetary/banking decisions, major science/space/environment updates, international summits${
-      isStatePsc
-        ? ', and Andhra Pradesh / Telangana state governance & welfare policies'
-        : ''
-    }. Strictly EXCLUDE entertainment, celebrity gossip, routine crime, coaching compilations, and sports trivia.`,
-    `OUTPUT FORMAT CRITICAL RULE: Output ONLY a JSON array inside \`\`\`json ... \`\`\` markdown fences. Every object must have this exact structure:`,
-    '```json',
-    '[',
-    '  {',
-    '    "headline": "specific factual news headline",',
-    `    "date": "${fullReadableDate}",`,
-    '    "subject": "Polity & Governance | Economy & Banking | Environment & Ecology | Science & Tech | International Relations | AP/TS State Affairs",',
-    '    "sourceName": "Source: PIB | Source: The Hindu | Source: The Indian Express | Source: RBI | Source: Livemint",',
-    '    "staticSyllabusLink": "Subject -> Specific Connected Topic / Article / Act",',
-    `    "coreEventEn": ["3 to 4 crisp exam-ready bullets explaining actual facts, numbers, and policy details of the ${fullReadableDate} news event"],`,
-    '    "prelimsFactSheetEn": ["2 to 3 punchy Prelims facts: ministries, statutes, articles, dates, indices, or numbers"],',
-    '    "prelimsTrapsEn": ["1 to 2 likely UPSC/PSC examiner traps on this topic"],',
-    '    "examTakeawayEn": "Mains Answer-Writing Blueprint: significance, governance linkage, and balanced way forward (2 lines)",',
-    '    "mainsPointsEn": ["GS Paper tag + key significance/challenge bullet", "Way forward / committee recommendation bullet"]',
-    '  }',
-    ']',
-    '```',
-  ].join('\n');
+    isStatePsc
+      ? `Prioritize Andhra Pradesh / Telangana governance & policy items alongside national UPSC developments.`
+      : '',
+    `Strictly EXCLUDE entertainment, celebrity gossip, routine crime, gold price updates, and coaching compilations.`,
+    languageFormatBlock,
+    `OUTPUT FORMAT: Return ONLY a valid JSON array matching this exact shape:\n${jsonSchemaBlock}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
-  const markdownPrompt = [
-    `Search in English: "${searchQuerySpec}" for ${examInfo.fullName}.`,
-    `Extract ONLY specific real-world government policies, Supreme Court judgments, RBI/economic decisions, international summits, or science/environment events published on ${fullReadableDate}.`,
-    `Use "## Item 1: Headline" .. "## Item 8: Headline" with exact lines under each:`,
-    `- Published: ${fullReadableDate}`,
-    `- Subject: Polity & Governance (or Economy & Banking / Environment & Ecology / Science & Tech / International Relations / AP/TS State Affairs)`,
-    `- Source: Source: PIB (or Source: The Hindu / Source: The Indian Express / Source: RBI / Source: Livemint)`,
-    `- Syllabus Link: Subject -> Connected Topic`,
-    `- Core Event: factual point 1 with numbers/policy details; factual point 2; factual point 3`,
-    `- Prelims Facts: key fact 1; key fact 2`,
-    `- Prelims Traps: common examiner trap`,
-    `- Exam Takeaway: Mains Answer-Writing Blueprint summary`,
-  ].join('\n');
-
-  const {
-    data: rawItems,
-    sources: groundedSources,
-    supports,
-    grounded,
-  } = await generateGroundedSearchItems<unknown[]>({
-    dedupeKey: `ca_daily::${targetDateISO}::${examId}`,
+  const { data: rawItems } = await generateReliableClient<unknown[]>({
+    dedupeKey: `ca_daily::${targetDateISO}::${reqLang}`,
     systemInstruction:
-      'You are an expert Indian UPSC/APPSC/TGPSC current affairs editor. Always search in English using live Google Search and output valid JSON inside ```json ... ``` fences.',
+      'You are an authoritative Indian UPSC/APPSC/TGPSC current affairs editor. Format real public news headlines into crisp, high-yield exam notes in a single JSON array.',
     prompt,
-    markdownPrompt,
-    timeoutMs: 36000,
-    maxOutputTokens: 6144,
+    timeoutMs: 45000,
+    maxOutputTokens: 8192,
     signal,
     parseJson: (rawText) => {
       const arr = extractJsonArraySafe(rawText);
@@ -2447,8 +2235,7 @@ async function handleCurrentAffairsFetch(
         subject: 'All Subjects',
         defaultDateLabel: fullReadableDate,
         maxItems: 8,
-        groundedSources: [],
-        supports: [],
+        groundedSources: rssSources,
       });
       return preview.length > 0 ? arr : null;
     },
@@ -2463,32 +2250,19 @@ async function handleCurrentAffairsFetch(
     subject: 'All Subjects',
     defaultDateLabel: fullReadableDate,
     maxItems: 8,
-    groundedSources,
-    supports,
+    groundedSources: rssSources,
   });
 
   if (items.length === 0) {
     throw new Error('Could not parse valid Current Affairs items from model response.');
   }
 
-  const enPayload = {
+  return {
     items,
-    sources: groundedSources,
-    grounded,
+    sources: rssSources,
+    grounded: rssSources.length > 0,
     exactDate: fullReadableDate,
   };
-
-  if (reqLang === 'te_en' || reqLang === 'hi') {
-    const translatedItems = await translateCaItemsClient(
-      items as Array<Record<string, unknown>>,
-      reqLang,
-      `${targetDateISO}_${examId}_${reqLang}`,
-      signal
-    );
-    return { ...enPayload, items: translatedItems };
-  }
-
-  return enPayload;
 }
 
 async function handleCurrentAffairsMonthly(
@@ -2519,59 +2293,50 @@ async function handleCurrentAffairsMonthly(
 
   const examInfo = EXAM_META[examId];
   const isApTsSubject = subject === 'AP/TS State Affairs';
-  const searchSites = isApTsSubject
-    ? `site:pib.gov.in OR site:thehindu.com OR site:indianexpress.com OR site:ap.gov.in OR site:telangana.gov.in "${fullMonthLabel}"`
-    : `site:pib.gov.in OR site:thehindu.com OR site:indianexpress.com OR site:rbi.org.in "${fullMonthLabel}"`;
+  const currentMonthISO = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 7);
+  const rssResult =
+    monthISO === currentMonthISO
+      ? await fetchPublicUpscRssHeadlines(signal)
+      : { headlines: [], sources: [] };
 
   const prompt = [
-    `Compile the Monthly Current Affairs Magazine for ${fullMonthLabel} using live Google Search (${searchSites}) strictly for the subject "${subject}" tailored to ${examInfo.fullName}.`,
-    `Select the TOP 8 to 10 most important, highest-exam-yield developments from across the entire month of ${fullMonthLabel}${
+    `Compile the Monthly Current Affairs Magazine for ${fullMonthLabel} strictly for the subject "${subject}" tailored to ${examInfo.fullName}.`,
+    rssResult.headlines.length > 0
+      ? `Recent public RSS headlines for reference:\n${rssResult.headlines
+          .slice(0, 10)
+          .map((h) => `- [${h.sourceName}] ${h.title}`)
+          .join('\n')}`
+      : '',
+    `Select the TOP 8 most important, high-exam-yield developments from ${fullMonthLabel}${
       isApTsSubject
-        ? ' covering Andhra Pradesh and Telangana government policies, budgets, welfare schemes, cabinet approvals, Polavaram/irrigation, industrial corridors, and state PSC milestones'
+        ? ' covering Andhra Pradesh and Telangana government policies, budgets, welfare schemes, cabinet approvals, irrigation, industrial corridors, and state PSC milestones'
         : ''
     }.`,
-    `STRICT MONTH INTEGRITY: Every compiled item must genuinely belong to ${fullMonthLabel} and cite its real source ('Source: PIB', 'Source: The Hindu', 'Source: The Indian Express', 'Source: RBI', or 'Source: State Govt Portal').`,
-    `OUTPUT FORMAT CRITICAL RULE: Output ONLY a JSON array inside \`\`\`json ... \`\`\` markdown fences, where every object has this exact structure:`,
-    '```json',
-    '[',
-    '  {',
-    '    "headline": "concise high-yield headline",',
-    `    "date": "actual date or week in ${shortMonthLabel} (e.g. 14 ${shortMonthLabel})",`,
-    '    "sourceName": "Source: PIB | Source: The Hindu | Source: The Indian Express | Source: RBI",',
-    '    "staticSyllabusLink": "Subject -> Specific Connected Topic / Article / Act",',
-    `    "coreEventEn": ["2 to 3 crisp factual bullets summarizing the ${fullMonthLabel} development"],`,
-    '    "prelimsFactSheetEn": ["2 to 3 punchy Prelims facts: ministries, statutes, articles, dates, indices, or numerical limits"],',
-    '    "prelimsTrapsEn": ["1 to 2 likely UPSC/PSC statement traps examiners use on this topic"],',
-    '    "examTakeawayEn": "Mains Answer-Writing Blueprint: significance, governance linkage, and balanced way forward (2 lines)",',
-    '    "mainsPointsEn": ["GS Paper tag + key significance/challenge bullet", "Way forward / committee recommendation bullet"]',
-    '  }',
-    ']',
-    '```',
-  ].join('\n');
+    `OUTPUT FORMAT: Return ONLY a valid JSON array where every object has this exact structure:`,
+    `[
+  {
+    "headline": "concise high-yield headline",
+    "date": "actual date or week in ${shortMonthLabel} (e.g. 14 ${shortMonthLabel})",
+    "sourceName": "Source: PIB | Source: The Hindu | Source: The Indian Express | Source: RBI",
+    "staticSyllabusLink": "Subject -> Specific Connected Topic / Article / Act",
+    "coreEventEn": ["2 to 3 crisp factual bullets summarizing the ${fullMonthLabel} development"],
+    "prelimsFactSheetEn": ["2 to 3 punchy Prelims facts: ministries, statutes, articles, dates, indices, or numerical limits"],
+    "prelimsTrapsEn": ["1 to 2 likely UPSC/PSC statement traps examiners use on this topic"],
+    "examTakeawayEn": "Mains Answer-Writing Blueprint: significance, governance linkage, and balanced way forward (2 lines)",
+    "mainsPointsEn": ["GS Paper tag + key significance/challenge bullet", "Way forward / committee recommendation bullet"]
+  }
+]`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
-  const markdownPrompt = [
-    `Monthly Compilation for ${fullMonthLabel} (${searchSites}) — Subject: "${subject}" for ${examInfo.fullName}.`,
-    `Compile 8 to 10 major developments from ${fullMonthLabel}. Use "## Item 1: Headline" .. "## Item 10: Headline" with exact lines:`,
-    `- Date: actual date in ${shortMonthLabel}`,
-    `- Source: Source: PIB (or The Hindu / Indian Express / RBI)`,
-    `- Syllabus Link: Subject -> Connected Topic`,
-    `- Core Event: point 1; point 2`,
-    `- Prelims Facts: fact 1; fact 2`,
-    `- Prelims Traps: examiner trap`,
-    `- Exam Takeaway: Mains Answer-Writing Blueprint summary`,
-  ].join('\n');
-
-  const {
-    data: rawItems,
-    sources: groundedSources,
-    supports,
-    grounded,
-  } = await generateGroundedSearchItems<unknown[]>({
+  const { data: rawItems } = await generateReliableClient<unknown[]>({
     dedupeKey: `ca_monthly::${monthISO}::${examId}::${subject}`,
-    systemInstruction: `You are an expert Indian UPSC/APPSC/TGPSC monthly current affairs magazine editor. Compile the top 8 to 10 exam-relevant developments across ${fullMonthLabel} with live web search grounding and output JSON inside \`\`\`json ... \`\`\` fences.`,
+    systemInstruction: `You are an expert Indian UPSC/APPSC/TGPSC monthly current affairs magazine editor. Output a single valid JSON array of 8 exam-relevant developments for ${fullMonthLabel}.`,
     prompt,
-    markdownPrompt,
-    timeoutMs: 38000,
+    timeoutMs: 45000,
     maxOutputTokens: 8192,
     signal,
     parseJson: (rawText) => {
@@ -2584,8 +2349,7 @@ async function handleCurrentAffairsMonthly(
         subject,
         defaultDateLabel: shortMonthLabel,
         maxItems: 10,
-        groundedSources: [],
-        supports: [],
+        groundedSources: rssResult.sources,
       });
       return preview.length > 0 ? arr : null;
     },
@@ -2600,15 +2364,19 @@ async function handleCurrentAffairsMonthly(
     subject,
     defaultDateLabel: shortMonthLabel,
     maxItems: 10,
-    groundedSources,
-    supports,
+    groundedSources: rssResult.sources,
   });
 
   if (items.length === 0) {
     throw new Error('Could not compile Monthly Current Affairs from model response.');
   }
 
-  return { items, sources: groundedSources, grounded, monthLabel: fullMonthLabel };
+  return {
+    items,
+    sources: rssResult.sources,
+    grounded: rssResult.sources.length > 0,
+    monthLabel: fullMonthLabel,
+  };
 }
 
 async function handleCurrentAffairsQuiz(

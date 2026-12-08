@@ -939,17 +939,83 @@ export async function grantProAccessToUserByEmail(
   }
 }
 
+const unavailableCacheTables = new Set<string>();
+
+function isMissingTableOrSchemaError(error: {
+  code?: string;
+  message?: string;
+  status?: number;
+} | null): boolean {
+  if (!error) return false;
+  const code = String(error.code || '').toUpperCase();
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    error.status === 404 ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table') ||
+    msg.includes('schema cache')
+  );
+}
+
+function isColumnMismatchError(error: {
+  code?: string;
+  message?: string;
+} | null): boolean {
+  if (!error) return false;
+  const code = String(error.code || '').toUpperCase();
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('column') ||
+    msg.includes('on conflict')
+  );
+}
+
+function slugCachePart(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 96);
+}
+
+export function buildDailyNewsCacheKey(
+  dateISO: string,
+  language: NoteLanguage
+): string {
+  return `${dateISO.trim()}_${language}`;
+}
+
+export function buildChapterNotesCacheKey(
+  subject: string,
+  chapter: string,
+  language: NoteLanguage
+): string {
+  return `${slugCachePart(subject || 'general')}__${slugCachePart(chapter || 'chapter')}__${language}`;
+}
+
 export async function readSharedCacheFromSupabase<T>(
   client: SupabaseClient,
   cacheKey: string
 ): Promise<T | null> {
+  if (unavailableCacheTables.has('cached_content')) return null;
   try {
     const { data, error } = await client
       .from('cached_content')
       .select('*')
       .eq('cache_key', cacheKey)
       .maybeSingle();
-    if (error || !data) return null;
+    if (error) {
+      if (isMissingTableOrSchemaError(error)) {
+        unavailableCacheTables.add('cached_content');
+      }
+      return null;
+    }
+    if (!data) return null;
     const row = data as Record<string, unknown>;
     const payload = row.content ?? row.data ?? row.payload;
     if (payload && typeof payload === 'object') {
@@ -967,6 +1033,7 @@ export async function writeSharedCacheToSupabase(
   payload: unknown,
   contentType: string
 ): Promise<void> {
+  if (unavailableCacheTables.has('cached_content')) return;
   try {
     const { error } = await client.from('cached_content').upsert(
       {
@@ -978,6 +1045,10 @@ export async function writeSharedCacheToSupabase(
       { onConflict: 'cache_key' }
     );
     if (error) {
+      if (isMissingTableOrSchemaError(error)) {
+        unavailableCacheTables.add('cached_content');
+        return;
+      }
       const retry = await client.from('cached_content').upsert(
         {
           cache_key: cacheKey,
@@ -986,6 +1057,10 @@ export async function writeSharedCacheToSupabase(
         { onConflict: 'cache_key' }
       );
       if (retry.error) {
+        if (isMissingTableOrSchemaError(retry.error)) {
+          unavailableCacheTables.add('cached_content');
+          return;
+        }
         await client.from('cached_content').upsert(
           {
             cache_key: cacheKey,
@@ -998,6 +1073,208 @@ export async function writeSharedCacheToSupabase(
   } catch {
     // Non-fatal: localStorage and response remain intact
   }
+}
+
+export async function readDailyNewsFromCloud<T>(
+  client: SupabaseClient,
+  dateISO: string,
+  language: NoteLanguage
+): Promise<T | null> {
+  const key = buildDailyNewsCacheKey(dateISO, language);
+
+  if (!unavailableCacheTables.has('daily_news_cache')) {
+    try {
+      const { data, error } = await client
+        .from('daily_news_cache')
+        .select('*')
+        .eq('cache_key', key)
+        .maybeSingle();
+
+      if (!error && data) {
+        const row = data as Record<string, unknown>;
+        const payload = row.content ?? row.data ?? row.payload;
+        if (payload && typeof payload === 'object') {
+          return payload as T;
+        }
+      } else if (isMissingTableOrSchemaError(error)) {
+        unavailableCacheTables.add('daily_news_cache');
+      } else if (isColumnMismatchError(error)) {
+        const byCols = await client
+          .from('daily_news_cache')
+          .select('*')
+          .eq('date_iso', dateISO)
+          .eq('language', language)
+          .maybeSingle();
+        if (isMissingTableOrSchemaError(byCols.error)) {
+          unavailableCacheTables.add('daily_news_cache');
+        } else if (!byCols.error && byCols.data) {
+          const row = byCols.data as Record<string, unknown>;
+          const payload = row.content ?? row.data ?? row.payload;
+          if (payload && typeof payload === 'object') {
+            return payload as T;
+          }
+        }
+      }
+    } catch {
+      // Fall back gracefully to cached_content / localStorage
+    }
+  }
+
+  return readSharedCacheFromSupabase<T>(client, `daily_news_${key}`);
+}
+
+export async function writeDailyNewsToCloud(
+  client: SupabaseClient,
+  dateISO: string,
+  language: NoteLanguage,
+  payload: unknown
+): Promise<void> {
+  const key = buildDailyNewsCacheKey(dateISO, language);
+
+  if (!unavailableCacheTables.has('daily_news_cache')) {
+    try {
+      const { error } = await client.from('daily_news_cache').upsert(
+        {
+          cache_key: key,
+          date_iso: dateISO,
+          language,
+          content: payload,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'cache_key' }
+      );
+      if (error) {
+        if (isMissingTableOrSchemaError(error)) {
+          unavailableCacheTables.add('daily_news_cache');
+        } else if (isColumnMismatchError(error)) {
+          const retry = await client.from('daily_news_cache').upsert(
+            { cache_key: key, content: payload },
+            { onConflict: 'cache_key' }
+          );
+          if (isMissingTableOrSchemaError(retry.error)) {
+            unavailableCacheTables.add('daily_news_cache');
+          } else if (retry.error) {
+            await client.from('daily_news_cache').upsert(
+              { cache_key: key, data: payload },
+              { onConflict: 'cache_key' }
+            );
+          }
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  await writeSharedCacheToSupabase(
+    client,
+    `daily_news_${key}`,
+    payload,
+    'current_affairs'
+  );
+}
+
+export async function readChapterNoteFromCloud<T>(
+  client: SupabaseClient,
+  subject: string,
+  chapter: string,
+  language: NoteLanguage
+): Promise<T | null> {
+  const key = buildChapterNotesCacheKey(subject, chapter, language);
+
+  if (!unavailableCacheTables.has('chapter_notes_cache')) {
+    try {
+      const { data, error } = await client
+        .from('chapter_notes_cache')
+        .select('*')
+        .eq('cache_key', key)
+        .maybeSingle();
+
+      if (!error && data) {
+        const row = data as Record<string, unknown>;
+        const payload = row.content ?? row.data ?? row.payload;
+        if (payload && typeof payload === 'object') {
+          return payload as T;
+        }
+      } else if (isMissingTableOrSchemaError(error)) {
+        unavailableCacheTables.add('chapter_notes_cache');
+      } else if (isColumnMismatchError(error)) {
+        const byCols = await client
+          .from('chapter_notes_cache')
+          .select('*')
+          .eq('subject', subject)
+          .eq('chapter', chapter)
+          .eq('language', language)
+          .maybeSingle();
+        if (isMissingTableOrSchemaError(byCols.error)) {
+          unavailableCacheTables.add('chapter_notes_cache');
+        } else if (!byCols.error && byCols.data) {
+          const row = byCols.data as Record<string, unknown>;
+          const payload = row.content ?? row.data ?? row.payload;
+          if (payload && typeof payload === 'object') {
+            return payload as T;
+          }
+        }
+      }
+    } catch {
+      // Fall back gracefully to cached_content / localStorage
+    }
+  }
+
+  return readSharedCacheFromSupabase<T>(client, `chapter_notes_${key}`);
+}
+
+export async function writeChapterNoteToCloud(
+  client: SupabaseClient,
+  subject: string,
+  chapter: string,
+  language: NoteLanguage,
+  payload: unknown
+): Promise<void> {
+  const key = buildChapterNotesCacheKey(subject, chapter, language);
+
+  if (!unavailableCacheTables.has('chapter_notes_cache')) {
+    try {
+      const { error } = await client.from('chapter_notes_cache').upsert(
+        {
+          cache_key: key,
+          subject,
+          chapter,
+          language,
+          content: payload,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'cache_key' }
+      );
+      if (error) {
+        if (isMissingTableOrSchemaError(error)) {
+          unavailableCacheTables.add('chapter_notes_cache');
+        } else if (isColumnMismatchError(error)) {
+          const retry = await client.from('chapter_notes_cache').upsert(
+            { cache_key: key, content: payload },
+            { onConflict: 'cache_key' }
+          );
+          if (isMissingTableOrSchemaError(retry.error)) {
+            unavailableCacheTables.add('chapter_notes_cache');
+          } else if (retry.error) {
+            await client.from('chapter_notes_cache').upsert(
+              { cache_key: key, data: payload },
+              { onConflict: 'cache_key' }
+            );
+          }
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  await writeSharedCacheToSupabase(
+    client,
+    `chapter_notes_${key}`,
+    payload,
+    'learn_note'
+  );
 }
 
 export async function loadCustomResourceList<T>(
