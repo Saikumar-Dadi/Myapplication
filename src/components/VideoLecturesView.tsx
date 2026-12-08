@@ -216,7 +216,7 @@ export const VideoLecturesView: React.FC<VideoLecturesViewProps> = ({
         cacheKey: `vidnotes_${video.id}_${language}_${langCacheVer}`,
         cloudCacheKey: `vidnotes_${video.id}_${language}_${langCacheVer}`,
         contentType: 'learn_note',
-        endpoint: '/api/videos/notes',
+        endpoint: 'videos/notes',
         body: {
           examId: selectedExam,
           subject: video.subject,

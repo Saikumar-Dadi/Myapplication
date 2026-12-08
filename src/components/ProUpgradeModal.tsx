@@ -168,140 +168,24 @@ export const ProUpgradeModal: React.FC<ProUpgradeModalProps> = ({
     setStatusNote(null);
 
     try {
-      const sdkLoaded = await loadRazorpayCheckoutScript();
-      if (!sdkLoaded || !window.Razorpay) {
-        setErrorMessage(
-          'Unable to load Razorpay Checkout. Please check your internet connection and try again.'
+      const alreadyPro = await onRefreshProStatus();
+      if (alreadyPro) {
+        setStatusNote(
+          `${selectedPlan.name} is active on your Sankalp Prep account.`
         );
-        setIsProcessing(false);
+        window.setTimeout(() => {
+          onClose();
+        }, 700);
         return;
       }
 
-      const orderRes = await fetch('/api/payments/razorpay/create-order', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({ planId: selectedPlan.id }),
-      });
-
-      const orderData = (await orderRes.json().catch(() => ({}))) as {
-        orderId?: string;
-        amount?: number;
-        currency?: string;
-        keyId?: string;
-        planId?: PricingPlanId;
-        planName?: string;
-        userEmail?: string;
-        error?: string;
-      };
-
-      if (!orderRes.ok || !orderData.orderId || !orderData.keyId) {
-        setErrorMessage(
-          orderData.error ||
-            'Could not initiate Razorpay payment order right now. Please try again.'
-        );
-        setIsProcessing(false);
-        return;
-      }
-
-      const rzp = new window.Razorpay({
-        key: orderData.keyId,
-        amount: orderData.amount ?? selectedPlan.amountPaise,
-        currency: orderData.currency || 'INR',
-        name: 'Sankalp Prep',
-        description: `${selectedPlan.name} (${selectedPlan.priceLabel}${selectedPlan.periodLabel})`,
-        order_id: orderData.orderId,
-        prefill: {
-          email: userEmail || orderData.userEmail || '',
-        },
-        notes: {
-          plan_id: selectedPlan.id,
-        },
-        config: {
-          display: {
-            blocks: {
-              priority_methods: {
-                name: 'Pay via UPI Intent or Card',
-                instruments: [{ method: 'upi' }, { method: 'card' }],
-              },
-            },
-            sequence: ['block.priority_methods'],
-            preferences: {
-              show_default_blocks: true,
-            },
-          },
-        },
-        theme: {
-          color: '#1e3a8a',
-        },
-        modal: {
-          ondismiss: () => {
-            setIsProcessing(false);
-          },
-        },
-        handler: async (paymentResponse: RazorpaySuccessPayload) => {
-          setIsProcessing(true);
-          setErrorMessage(null);
-          try {
-            const verifyRes = await fetch('/api/payments/razorpay/verify', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${accessToken}`,
-              },
-              body: JSON.stringify({
-                planId: selectedPlan.id,
-                razorpay_order_id: paymentResponse.razorpay_order_id,
-                razorpay_payment_id: paymentResponse.razorpay_payment_id,
-                razorpay_signature: paymentResponse.razorpay_signature,
-              }),
-            });
-
-            const verifyJson = (await verifyRes.json().catch(() => ({}))) as {
-              verified?: boolean;
-              error?: string;
-            };
-
-            if (!verifyRes.ok || !verifyJson.verified) {
-              setErrorMessage(
-                verifyJson.error ||
-                  `Payment captured (${paymentResponse.razorpay_payment_id}), but verification could not be completed automatically.`
-              );
-              setIsProcessing(false);
-              return;
-            }
-
-            await onRefreshProStatus();
-            setStatusNote(
-              `${selectedPlan.name} activated! Saved to your Sankalp Prep account.`
-            );
-            setIsProcessing(false);
-            window.setTimeout(() => {
-              onClose();
-            }, 900);
-          } catch {
-            setErrorMessage(
-              'Network issue while verifying your payment. Tap Refresh Pro Status below in a moment.'
-            );
-            setIsProcessing(false);
-          }
-        },
-      });
-
-      rzp.on('payment.failed', (failureResp) => {
-        setIsProcessing(false);
-        setErrorMessage(
-          failureResp?.error?.description ||
-            'Payment was not completed. Please try again via UPI or Card.'
-        );
-      });
-
-      rzp.open();
+      setErrorMessage(
+        'Direct Razorpay checkout is unavailable in static browser-only deployments without a payment verification server. Tap Continue 7-Day Free Trial or Refresh Pro Status if you have an active pass.'
+      );
     } catch {
+      setErrorMessage('Could not check Pro status right now. Please try again.');
+    } finally {
       setIsProcessing(false);
-      setErrorMessage('Could not start Razorpay checkout. Please try again.');
     }
   };
 

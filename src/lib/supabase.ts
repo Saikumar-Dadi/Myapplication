@@ -319,32 +319,12 @@ export async function getSupabaseClient(): Promise<SupabaseClient | null> {
 
   clientPromise = (async () => {
     const viteEnv = import.meta.env as Record<string, string | undefined>;
-    let url = normalizeSupabaseUrl(
+    const url = normalizeSupabaseUrl(
       viteEnv.VITE_SUPABASE_URL || viteEnv.SUPABASE_URL || ''
     );
-    let anonKey = normalizeAnonKey(
+    const anonKey = normalizeAnonKey(
       viteEnv.VITE_SUPABASE_ANON_KEY || viteEnv.SUPABASE_ANON_KEY || ''
     );
-
-    if (!url || !anonKey) {
-      try {
-        const res = await fetch('/api/public-config', { method: 'GET' });
-        if (res.ok) {
-          const cfg = (await res.json()) as {
-            supabaseUrl?: string;
-            supabaseAnonKey?: string;
-          };
-          if (!url && cfg?.supabaseUrl) {
-            url = normalizeSupabaseUrl(cfg.supabaseUrl);
-          }
-          if (!anonKey && cfg?.supabaseAnonKey) {
-            anonKey = normalizeAnonKey(cfg.supabaseAnonKey);
-          }
-        }
-      } catch {
-        // Ignore network errors if public-config is unavailable
-      }
-    }
 
     if (!url || !anonKey) {
       return null;

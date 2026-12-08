@@ -472,7 +472,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
           cacheKey: storageKey,
           cloudCacheKey,
           contentType: 'learn_note',
-          endpoint: '/api/learn/notes',
+          endpoint: 'learn/notes',
           body: {
             examId: exam,
             subject: officialSubjectName,

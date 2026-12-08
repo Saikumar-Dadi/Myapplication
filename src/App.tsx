@@ -338,7 +338,7 @@ export default function App() {
           cacheKey: storageKey,
           cloudCacheKey,
           contentType: 'study_plan',
-          endpoint: '/api/study-plan/generate',
+          endpoint: 'study-plan/generate',
           body: {
             examId: exam,
             startDateISO: currentToday,

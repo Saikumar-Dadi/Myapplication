@@ -4,6 +4,7 @@ import {
   writeSharedCacheToSupabase,
 } from '../lib/supabase';
 import { getCached, setCached } from './cache';
+import { dispatchClientGeminiRequest } from './clientGeminiApi';
 
 function getErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message || err.name;
@@ -118,7 +119,7 @@ export interface ReliableClientAIOptions<T> {
  *  1. Checks localStorage & Supabase `cached_content` FIRST.
  *  2. Deduplicates rapid simultaneous clicks on identical cache keys.
  *  3. Queues concurrent AI calls (max 2 active) to minimize rate-limit collisions.
- *  4. Calls backend `/api/*` endpoint (with automatic 1.5s retry once on transient errors).
+ *  4. Calls direct browser Gemini REST API handlers (with automatic 1.5s retry once on transient errors).
  *  5. Logs `error.message` and propagates `errorMessage` cleanly so callers can display the underlying reason.
  */
 export async function generateReliableAI<T>(
@@ -136,7 +137,6 @@ export async function generateReliableAI<T>(
     endpoint,
     body,
     forceRefresh = false,
-    accessToken,
     signal,
     validatePayload,
     fallbackValue,
@@ -209,100 +209,55 @@ export async function generateReliableAI<T>(
     let capturedErrorMessage = '';
 
     try {
-      const cleanToken = accessToken ? accessToken.replace(/[\r\n]+/g, '').trim() : '';
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
-      };
+      const runDirect = async () =>
+        dispatchClientGeminiRequest(endpoint, { ...body, forceRefresh }, signal);
 
-      const runFetch = () =>
-        fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ ...body, forceRefresh }),
-          signal,
-        });
-
-      let response: Response | null = null;
-      let fetchError: unknown = null;
+      let outcome: unknown = null;
+      let directError: unknown = null;
 
       try {
-        response = await runFetch();
-        if (
-          !response.ok &&
-          (response.status === 429 ||
-            response.status === 502 ||
-            response.status === 503 ||
-            response.status === 504) &&
-          !signal?.aborted
-        ) {
-          console.warn(
-            `[geminiService] HTTP ${response.status} on ${endpoint}, retrying after ${RETRY_DELAY_MS}ms...`
-          );
-          await sleepAbortable(RETRY_DELAY_MS, signal);
-          response = await runFetch();
-        }
+        outcome = await runDirect();
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') {
           throw err;
         }
         if (isTransientRateOrNetworkError(err) && !signal?.aborted) {
           console.warn(
-            `[geminiService] Transient network error for ${endpoint}, retrying after ${RETRY_DELAY_MS}ms:`,
+            `[geminiService] Transient error for ${endpoint}, retrying after ${RETRY_DELAY_MS}ms:`,
             getErrorMessage(err)
           );
           await sleepAbortable(RETRY_DELAY_MS, signal);
           try {
-            response = await runFetch();
+            outcome = await runDirect();
           } catch (retryErr: unknown) {
             if (retryErr instanceof Error && retryErr.name === 'AbortError') {
               throw retryErr;
             }
-            fetchError = retryErr;
+            directError = retryErr;
           }
         } else {
-          fetchError = err;
+          directError = err;
         }
       }
 
-      if (response && !fetchError) {
-        const rawText = await response.text().catch(() => '');
-        let outcome: unknown = null;
-        try {
-          outcome = rawText ? JSON.parse(rawText) : null;
-        } catch {
-          outcome = null;
-        }
-
-        if (response.ok && outcome && typeof outcome === 'object') {
-          const parsedErr =
-            typeof (outcome as { error?: unknown }).error === 'string'
-              ? String((outcome as { error: string }).error)
-              : '';
-          if (parsedErr) {
-            capturedErrorMessage = parsedErr;
-          } else {
-            const valid = validatePayload(outcome);
-            if (valid !== null) {
-              const ts = persistValidResult(valid);
-              return { data: valid, timestamp: ts, source: 'live' };
-            }
-            capturedErrorMessage = `Response from ${endpoint} failed payload validation.`;
-          }
+      if (outcome && !directError) {
+        const parsedErr =
+          typeof outcome === 'object' &&
+          typeof (outcome as { error?: unknown }).error === 'string'
+            ? String((outcome as { error: string }).error)
+            : '';
+        if (parsedErr) {
+          capturedErrorMessage = parsedErr;
         } else {
-          const parsedErr =
-            outcome &&
-            typeof outcome === 'object' &&
-            typeof (outcome as { error?: unknown }).error === 'string'
-              ? String((outcome as { error: string }).error)
-              : '';
-          capturedErrorMessage =
-            parsedErr ||
-            (rawText && !rawText.trim().startsWith('<') ? rawText.slice(0, 240) : '') ||
-            `HTTP ${response.status} from ${endpoint}`;
+          const valid = validatePayload(outcome);
+          if (valid !== null) {
+            const ts = persistValidResult(valid);
+            return { data: valid, timestamp: ts, source: 'live' };
+          }
+          capturedErrorMessage = `Response from ${endpoint} failed payload validation.`;
         }
-      } else if (fetchError) {
-        capturedErrorMessage = getErrorMessage(fetchError);
+      } else if (directError) {
+        capturedErrorMessage = getErrorMessage(directError);
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {
@@ -377,7 +332,7 @@ export async function translateSectionToLanguage<T>(params: {
     cacheKey: fullLocalKey,
     cloudCacheKey: fullCloudKey,
     contentType: 'translation',
-    endpoint: '/api/translate/section',
+    endpoint: 'translate/section',
     body: {
       sectionName,
       cacheKey: fullCloudKey,

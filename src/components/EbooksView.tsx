@@ -198,7 +198,7 @@ export const EbooksView: React.FC<EbooksViewProps> = ({
           cacheKey: localKey,
           cloudCacheKey: cloudKey,
           contentType: 'learn_note',
-          endpoint: '/api/ebooks/notes',
+          endpoint: 'ebooks/notes',
           body: {
             ebookId: eb.id,
             title: eb.title,

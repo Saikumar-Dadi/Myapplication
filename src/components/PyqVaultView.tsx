@@ -216,7 +216,7 @@ export const PyqVaultView: React.FC<PyqVaultViewProps> = ({
       cacheKey,
       cloudCacheKey: cacheKey,
       contentType: 'test_series',
-      endpoint: '/api/pyq/practice',
+      endpoint: 'pyq/practice',
       body: {
         examId: selectedExam,
         paperId: paper.id,

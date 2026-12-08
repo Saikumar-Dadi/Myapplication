@@ -16,6 +16,7 @@ import {
   QuizQuestion,
 } from '../types';
 import { getCached, setCached } from './cache';
+import { dispatchClientGeminiRequest } from './clientGeminiApi';
 import {
   hasTargetLanguageScript,
   PROD_CACHE_VERSION,
@@ -70,34 +71,12 @@ async function fetchMockBatch(params: {
     forceRefresh: Boolean(params.forceRefresh),
   };
 
-  const cleanToken = params.accessToken
-    ? params.accessToken.replace(/[\r\n]+/g, '').trim()
-    : '';
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
-  };
-
   const runOnce = async (): Promise<QuizQuestion[]> => {
-    const res = await fetch('/api/test-series/generate-batch', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payloadBody),
-      signal: params.signal,
-    });
-    const rawText = await res.text().catch(() => '');
-    let parsed: BatchResponse | null = null;
-    try {
-      parsed = rawText ? (JSON.parse(rawText) as BatchResponse) : null;
-    } catch {
-      parsed = null;
-    }
-
-    if (!res.ok) {
-      throw new Error(
-        parsed?.error || `HTTP ${res.status} on batch ${params.batchIndex + 1}`
-      );
-    }
+    const parsed = (await dispatchClientGeminiRequest(
+      'test-series/generate-batch',
+      payloadBody,
+      params.signal
+    )) as BatchResponse | null;
 
     if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
       throw new Error(

@@ -2,11 +2,24 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig({
-  plugins: [
+export default defineConfig(({mode}) => {
+  const env = loadEnv(mode, '.', '');
+  const resolvedGeminiKey =
+    env.VITE_GEMINI_API_KEY ||
+    env.GEMINI_API_KEY ||
+    process.env.VITE_GEMINI_API_KEY ||
+    process.env.GEMINI_API_KEY ||
+    '';
+
+  return {
+    envPrefix: ['VITE_', 'GEMINI_', 'SUPABASE_'],
+    define: {
+      'process.env.GEMINI_API_KEY': JSON.stringify(resolvedGeminiKey),
+    },
+    plugins: [
       react(),
       tailwindcss(),
       VitePWA({
@@ -55,7 +68,6 @@ export default defineConfig({
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
           navigateFallback: 'index.html',
-          navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -116,6 +128,7 @@ export default defineConfig({
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-    watch: process.env.DISABLE_HMR === 'true' ? null : {},
-  },
+      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+  };
 });

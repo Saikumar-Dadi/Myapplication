@@ -457,7 +457,7 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
         cacheKey: storageKey,
         cloudCacheKey,
         contentType: 'test_series',
-        endpoint: '/api/test-series/generate',
+        endpoint: 'test-series/generate',
         body: {
           examId: selectedExam,
           testType: templateId,
@@ -525,7 +525,7 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
 
     setLoadingCatalogId(item.id);
     const isPyq = item.category === 'PYQ Practice (1996-2026)';
-    const endpoint = isPyq ? '/api/pyq/practice' : '/api/test-series/generate';
+    const endpoint = isPyq ? 'pyq/practice' : 'test-series/generate';
     const testType: QuizPackId =
       item.category === 'Daily CA Quizzes' ? 'current_affairs' : 'sectional_mini';
     const langCacheVer = language === 'te_en' ? TELUGU_CACHE_VERSION : PROD_CACHE_VERSION;
