@@ -61,21 +61,47 @@ function toErrorMessage(err: unknown): string {
   return String(err ?? "Unknown error");
 }
 
+let googleSearchCooldownUntil = 0;
+
+function detectQuota429(err: unknown): {
+  isQuota: boolean;
+  isDaily: boolean;
+  retryMs: number;
+} {
+  const status = (err as { status?: number })?.status;
+  const msg = toErrorMessage(err);
+  const lower = msg.toLowerCase();
+  const isQuota =
+    status === 429 ||
+    msg.includes("429") ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("exceeded your current quota");
+  const isDaily =
+    lower.includes("perday") ||
+    lower.includes("generaterequestsperday") ||
+    lower.includes("per day limit") ||
+    lower.includes("freetier");
+  let retryMs = isDaily ? 15 * 60 * 1000 : 60 * 1000;
+  const secMatch = msg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (secMatch) {
+    const parsedMs = Number(secMatch[1]) * 1000;
+    if (parsedMs > 0) {
+      retryMs = Math.min(30 * 60 * 1000, Math.max(60 * 1000, parsedMs));
+    }
+  }
+  return { isQuota, isDaily, retryMs };
+}
+
 function isTransientRateOrNetworkError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
   const msg = toErrorMessage(err).toLowerCase();
-  if (msg.includes("timed out after")) {
+  if (msg.includes("timed out after") || detectQuota429(err).isQuota) {
     return false;
   }
   return (
-    status === 429 ||
     status === 502 ||
     status === 503 ||
     status === 504 ||
-    msg.includes("429") ||
-    msg.includes("resource_exhausted") ||
-    msg.includes("rate limit") ||
-    msg.includes("quota") ||
     msg.includes("network") ||
     msg.includes("fetch failed") ||
     msg.includes("econnreset") ||
@@ -84,20 +110,6 @@ function isTransientRateOrNetworkError(err: unknown): boolean {
     msg.includes("unavailable") ||
     msg.includes("overloaded")
   );
-}
-
-function detectQuota429(err: unknown): { isQuota: boolean; isDaily: boolean } {
-  const status = (err as { status?: number })?.status;
-  const msg = toErrorMessage(err);
-  const isQuota =
-    status === 429 ||
-    msg.includes("429") ||
-    msg.includes("RESOURCE_EXHAUSTED");
-  const isDaily =
-    msg.includes("PerDay") ||
-    msg.includes("GenerateRequestsPerDay") ||
-    msg.includes("per day limit");
-  return { isQuota, isDaily };
 }
 
 function isModelNotFoundError(err: unknown): boolean {
@@ -133,6 +145,14 @@ function markModelCooldown(model: string, err: unknown): boolean {
     });
     return true;
   }
+  const quota = detectQuota429(err);
+  if (quota.isQuota) {
+    modelCooldownMap.set(model, {
+      until: Date.now() + quota.retryMs,
+      reason: toErrorMessage(err),
+    });
+    return true;
+  }
   if (isModelOverloadedOrTimedOut(err)) {
     modelCooldownMap.set(model, {
       until: Date.now() + 25 * 1000,
@@ -140,13 +160,7 @@ function markModelCooldown(model: string, err: unknown): boolean {
     });
     return true;
   }
-  const { isQuota, isDaily } = detectQuota429(err);
-  if (!isQuota || !isDaily) return false;
-  modelCooldownMap.set(model, {
-    until: Date.now() + 2 * 60 * 1000,
-    reason: toErrorMessage(err),
-  });
-  return true;
+  return false;
 }
 
 function getModelCooldownReason(model: string): string | null {
@@ -161,19 +175,26 @@ function getModelCooldownReason(model: string): string | null {
 
 function getCandidateModels(): string[] {
   const available: string[] = [];
-  const cooledNon404: Array<{ model: string; until: number }> = [];
+  const cooledShort: Array<{ model: string; until: number }> = [];
   for (const m of MODEL_CANDIDATES) {
     const entry = modelCooldownMap.get(m);
     if (!entry || entry.until <= Date.now()) {
       if (entry) modelCooldownMap.delete(m);
       available.push(m);
-    } else if (!isModelNotFoundError(entry.reason)) {
-      cooledNon404.push({ model: m, until: entry.until });
+    } else if (
+      !isModelNotFoundError(entry.reason) &&
+      !detectQuota429(entry.reason).isDaily
+    ) {
+      cooledShort.push({ model: m, until: entry.until });
     }
   }
-  cooledNon404.sort((a, b) => a.until - b.until);
-  const result = [...available, ...cooledNon404.map((c) => c.model)];
-  return result.length > 0 ? result : [...MODEL_CANDIDATES];
+  cooledShort.sort((a, b) => a.until - b.until);
+  const result = [...available, ...cooledShort.map((c) => c.model)];
+  if (result.length > 0) return result;
+  return MODEL_CANDIDATES.filter((m) => {
+    const reason = getModelCooldownReason(m);
+    return !reason || !isModelNotFoundError(reason);
+  });
 }
 
 export function getServerAiClient(): GoogleGenAI {
@@ -434,18 +455,21 @@ export async function generateReliableAI<T>(
           );
           return { text, modelUsed: modelName };
         } catch (err) {
-          if (isModelNotFoundError(err) || isModelOverloadedOrTimedOut(err)) {
+          if (
+            isModelNotFoundError(err) ||
+            isModelOverloadedOrTimedOut(err) ||
+            detectQuota429(err).isQuota
+          ) {
             markModelCooldown(modelName, err);
             console.warn(
-              `[generateReliableAI] Model ${modelName} unavailable/overloaded, failing over immediately:`,
-              toErrorMessage(err)
+              `[generateReliableAI] Failing over from ${modelName} (${detectQuota429(err).isQuota ? "quota 429" : "unavailable/timeout"})`
             );
             lastErr = err;
             continue;
           }
           if (isTransientRateOrNetworkError(err)) {
             console.warn(
-              `[generateReliableAI] Transient error on ${modelName}, retrying after ${TRANSIENT_RETRY_DELAY_MS}ms:`,
+              `[generateReliableAI] Transient network error on ${modelName}, retrying after ${TRANSIENT_RETRY_DELAY_MS}ms:`,
               toErrorMessage(err)
             );
             await sleep(TRANSIENT_RETRY_DELAY_MS);
@@ -462,9 +486,12 @@ export async function generateReliableAI<T>(
               const retryLower = toErrorMessage(retryErr).toLowerCase();
               if (
                 isModelNotFoundError(retryErr) ||
+                isModelOverloadedOrTimedOut(retryErr) ||
+                detectQuota429(retryErr).isQuota ||
                 isTransientRateOrNetworkError(retryErr) ||
                 retryLower.includes("timed out after")
               ) {
+                markModelCooldown(modelName, retryErr);
                 lastErr = retryErr;
                 continue;
               }
@@ -745,28 +772,32 @@ export async function generateGroundedDailyNews<T>(
           const resp = await callOnce(modelName);
           return { resp, modelUsed: modelName };
         } catch (err) {
+          if (detectQuota429(err).isQuota) {
+            // Google Search grounding quota is project-wide; cool down googleSearch so RSS backstop takes over cleanly
+            googleSearchCooldownUntil = Date.now() + 10 * 60 * 1000;
+            lastErr = err;
+            break;
+          }
           if (isModelNotFoundError(err) || isModelOverloadedOrTimedOut(err)) {
             markModelCooldown(modelName, err);
-            console.warn(
-              `[generateGroundedDailyNews] Model ${modelName} unavailable/overloaded, failing over immediately:`,
-              toErrorMessage(err)
-            );
             lastErr = err;
             continue;
           }
           if (isTransientRateOrNetworkError(err)) {
-            console.warn(
-              `[generateGroundedDailyNews] Transient error on ${modelName}, retrying after ${TRANSIENT_RETRY_DELAY_MS}ms:`,
-              toErrorMessage(err)
-            );
             await sleep(TRANSIENT_RETRY_DELAY_MS);
             try {
               const resp = await callOnce(modelName);
               return { resp, modelUsed: modelName };
             } catch (retryErr) {
+              if (detectQuota429(retryErr).isQuota) {
+                googleSearchCooldownUntil = Date.now() + 10 * 60 * 1000;
+                lastErr = retryErr;
+                break;
+              }
               const retryLower = toErrorMessage(retryErr).toLowerCase();
               if (
                 isModelNotFoundError(retryErr) ||
+                isModelOverloadedOrTimedOut(retryErr) ||
                 isTransientRateOrNetworkError(retryErr) ||
                 retryLower.includes("timed out after")
               ) {
@@ -789,35 +820,43 @@ export async function generateGroundedDailyNews<T>(
       { prompt: options.markdownPrompt, timeoutMs: Math.max(26000, stepTimeout) },
     ];
 
-    for (const step of searchAttempts) {
-      try {
-        const { resp, modelUsed } = await runGroundedPrompt(step.prompt, step.timeoutMs);
-        const text = (resp.text ?? "").trim();
-        const parsed =
-          options.parseJson(text) ??
-          (options.parseMarkdown ? options.parseMarkdown(text) : null);
-        if (parsed === null) {
+    if (Date.now() >= googleSearchCooldownUntil) {
+      for (const step of searchAttempts) {
+        try {
+          const { resp, modelUsed } = await runGroundedPrompt(step.prompt, step.timeoutMs);
+          const text = (resp.text ?? "").trim();
+          const parsed =
+            options.parseJson(text) ??
+            (options.parseMarkdown ? options.parseMarkdown(text) : null);
+          if (parsed === null) {
+            console.warn(
+              `[generateGroundedDailyNews ${modelUsed} unparsed snippet]:`,
+              text.slice(0, 300)
+            );
+            throw new Error(`${modelUsed} grounded response could not be parsed`);
+          }
+          const { sources, supports } = extractGroundingMetadata(resp);
+          return {
+            data: parsed,
+            sources,
+            supports,
+            rssArticles: [] as GroundedRssSource[],
+            modelUsed,
+            grounded: true as const,
+          };
+        } catch (err) {
+          errors.push(err);
+          if (detectQuota429(err).isQuota) {
+            console.info(
+              "[generateGroundedDailyNews] Google Search grounding quota reached; switching to Live RSS grounding backstop."
+            );
+            break;
+          }
           console.warn(
-            `[generateGroundedDailyNews ${modelUsed} unparsed snippet]:`,
-            text.slice(0, 300)
+            `[generateGroundedDailyNews googleSearch step failed]:`,
+            toErrorMessage(err)
           );
-          throw new Error(`${modelUsed} grounded response could not be parsed`);
         }
-        const { sources, supports } = extractGroundingMetadata(resp);
-        return {
-          data: parsed,
-          sources,
-          supports,
-          rssArticles: [] as GroundedRssSource[],
-          modelUsed,
-          grounded: true as const,
-        };
-      } catch (err) {
-        errors.push(err);
-        console.error(
-          `[generateGroundedDailyNews googleSearch]:`,
-          toErrorMessage(err)
-        );
       }
     }
 
