@@ -318,23 +318,31 @@ export async function getSupabaseClient(): Promise<SupabaseClient | null> {
   if (clientPromise) return clientPromise;
 
   clientPromise = (async () => {
-    let url = normalizeSupabaseUrl(import.meta.env.VITE_SUPABASE_URL || '');
-    let anonKey = normalizeAnonKey(import.meta.env.VITE_SUPABASE_ANON_KEY || '');
+    const viteEnv = import.meta.env as Record<string, string | undefined>;
+    let url = normalizeSupabaseUrl(
+      viteEnv.VITE_SUPABASE_URL || viteEnv.SUPABASE_URL || ''
+    );
+    let anonKey = normalizeAnonKey(
+      viteEnv.VITE_SUPABASE_ANON_KEY || viteEnv.SUPABASE_ANON_KEY || ''
+    );
 
     if (!url || !anonKey) {
       try {
-        const res = await fetch('/api/public-config');
-        const ctype = res.headers.get('content-type') || '';
-        if (res.ok && ctype.includes('application/json')) {
+        const res = await fetch('/api/public-config', { method: 'GET' });
+        if (res.ok) {
           const cfg = (await res.json()) as {
             supabaseUrl?: string;
             supabaseAnonKey?: string;
           };
-          url = normalizeSupabaseUrl(cfg.supabaseUrl || '');
-          anonKey = normalizeAnonKey(cfg.supabaseAnonKey || '');
+          if (!url && cfg?.supabaseUrl) {
+            url = normalizeSupabaseUrl(cfg.supabaseUrl);
+          }
+          if (!anonKey && cfg?.supabaseAnonKey) {
+            anonKey = normalizeAnonKey(cfg.supabaseAnonKey);
+          }
         }
       } catch {
-        // Ignore network error during bootstrap
+        // Ignore network errors if public-config is unavailable
       }
     }
 

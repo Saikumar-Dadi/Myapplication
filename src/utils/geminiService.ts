@@ -117,8 +117,8 @@ export interface ReliableClientAIOptions<T> {
  * Centralized client-side AI request orchestrator:
  *  1. Checks localStorage & Supabase `cached_content` FIRST.
  *  2. Deduplicates rapid simultaneous clicks on identical cache keys.
- *  3. Queues concurrent AI calls (max 2 active) to eliminate 429 rate-limit collisions.
- *  4. Calls backend `/api/*` (with automatic 1.5s retry once on transient rate-limit/network/gateway errors).
+ *  3. Queues concurrent AI calls (max 2 active) to minimize rate-limit collisions.
+ *  4. Calls backend `/api/*` endpoint (with automatic 1.5s retry once on transient errors).
  *  5. Logs `error.message` and propagates `errorMessage` cleanly so callers can display the underlying reason.
  */
 export async function generateReliableAI<T>(
@@ -166,7 +166,7 @@ export async function generateReliableAI<T>(
           }
         }
       } catch {
-        // Continue to API fetch seamlessly
+        // Continue to live Gemini execution seamlessly
       }
     }
   }
@@ -209,103 +209,100 @@ export async function generateReliableAI<T>(
     let capturedErrorMessage = '';
 
     try {
-      const cleanToken = accessToken
-        ? accessToken.replace(/[\r\n]+/g, '').trim()
-        : '';
+      const cleanToken = accessToken ? accessToken.replace(/[\r\n]+/g, '').trim() : '';
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
+      };
 
-      const runFetch = async () => {
-        const res = await fetch(endpoint, {
+      const runFetch = () =>
+        fetch(endpoint, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
-          },
+          headers,
           body: JSON.stringify({ ...body, forceRefresh }),
           signal,
         });
-        const text = await res.text();
-        let parsed: unknown = null;
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          parsed = null;
-        }
-        return { res, parsed, rawText: text };
-      };
 
-      let fetchOutcome: {
-        res: Response;
-        parsed: unknown;
-        rawText: string;
-      } | null = null;
-      let fetchNetworkError: unknown = null;
+      let response: Response | null = null;
+      let fetchError: unknown = null;
 
       try {
-        fetchOutcome = await runFetch();
-        const shouldRetryFetch =
-          !signal?.aborted &&
-          (fetchOutcome.res.status === 429 ||
-            fetchOutcome.res.status === 502 ||
-            fetchOutcome.res.status === 503 ||
-            fetchOutcome.res.status === 504);
-        if (shouldRetryFetch) {
+        response = await runFetch();
+        if (
+          !response.ok &&
+          (response.status === 429 ||
+            response.status === 502 ||
+            response.status === 503 ||
+            response.status === 504) &&
+          !signal?.aborted
+        ) {
           console.warn(
-            `[geminiService] Transient HTTP ${fetchOutcome.res.status} from ${endpoint}, retrying after ${RETRY_DELAY_MS}ms`
+            `[geminiService] HTTP ${response.status} on ${endpoint}, retrying after ${RETRY_DELAY_MS}ms...`
           );
           await sleepAbortable(RETRY_DELAY_MS, signal);
-          fetchOutcome = await runFetch();
+          response = await runFetch();
         }
-      } catch (netErr: unknown) {
-        if (netErr instanceof Error && netErr.name === 'AbortError') {
-          throw netErr;
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          throw err;
         }
-        if (isTransientRateOrNetworkError(netErr) && !signal?.aborted) {
+        if (isTransientRateOrNetworkError(err) && !signal?.aborted) {
           console.warn(
             `[geminiService] Transient network error for ${endpoint}, retrying after ${RETRY_DELAY_MS}ms:`,
-            getErrorMessage(netErr)
+            getErrorMessage(err)
           );
           await sleepAbortable(RETRY_DELAY_MS, signal);
           try {
-            fetchOutcome = await runFetch();
+            response = await runFetch();
           } catch (retryErr: unknown) {
             if (retryErr instanceof Error && retryErr.name === 'AbortError') {
               throw retryErr;
             }
-            fetchNetworkError = retryErr;
+            fetchError = retryErr;
           }
         } else {
-          fetchNetworkError = netErr;
+          fetchError = err;
         }
       }
 
-      if (fetchOutcome && fetchOutcome.res.ok && fetchOutcome.parsed) {
-        const parsedErr =
-          typeof fetchOutcome.parsed === 'object' &&
-          typeof (fetchOutcome.parsed as { error?: unknown }).error === 'string'
-            ? String((fetchOutcome.parsed as { error: string }).error)
-            : '';
-        if (parsedErr) {
-          capturedErrorMessage = parsedErr;
-        } else {
-          const valid = validatePayload(fetchOutcome.parsed);
-          if (valid !== null) {
-            const ts = persistValidResult(valid);
-            return { data: valid, timestamp: ts, source: 'live' };
-          }
-          capturedErrorMessage = `Response from ${endpoint} failed payload validation.`;
+      if (response && !fetchError) {
+        const rawText = await response.text().catch(() => '');
+        let outcome: unknown = null;
+        try {
+          outcome = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          outcome = null;
         }
-      } else if (fetchOutcome) {
-        const parsedErr =
-          fetchOutcome.parsed &&
-          typeof fetchOutcome.parsed === 'object' &&
-          typeof (fetchOutcome.parsed as { error?: unknown }).error === 'string'
-            ? String((fetchOutcome.parsed as { error: string }).error)
-            : '';
-        capturedErrorMessage =
-          parsedErr ||
-          `HTTP ${fetchOutcome.res.status} (${fetchOutcome.res.statusText || 'Backend unavailable'})`;
-      } else if (fetchNetworkError) {
-        capturedErrorMessage = getErrorMessage(fetchNetworkError);
+
+        if (response.ok && outcome && typeof outcome === 'object') {
+          const parsedErr =
+            typeof (outcome as { error?: unknown }).error === 'string'
+              ? String((outcome as { error: string }).error)
+              : '';
+          if (parsedErr) {
+            capturedErrorMessage = parsedErr;
+          } else {
+            const valid = validatePayload(outcome);
+            if (valid !== null) {
+              const ts = persistValidResult(valid);
+              return { data: valid, timestamp: ts, source: 'live' };
+            }
+            capturedErrorMessage = `Response from ${endpoint} failed payload validation.`;
+          }
+        } else {
+          const parsedErr =
+            outcome &&
+            typeof outcome === 'object' &&
+            typeof (outcome as { error?: unknown }).error === 'string'
+              ? String((outcome as { error: string }).error)
+              : '';
+          capturedErrorMessage =
+            parsedErr ||
+            (rawText && !rawText.trim().startsWith('<') ? rawText.slice(0, 240) : '') ||
+            `HTTP ${response.status} from ${endpoint}`;
+        }
+      } else if (fetchError) {
+        capturedErrorMessage = getErrorMessage(fetchError);
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {

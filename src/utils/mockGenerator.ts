@@ -16,16 +16,16 @@ import {
   QuizQuestion,
 } from '../types';
 import { getCached, setCached } from './cache';
-
-function formatBatchError(err: unknown): string {
-  if (err instanceof Error) return err.message || err.name;
-  return String(err ?? 'Unknown error');
-}
 import {
   hasTargetLanguageScript,
   PROD_CACHE_VERSION,
   translateSectionToLanguage,
 } from './geminiService';
+
+function formatBatchError(err: unknown): string {
+  if (err instanceof Error) return err.message || err.name;
+  return String(err ?? 'Unknown error');
+}
 
 export interface MockGenerationProgress {
   completedBatches: number;
@@ -56,10 +56,6 @@ async function fetchMockBatch(params: {
   accessToken?: string | null;
   signal?: AbortSignal;
 }): Promise<QuizQuestion[]> {
-  const cleanToken = params.accessToken
-    ? params.accessToken.replace(/[\r\n]+/g, '').trim()
-    : '';
-
   const payloadBody: Record<string, unknown> = {
     examId: params.examId,
     blueprintId: params.blueprintId,
@@ -74,28 +70,38 @@ async function fetchMockBatch(params: {
     forceRefresh: Boolean(params.forceRefresh),
   };
 
+  const cleanToken = params.accessToken
+    ? params.accessToken.replace(/[\r\n]+/g, '').trim()
+    : '';
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
+  };
+
   const runOnce = async (): Promise<QuizQuestion[]> => {
     const res = await fetch('/api/test-series/generate-batch', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(cleanToken ? { Authorization: `Bearer ${cleanToken}` } : {}),
-      },
+      headers,
       body: JSON.stringify(payloadBody),
       signal: params.signal,
     });
-
-    const text = await res.text();
+    const rawText = await res.text().catch(() => '');
     let parsed: BatchResponse | null = null;
     try {
-      parsed = JSON.parse(text) as BatchResponse;
+      parsed = rawText ? (JSON.parse(rawText) as BatchResponse) : null;
     } catch {
       parsed = null;
     }
 
-    if (!res.ok || !parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+    if (!res.ok) {
       throw new Error(
-        parsed?.error || `Batch ${params.batchIndex + 1} failed (${res.status})`
+        parsed?.error || `HTTP ${res.status} on batch ${params.batchIndex + 1}`
+      );
+    }
+
+    if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+      throw new Error(
+        parsed?.error || `Batch ${params.batchIndex + 1} returned empty questions`
       );
     }
     return parsed.questions;

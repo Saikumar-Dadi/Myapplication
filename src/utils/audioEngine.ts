@@ -290,7 +290,6 @@ export function getTtsStreamUrls(
   const gtxUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${q}`;
   const twObUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${q}`;
   const urls = [
-    `/api/audio/tts?tl=${tl}&q=${q}`,
     gtxUrl,
     `https://corsproxy.io/?${encodeURIComponent(gtxUrl)}`,
     `https://corsproxy.io/?${encodeURIComponent(twObUrl)}`,
@@ -307,9 +306,6 @@ export function getTeluguMp3Urls(chunkText: string): string[] {
   return getTtsStreamUrls(chunkText, 'te_en');
 }
 
-// Skip repeated 404/405 hits on static hosting if same-origin `/api/audio/tts` is absent
-let sameOriginProxyAvailable = true;
-
 async function fetchTtsAudioBlobUrl(
   chunkText: string,
   lang: NoteLanguage,
@@ -323,22 +319,18 @@ async function fetchTtsAudioBlobUrl(
   const gtxUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${q}`;
   const twObUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${q}`;
 
-  const candidates: Array<{ url: string; isLocalProxy?: boolean }> = [];
-  if (sameOriginProxyAvailable) {
-    candidates.push({ url: `/api/audio/tts?tl=${tl}&q=${q}`, isLocalProxy: true });
-  }
-  candidates.push(
-    { url: gtxUrl },
-    { url: `https://corsproxy.io/?${encodeURIComponent(gtxUrl)}` },
-    { url: `https://corsproxy.io/?${encodeURIComponent(twObUrl)}` }
-  );
+  const candidates: string[] = [
+    gtxUrl,
+    `https://corsproxy.io/?${encodeURIComponent(gtxUrl)}`,
+    `https://corsproxy.io/?${encodeURIComponent(twObUrl)}`,
+  ];
   if (tl === 'en') {
-    candidates.push({
-      url: `https://api.streamelements.com/kappa/v2/speech?voice=Raveena&text=${q}`,
-    });
+    candidates.push(
+      `https://api.streamelements.com/kappa/v2/speech?voice=Raveena&text=${q}`
+    );
   }
 
-  for (const candidate of candidates) {
+  for (const url of candidates) {
     if (signal?.aborted) return null;
     try {
       const reqCtrl = new AbortController();
@@ -348,7 +340,7 @@ async function fetchTtsAudioBlobUrl(
 
       let res: Response;
       try {
-        res = await fetch(candidate.url, {
+        res = await fetch(url, {
           method: 'GET',
           signal: reqCtrl.signal,
           referrerPolicy: 'no-referrer',
@@ -358,15 +350,7 @@ async function fetchTtsAudioBlobUrl(
         signal?.removeEventListener('abort', onParentAbort);
       }
 
-      if (!res.ok) {
-        if (
-          candidate.isLocalProxy &&
-          (res.status === 404 || res.status === 405 || res.status === 501)
-        ) {
-          sameOriginProxyAvailable = false;
-        }
-        continue;
-      }
+      if (!res.ok) continue;
 
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
       if (
@@ -374,9 +358,6 @@ async function fetchTtsAudioBlobUrl(
         contentType.includes('application/json') ||
         contentType.includes('text/plain')
       ) {
-        if (candidate.isLocalProxy && contentType.includes('text/html')) {
-          sameOriginProxyAvailable = false;
-        }
         continue;
       }
 
