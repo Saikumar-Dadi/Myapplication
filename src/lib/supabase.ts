@@ -324,7 +324,8 @@ export async function getSupabaseClient(): Promise<SupabaseClient | null> {
     if (!url || !anonKey) {
       try {
         const res = await fetch('/api/public-config');
-        if (res.ok) {
+        const ctype = res.headers.get('content-type') || '';
+        if (res.ok && ctype.includes('application/json')) {
           const cfg = (await res.json()) as {
             supabaseUrl?: string;
             supabaseAnonKey?: string;

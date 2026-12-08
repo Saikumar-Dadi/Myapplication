@@ -1,11 +1,13 @@
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 
-export const PRIMARY_MODEL = "gemini-3.1-flash-lite";
-export const FALLBACK_LITE_MODEL = "gemini-4-hydrogen";
+export const PRIMARY_MODEL = "gemini-3.5-flash-lite";
+export const FALLBACK_LITE_MODEL = "gemini-3.6-flash";
 export const MODEL_CANDIDATES = [
-  PRIMARY_MODEL,
-  "gemini-4-hydrogen",
   "gemini-3.5-flash-lite",
+  "gemini-3.6-flash",
+  "gemini-3.5-flash",
+  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite",
 ] as const;
 export const MAX_OUTPUT_TOKENS = 8192;
 export const TRANSIENT_RETRY_DELAY_MS = 1500;
@@ -110,10 +112,30 @@ function isModelNotFoundError(err: unknown): boolean {
   );
 }
 
+function isModelOverloadedOrTimedOut(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = toErrorMessage(err).toLowerCase();
+  return (
+    status === 503 ||
+    msg.includes("503") ||
+    msg.includes("unavailable") ||
+    msg.includes("high demand") ||
+    msg.includes("overloaded") ||
+    msg.includes("timed out after")
+  );
+}
+
 function markModelCooldown(model: string, err: unknown): boolean {
   if (isModelNotFoundError(err)) {
     modelCooldownMap.set(model, {
       until: Date.now() + 10 * 60 * 1000,
+      reason: toErrorMessage(err),
+    });
+    return true;
+  }
+  if (isModelOverloadedOrTimedOut(err)) {
+    modelCooldownMap.set(model, {
+      until: Date.now() + 25 * 1000,
       reason: toErrorMessage(err),
     });
     return true;
@@ -138,8 +160,20 @@ function getModelCooldownReason(model: string): string | null {
 }
 
 function getCandidateModels(): string[] {
-  const available = MODEL_CANDIDATES.filter((m) => !getModelCooldownReason(m));
-  return available.length > 0 ? [...available] : [PRIMARY_MODEL];
+  const available: string[] = [];
+  const cooledNon404: Array<{ model: string; until: number }> = [];
+  for (const m of MODEL_CANDIDATES) {
+    const entry = modelCooldownMap.get(m);
+    if (!entry || entry.until <= Date.now()) {
+      if (entry) modelCooldownMap.delete(m);
+      available.push(m);
+    } else if (!isModelNotFoundError(entry.reason)) {
+      cooledNon404.push({ model: m, until: entry.until });
+    }
+  }
+  cooledNon404.sort((a, b) => a.until - b.until);
+  const result = [...available, ...cooledNon404.map((c) => c.model)];
+  return result.length > 0 ? result : [...MODEL_CANDIDATES];
 }
 
 export function getServerAiClient(): GoogleGenAI {
@@ -385,7 +419,11 @@ export async function generateReliableAI<T>(
 
       for (const modelName of candidates) {
         activeModel = modelName;
-        const perModelTimeout = Math.min(stepTimeoutMs, 32000);
+        const isSlowOrUnstableFallback =
+          modelName === "gemini-3.1-flash-lite" || modelName === "gemini-4-hydrogen";
+        const perModelTimeout = isSlowOrUnstableFallback
+          ? Math.min(stepTimeoutMs, 18000)
+          : Math.max(25000, Math.min(stepTimeoutMs, 48000));
         try {
           const text = await callModelOnce(
             modelName,
@@ -396,13 +434,10 @@ export async function generateReliableAI<T>(
           );
           return { text, modelUsed: modelName };
         } catch (err) {
-          const errMsgLower = toErrorMessage(err).toLowerCase();
-          if (isModelNotFoundError(err) || errMsgLower.includes("timed out after")) {
-            if (isModelNotFoundError(err)) {
-              markModelCooldown(modelName, err);
-            }
+          if (isModelNotFoundError(err) || isModelOverloadedOrTimedOut(err)) {
+            markModelCooldown(modelName, err);
             console.warn(
-              `[generateReliableAI] Model ${modelName} unavailable/timed out, trying next model:`,
+              `[generateReliableAI] Model ${modelName} unavailable/overloaded, failing over immediately:`,
               toErrorMessage(err)
             );
             lastErr = err;
@@ -470,7 +505,7 @@ export async function generateReliableAI<T>(
     }
 
     // Step 2: Schema-relaxed JSON retry if responseSchema was strict
-    if (expectJson && options.responseSchema && !getModelCooldownReason(activeModel)) {
+    if (expectJson && options.responseSchema) {
       await sleep(300);
       try {
         const { text, modelUsed } = await callWithRetryAndModelFallback(
@@ -495,7 +530,7 @@ export async function generateReliableAI<T>(
     }
 
     // Step 3: Lenient Markdown/Text fallback
-    if (!getModelCooldownReason(activeModel)) {
+    {
       await sleep(300);
       try {
         const { text, modelUsed } = await callWithRetryAndModelFallback(
@@ -710,13 +745,10 @@ export async function generateGroundedDailyNews<T>(
           const resp = await callOnce(modelName);
           return { resp, modelUsed: modelName };
         } catch (err) {
-          const errMsgLower = toErrorMessage(err).toLowerCase();
-          if (isModelNotFoundError(err) || errMsgLower.includes("timed out after")) {
-            if (isModelNotFoundError(err)) {
-              markModelCooldown(modelName, err);
-            }
+          if (isModelNotFoundError(err) || isModelOverloadedOrTimedOut(err)) {
+            markModelCooldown(modelName, err);
             console.warn(
-              `[generateGroundedDailyNews] Model ${modelName} unavailable/timed out, trying next model:`,
+              `[generateGroundedDailyNews] Model ${modelName} unavailable/overloaded, failing over immediately:`,
               toErrorMessage(err)
             );
             lastErr = err;

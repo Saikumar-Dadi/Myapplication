@@ -13,7 +13,7 @@ export type AudioStatus = 'idle' | 'loading' | 'playing' | 'paused';
 // ============================================================================
 
 const TELUGU_PERCENT_READABLE = 'శాతం';
-const MAX_STREAM_CHUNK_CHARS = 170;
+const MAX_STREAM_CHUNK_CHARS = 160;
 
 /**
  * Strips URLs, parenthetical English translations `( ... )` (even nested),
@@ -129,7 +129,7 @@ export function splitTeluguPhrases(
 }
 
 // ============================================================================
-// 2. SHARED BROADCAST SCRIPT CLEANER & <=170 CHAR SENTENCE CHUNKING
+// 2. SHARED BROADCAST SCRIPT CLEANER & <=160 CHAR SENTENCE CHUNKING
 // ============================================================================
 
 export function prepareBroadcastScript(
@@ -272,7 +272,7 @@ function splitForSpeechChunks(
 }
 
 // ============================================================================
-// 3. NATIVE DEVICE VOICE DETECTION & UNLIMITED MP3 STREAM URLS
+// 3. MULTI-ENDPOINT FETCH -> BLOB URL TTS & DEVICE VOICE HELPERS
 // ============================================================================
 
 function getLangCode(lang: NoteLanguage): 'te' | 'hi' | 'en' {
@@ -287,15 +287,118 @@ export function getTtsStreamUrls(
 ): string[] {
   const tl = getLangCode(lang);
   const q = encodeURIComponent(chunkText.slice(0, MAX_STREAM_CHUNK_CHARS));
-  return [
-    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${q}`,
-    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${q}`,
+  const gtxUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${q}`;
+  const twObUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${q}`;
+  const urls = [
     `/api/audio/tts?tl=${tl}&q=${q}`,
+    gtxUrl,
+    `https://corsproxy.io/?${encodeURIComponent(gtxUrl)}`,
+    `https://corsproxy.io/?${encodeURIComponent(twObUrl)}`,
   ];
+  if (tl === 'en') {
+    urls.push(
+      `https://api.streamelements.com/kappa/v2/speech?voice=Raveena&text=${q}`
+    );
+  }
+  return urls;
 }
 
 export function getTeluguMp3Urls(chunkText: string): string[] {
   return getTtsStreamUrls(chunkText, 'te_en');
+}
+
+// Skip repeated 404/405 hits on static hosting if same-origin `/api/audio/tts` is absent
+let sameOriginProxyAvailable = true;
+
+async function fetchTtsAudioBlobUrl(
+  chunkText: string,
+  lang: NoteLanguage,
+  signal?: AbortSignal
+): Promise<string | null> {
+  const tl = getLangCode(lang);
+  const trimmed = chunkText.slice(0, MAX_STREAM_CHUNK_CHARS).trim();
+  if (!trimmed) return null;
+
+  const q = encodeURIComponent(trimmed);
+  const gtxUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${q}`;
+  const twObUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${q}`;
+
+  const candidates: Array<{ url: string; isLocalProxy?: boolean }> = [];
+  if (sameOriginProxyAvailable) {
+    candidates.push({ url: `/api/audio/tts?tl=${tl}&q=${q}`, isLocalProxy: true });
+  }
+  candidates.push(
+    { url: gtxUrl },
+    { url: `https://corsproxy.io/?${encodeURIComponent(gtxUrl)}` },
+    { url: `https://corsproxy.io/?${encodeURIComponent(twObUrl)}` }
+  );
+  if (tl === 'en') {
+    candidates.push({
+      url: `https://api.streamelements.com/kappa/v2/speech?voice=Raveena&text=${q}`,
+    });
+  }
+
+  for (const candidate of candidates) {
+    if (signal?.aborted) return null;
+    try {
+      const reqCtrl = new AbortController();
+      const timeoutId = window.setTimeout(() => reqCtrl.abort(), 8000);
+      const onParentAbort = () => reqCtrl.abort();
+      signal?.addEventListener('abort', onParentAbort, { once: true });
+
+      let res: Response;
+      try {
+        res = await fetch(candidate.url, {
+          method: 'GET',
+          signal: reqCtrl.signal,
+          referrerPolicy: 'no-referrer',
+        });
+      } finally {
+        window.clearTimeout(timeoutId);
+        signal?.removeEventListener('abort', onParentAbort);
+      }
+
+      if (!res.ok) {
+        if (
+          candidate.isLocalProxy &&
+          (res.status === 404 || res.status === 405 || res.status === 501)
+        ) {
+          sameOriginProxyAvailable = false;
+        }
+        continue;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (
+        contentType.includes('text/html') ||
+        contentType.includes('application/json') ||
+        contentType.includes('text/plain')
+      ) {
+        if (candidate.isLocalProxy && contentType.includes('text/html')) {
+          sameOriginProxyAvailable = false;
+        }
+        continue;
+      }
+
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength < 128) continue;
+
+      const firstByte = new Uint8Array(buf)[0];
+      if (firstByte === 0x3c || firstByte === 0x7b) {
+        // Guard against '<' (HTML/XML) or '{' (JSON) payloads returned with permissive headers
+        continue;
+      }
+
+      const mime = contentType.startsWith('audio/') ? contentType : 'audio/mpeg';
+      const audioBlob = new Blob([buf], { type: mime });
+      return URL.createObjectURL(audioBlob);
+    } catch {
+      if (signal?.aborted) return null;
+      // Try next endpoint in fallback chain
+    }
+  }
+
+  return null;
 }
 
 function getSpeechVoicesSync(): SpeechSynthesisVoice[] {
@@ -426,7 +529,7 @@ function getGlobalAudioContext(): AudioContext | null {
 /**
  * Must run SYNCHRONOUSLY inside the Play/Resume click handler BEFORE any await!
  * Resumes shared AudioContext and unlocks the persistent HTML5 <audio> element
- * with a silent buffer/WAV so iOS Safari allows all subsequent async chunk plays.
+ * with a silent WAV data URI so iOS Safari allows all subsequent async Blob plays.
  */
 export function unlockAudioSynchronously(primeHtmlAudio = true): void {
   const ctx = getGlobalAudioContext();
@@ -462,7 +565,7 @@ export function unlockAudioSynchronously(primeHtmlAudio = true): void {
 }
 
 // ============================================================================
-// 5. HOOK: UNLIMITED TRILINGUAL NARRATOR (NATIVE VOICE + MP3 STREAM CHUNKS)
+// 5. HOOK: BLOB-FETCH MULTI-ENDPOINT TTS + DEVICE NATIVE VOICE FALLBACK
 // ============================================================================
 
 export function useAudioNarrator(language: NoteLanguage) {
@@ -479,7 +582,9 @@ export function useAudioNarrator(language: NoteLanguage) {
   const chunksRef = useRef<Array<{ parentSegmentIdx: number; text: string }>>([]);
 
   const audioElRef = useRef<HTMLAudioElement | null>(null);
-  const preloaderAudioRef = useRef<{ url: string; audio: HTMLAudioElement } | null>(null);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const chunkBlobPromisesRef = useRef<Map<number, Promise<string | null>>>(new Map());
+  const chunkBlobUrlsRef = useRef<Map<number, string>>(new Map());
   const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const speechSafetyTimerRef = useRef<number | null>(null);
 
@@ -508,6 +613,45 @@ export function useAudioNarrator(language: NoteLanguage) {
     };
   }, [language]);
 
+  const revokeChunkBlobUrl = useCallback((cIdx: number) => {
+    chunkBlobPromisesRef.current.delete(cIdx);
+    const url = chunkBlobUrlsRef.current.get(cIdx);
+    if (!url) return;
+    chunkBlobUrlsRef.current.delete(cIdx);
+    if (audioElRef.current && audioElRef.current.src === url) {
+      audioElRef.current.pause();
+      audioElRef.current.src = SILENT_WAV_DATA_URI;
+    }
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore revoke error
+    }
+  }, []);
+
+  const revokeAllBlobUrls = useCallback(() => {
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+      fetchAbortRef.current = null;
+    }
+    chunkBlobPromisesRef.current.clear();
+    const urls = Array.from(chunkBlobUrlsRef.current.values());
+    chunkBlobUrlsRef.current.clear();
+
+    if (audioElRef.current && audioElRef.current.src.startsWith('blob:')) {
+      audioElRef.current.pause();
+      audioElRef.current.src = SILENT_WAV_DATA_URI;
+    }
+
+    for (const url of urls) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke error
+      }
+    }
+  }, []);
+
   const cleanupActiveAudioNodes = useCallback(() => {
     clearSpeechSafetyTimer();
     activeUtteranceRef.current = null;
@@ -521,12 +665,8 @@ export function useAudioNarrator(language: NoteLanguage) {
       }
       audioElRef.current = null;
     }
-    if (preloaderAudioRef.current) {
-      const pre = preloaderAudioRef.current.audio;
-      pre.src = '';
-      preloaderAudioRef.current = null;
-    }
-  }, [clearSpeechSafetyTimer]);
+    revokeAllBlobUrls();
+  }, [clearSpeechSafetyTimer, revokeAllBlobUrls]);
 
   const clearAudioNotice = useCallback(() => {
     setAudioNotice(null);
@@ -555,119 +695,56 @@ export function useAudioNarrator(language: NoteLanguage) {
     };
   }, [stop]);
 
-  const preloadNextChunkStream = useCallback(
-    (nextChunkText: string | undefined) => {
-      if (!nextChunkText || typeof window === 'undefined') return;
-      const nextUrl = getTtsStreamUrls(nextChunkText, language)[0];
-      if (!nextUrl || preloaderAudioRef.current?.url === nextUrl) return;
-      try {
-        if (preloaderAudioRef.current) {
-          preloaderAudioRef.current.audio.src = '';
-        }
-        const pre = new Audio();
-        pre.preload = 'auto';
-        pre.setAttribute('playsinline', 'true');
-        pre.src = nextUrl;
-        pre.load();
-        preloaderAudioRef.current = { url: nextUrl, audio: pre };
-      } catch {
-        // Ignore preload error
-      }
-    },
-    [language]
-  );
-
-  // Step B: Unlimited Sentence-Chunked HTML5 <audio> MP3 Stream (iOS Safari & fallback)
-  const playStreamChunk = useCallback(
+  const getOrFetchChunkBlobUrl = useCallback(
     (
       cIdx: number,
       chunks: Array<{ parentSegmentIdx: number; text: string }>,
       session: number
-    ) => {
-      if (sessionRef.current !== session) return;
-      if (cIdx >= chunks.length) {
-        playbackModeRef.current = null;
-        chunkIndexRef.current = 0;
-        setCurrentSegmentIndex(0);
-        setAudioStatus('idle');
-        return;
+    ): Promise<string | null> => {
+      if (sessionRef.current !== session || cIdx < 0 || cIdx >= chunks.length) {
+        return Promise.resolve(null);
+      }
+      const cachedUrl = chunkBlobUrlsRef.current.get(cIdx);
+      if (cachedUrl) {
+        return Promise.resolve(cachedUrl);
+      }
+      const inFlight = chunkBlobPromisesRef.current.get(cIdx);
+      if (inFlight) {
+        return inFlight;
       }
 
-      playbackModeRef.current = 'stream';
-      chunkIndexRef.current = cIdx;
-      setCurrentSegmentIndex(chunks[cIdx].parentSegmentIdx);
-      setAudioStatus('loading');
+      if (!fetchAbortRef.current) {
+        fetchAbortRef.current = new AbortController();
+      }
+      const signal = fetchAbortRef.current.signal;
 
-      const urls = getTtsStreamUrls(chunks[cIdx].text, language);
-
-      const tryUrl = (urlIdx: number) => {
-        if (sessionRef.current !== session) return;
-        if (urlIdx >= urls.length) {
-          setAudioNotice(
-            'Network connection interrupted during audio playback. Tap Retry Audio.'
-          );
-          setAudioStatus('paused');
-          return;
+      const promise = fetchTtsAudioBlobUrl(chunks[cIdx].text, language, signal).then(
+        (blobUrl) => {
+          if (!blobUrl) {
+            chunkBlobPromisesRef.current.delete(cIdx);
+            return null;
+          }
+          if (sessionRef.current !== session || signal.aborted) {
+            try {
+              URL.revokeObjectURL(blobUrl);
+            } catch {
+              // Ignore revoke error
+            }
+            chunkBlobPromisesRef.current.delete(cIdx);
+            return null;
+          }
+          chunkBlobUrlsRef.current.set(cIdx, blobUrl);
+          return blobUrl;
         }
+      );
 
-        const audio = globalUnlockedAudioEl ?? new Audio();
-        globalUnlockedAudioEl = audio;
-        audio.setAttribute('playsinline', 'true');
-        audio.preload = 'auto';
-        audio.volume = 1;
-        audio.muted = false;
-        audio.onended = null;
-        audio.onerror = null;
-        audio.onloadedmetadata = null;
-
-        audio.src = urls[urlIdx];
-        audio.playbackRate = playbackRateRef.current;
-        audioElRef.current = audio;
-
-        let settled = false;
-
-        audio.onloadedmetadata = () => {
-          audio.playbackRate = playbackRateRef.current;
-        };
-
-        audio.onended = () => {
-          if (settled || sessionRef.current !== session) return;
-          settled = true;
-          audio.onloadedmetadata = null;
-          playStreamChunk(cIdx + 1, chunks, session);
-        };
-
-        audio.onerror = () => {
-          if (settled || sessionRef.current !== session) return;
-          settled = true;
-          audio.onloadedmetadata = null;
-          tryUrl(urlIdx + 1);
-        };
-
-        // Preload next sentence chunk while current chunk plays for gapless playback
-        preloadNextChunkStream(chunks[cIdx + 1]?.text);
-
-        void audio
-          .play()
-          .then(() => {
-            if (sessionRef.current !== session || settled) return;
-            audio.playbackRate = playbackRateRef.current;
-            setAudioNotice(null);
-            setAudioStatus('playing');
-          })
-          .catch(() => {
-            if (settled || sessionRef.current !== session) return;
-            settled = true;
-            tryUrl(urlIdx + 1);
-          });
-      };
-
-      tryUrl(0);
+      chunkBlobPromisesRef.current.set(cIdx, promise);
+      return promise;
     },
-    [language, preloadNextChunkStream]
+    [language]
   );
 
-  // Step A: Native Device Voice Playback via speechSynthesis (with auto-handoff to Step B)
+  // Fallback: Device Native Voice Playback via speechSynthesis when network fetch fails
   const playNativeSpeechChunk = useCallback(
     (
       cIdx: number,
@@ -705,15 +782,15 @@ export function useAudioNarrator(language: NoteLanguage) {
       const utteranceStartedAt = performance.now();
       let finished = false;
 
-      const handoffToStream = () => {
+      const failPaused = () => {
         if (finished || sessionRef.current !== session) return;
         finished = true;
         clearSpeechSafetyTimer();
         activeUtteranceRef.current = null;
-        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
-          window.speechSynthesis.cancel();
-        }
-        playStreamChunk(cIdx, chunks, session);
+        setAudioNotice(
+          'Network connection interrupted during audio playback. Tap Retry Audio.'
+        );
+        setAudioStatus('paused');
       };
 
       const advanceNext = () => {
@@ -738,10 +815,8 @@ export function useAudioNarrator(language: NoteLanguage) {
 
       utterance.onend = () => {
         const elapsedMs = performance.now() - utteranceStartedAt;
-        // Anti-skip guard: if device claims a voice exists but skips silently in <350ms,
-        // seamlessly switch to the unlimited MP3 stream engine.
         if (elapsedMs < 350 && chunkText.trim().length > 6) {
-          handoffToStream();
+          failPaused();
           return;
         }
         advanceNext();
@@ -763,7 +838,7 @@ export function useAudioNarrator(language: NoteLanguage) {
           errCode === 'synthesis-failed' ||
           errCode === 'not-allowed'
         ) {
-          handoffToStream();
+          failPaused();
           return;
         }
         advanceNext();
@@ -771,15 +846,152 @@ export function useAudioNarrator(language: NoteLanguage) {
 
       window.speechSynthesis.speak(utterance);
     },
-    [clearSpeechSafetyTimer, language, playStreamChunk]
+    [clearSpeechSafetyTimer, language]
+  );
+
+  // Primary: Fetch MP3 -> Blob -> URL.createObjectURL & play via unlocked HTML5 <audio>
+  const playBlobChunk = useCallback(
+    async (
+      cIdx: number,
+      chunks: Array<{ parentSegmentIdx: number; text: string }>,
+      session: number
+    ) => {
+      if (sessionRef.current !== session) return;
+      if (cIdx >= chunks.length) {
+        playbackModeRef.current = null;
+        revokeAllBlobUrls();
+        chunkIndexRef.current = 0;
+        setCurrentSegmentIndex(0);
+        setAudioStatus('idle');
+        return;
+      }
+
+      playbackModeRef.current = 'stream';
+      chunkIndexRef.current = cIdx;
+      setCurrentSegmentIndex(chunks[cIdx].parentSegmentIdx);
+
+      // Show loading state only if this chunk's Blob URL isn't already preloaded
+      if (!chunkBlobUrlsRef.current.has(cIdx)) {
+        setAudioStatus('loading');
+      }
+
+      const blobUrl = await getOrFetchChunkBlobUrl(cIdx, chunks, session);
+      if (sessionRef.current !== session) return;
+
+      const tryNativeDeviceFallback = async (): Promise<boolean> => {
+        if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+          return false;
+        }
+        let voices = getSpeechVoicesSync();
+        if (voices.length === 0) {
+          voices = await loadSpeechVoicesFast();
+        }
+        if (sessionRef.current !== session) return true;
+        const genuineVoice = findGenuineVoice(voices, language);
+        if (genuineVoice) {
+          setAudioNotice(null);
+          playNativeSpeechChunk(cIdx, chunks, genuineVoice, session);
+          return true;
+        }
+        return false;
+      };
+
+      if (!blobUrl) {
+        const usedNative = await tryNativeDeviceFallback();
+        if (!usedNative && sessionRef.current === session) {
+          setAudioNotice(
+            'Network connection interrupted during audio playback. Tap Retry Audio.'
+          );
+          setAudioStatus('paused');
+        }
+        return;
+      }
+
+      const audio = globalUnlockedAudioEl ?? new Audio();
+      globalUnlockedAudioEl = audio;
+      audio.setAttribute('playsinline', 'true');
+      audio.preload = 'auto';
+      audio.volume = 1;
+      audio.muted = false;
+      audio.onended = null;
+      audio.onerror = null;
+      audio.onloadedmetadata = null;
+
+      audio.src = blobUrl;
+      audio.playbackRate = playbackRateRef.current;
+      audioElRef.current = audio;
+
+      // Revoke the previous chunk's Blob URL once the audio element has switched away from it
+      if (cIdx > 0) {
+        revokeChunkBlobUrl(cIdx - 1);
+      }
+
+      // Preload next chunk's Blob URL in parallel while current chunk plays
+      if (cIdx + 1 < chunks.length) {
+        void getOrFetchChunkBlobUrl(cIdx + 1, chunks, session);
+      }
+
+      let settled = false;
+
+      audio.onloadedmetadata = () => {
+        audio.playbackRate = playbackRateRef.current;
+      };
+
+      audio.onended = () => {
+        if (settled || sessionRef.current !== session) return;
+        settled = true;
+        audio.onloadedmetadata = null;
+        void playBlobChunk(cIdx + 1, chunks, session);
+      };
+
+      audio.onerror = () => {
+        if (settled || sessionRef.current !== session) return;
+        settled = true;
+        audio.onloadedmetadata = null;
+        revokeChunkBlobUrl(cIdx);
+        void tryNativeDeviceFallback().then((usedNative) => {
+          if (!usedNative && sessionRef.current === session) {
+            setAudioNotice(
+              'Network connection interrupted during audio playback. Tap Retry Audio.'
+            );
+            setAudioStatus('paused');
+          }
+        });
+      };
+
+      void audio
+        .play()
+        .then(() => {
+          if (sessionRef.current !== session || settled) return;
+          audio.playbackRate = playbackRateRef.current;
+          setAudioNotice(null);
+          setAudioStatus('playing');
+        })
+        .catch(() => {
+          if (settled || sessionRef.current !== session) return;
+          settled = true;
+          revokeChunkBlobUrl(cIdx);
+          void tryNativeDeviceFallback().then((usedNative) => {
+            if (!usedNative && sessionRef.current === session) {
+              setAudioNotice(
+                'Network connection interrupted during audio playback. Tap Retry Audio.'
+              );
+              setAudioStatus('paused');
+            }
+          });
+        });
+    },
+    [
+      getOrFetchChunkBlobUrl,
+      language,
+      playNativeSpeechChunk,
+      revokeAllBlobUrls,
+      revokeChunkBlobUrl,
+    ]
   );
 
   const playFromChunk = useCallback(
-    async (
-      startChunkIndex: number,
-      segments: NarrationSegment[],
-      forceStreamOnly = false
-    ) => {
+    (startChunkIndex: number, segments: NarrationSegment[]) => {
       const chunks = splitForSpeechChunks(segments, language, MAX_STREAM_CHUNK_CHARS);
       if (chunks.length === 0) return;
 
@@ -794,26 +1006,13 @@ export function useAudioNarrator(language: NoteLanguage) {
         }
       }
 
+      fetchAbortRef.current = new AbortController();
       segmentsRef.current = segments;
       chunksRef.current = chunks;
 
-      if (!forceStreamOnly && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        let voices = getSpeechVoicesSync();
-        if (voices.length === 0) {
-          voices = await loadSpeechVoicesFast();
-        }
-        if (sessionRef.current !== session) return;
-
-        const genuineVoice = findGenuineVoice(voices, language);
-        if (genuineVoice) {
-          playNativeSpeechChunk(safeStart, chunks, genuineVoice, session);
-          return;
-        }
-      }
-
-      playStreamChunk(safeStart, chunks, session);
+      void playBlobChunk(safeStart, chunks, session);
     },
-    [cleanupActiveAudioNodes, language, playNativeSpeechChunk, playStreamChunk]
+    [cleanupActiveAudioNodes, language, playBlobChunk]
   );
 
   const regenerateAudio = useCallback(
@@ -821,7 +1020,7 @@ export function useAudioNarrator(language: NoteLanguage) {
       if (segments.length === 0) return;
       unlockAudioSynchronously(true);
       setAudioNotice(null);
-      void playFromChunk(chunkIndexRef.current, segments, false);
+      playFromChunk(chunkIndexRef.current, segments);
     },
     [playFromChunk]
   );
@@ -830,16 +1029,16 @@ export function useAudioNarrator(language: NoteLanguage) {
     (segments: NarrationSegment[]) => {
       if (segments.length === 0) return;
 
-      const isResumingPausedStream =
+      const isResumingPausedBlob =
         audioStatus === 'paused' &&
         playbackModeRef.current === 'stream' &&
         Boolean(
           audioElRef.current &&
             audioElRef.current.src &&
-            !audioElRef.current.src.startsWith('data:')
+            audioElRef.current.src.startsWith('blob:')
         );
 
-      unlockAudioSynchronously(!isResumingPausedStream && audioStatus !== 'playing');
+      unlockAudioSynchronously(!isResumingPausedBlob && audioStatus !== 'playing');
 
       if (audioStatus === 'playing') {
         if (audioElRef.current) {
@@ -860,7 +1059,7 @@ export function useAudioNarrator(language: NoteLanguage) {
           playbackModeRef.current === 'stream' &&
           audioElRef.current &&
           audioElRef.current.src &&
-          !audioElRef.current.src.startsWith('data:')
+          audioElRef.current.src.startsWith('blob:')
         ) {
           audioElRef.current.playbackRate = playbackRateRef.current;
           void audioElRef.current
@@ -870,7 +1069,7 @@ export function useAudioNarrator(language: NoteLanguage) {
               setAudioStatus('playing');
             })
             .catch(() => {
-              void playFromChunk(chunkIndexRef.current, segments, true);
+              playFromChunk(chunkIndexRef.current, segments);
             });
           return;
         }
@@ -884,7 +1083,7 @@ export function useAudioNarrator(language: NoteLanguage) {
           setAudioStatus('playing');
           return;
         }
-        void playFromChunk(chunkIndexRef.current, segments, false);
+        playFromChunk(chunkIndexRef.current, segments);
         return;
       }
 
@@ -893,7 +1092,7 @@ export function useAudioNarrator(language: NoteLanguage) {
         return;
       }
 
-      void playFromChunk(0, segments, false);
+      playFromChunk(0, segments);
     },
     [audioStatus, clearSpeechSafetyTimer, playFromChunk, stop]
   );
@@ -912,7 +1111,7 @@ export function useAudioNarrator(language: NoteLanguage) {
       if (audioStatus === 'playing' || playbackModeRef.current === 'native') {
         const activeSegments = segments ?? segmentsRef.current;
         if (activeSegments.length > 0 && audioStatus === 'playing') {
-          void playFromChunk(chunkIndexRef.current, activeSegments, false);
+          playFromChunk(chunkIndexRef.current, activeSegments);
         }
       }
     },

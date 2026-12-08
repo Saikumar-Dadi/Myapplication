@@ -36,6 +36,7 @@ function isTransientRateOrNetworkError(err: unknown): boolean {
     msg.includes('network') ||
     msg.includes('failed to fetch') ||
     msg.includes('fetch failed') ||
+    msg.includes('load failed') ||
     msg.includes('timed out') ||
     msg.includes('502') ||
     msg.includes('503') ||
@@ -278,12 +279,21 @@ export async function generateReliableAI<T>(
       }
 
       if (fetchOutcome && fetchOutcome.res.ok && fetchOutcome.parsed) {
-        const valid = validatePayload(fetchOutcome.parsed);
-        if (valid !== null) {
-          const ts = persistValidResult(valid);
-          return { data: valid, timestamp: ts, source: 'live' };
+        const parsedErr =
+          typeof fetchOutcome.parsed === 'object' &&
+          typeof (fetchOutcome.parsed as { error?: unknown }).error === 'string'
+            ? String((fetchOutcome.parsed as { error: string }).error)
+            : '';
+        if (parsedErr) {
+          capturedErrorMessage = parsedErr;
+        } else {
+          const valid = validatePayload(fetchOutcome.parsed);
+          if (valid !== null) {
+            const ts = persistValidResult(valid);
+            return { data: valid, timestamp: ts, source: 'live' };
+          }
+          capturedErrorMessage = `Response from ${endpoint} failed payload validation.`;
         }
-        capturedErrorMessage = `Response from ${endpoint} failed payload validation.`;
       } else if (fetchOutcome) {
         const parsedErr =
           fetchOutcome.parsed &&

@@ -492,7 +492,42 @@ async function upsertSharedCloudCache(
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
+  httpServer.requestTimeout = 180_000;
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
   app.use(express.json({ limit: "2mb" }));
+
+  const sendKeepAliveJson = async (
+    req: Request,
+    res: Response,
+    work: () => Promise<unknown>
+  ): Promise<void> => {
+    res.status(200);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders();
+    res.write(" ");
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded && !req.destroyed) {
+        res.write(" ");
+      }
+    }, 3000);
+    try {
+      const payload = await work();
+      if (!res.writableEnded) {
+        res.end(JSON.stringify(payload));
+      }
+    } catch (err: unknown) {
+      const { message } = getErrorStatusAndMessage(err);
+      console.error(`Error in ${req.path}:`, err);
+      if (!res.writableEnded) {
+        res.end(JSON.stringify({ error: message }));
+      }
+    } finally {
+      clearInterval(heartbeat);
+    }
+  };
 
   // Cloud Run / load balancer health checks
   app.get(["/api/health", "/health", "/healthz", "/_ah/health"], (_req: Request, res: Response) => {
@@ -972,110 +1007,113 @@ async function startServer() {
         return days.length > 0 ? { days } : null;
       };
 
-      const { data: parsed } = await generateReliableAI<{ days: RawDayEntry[] }>({
-        dedupeKey: `plan::${cloudCacheKey}`,
-        systemInstruction:
-          "You are an expert Indian Civil Services, APPSC, TGPSC, SSC, RRB, and IBPS mentor. Enforce strict official notification syllabus boundaries and weightage-based day allocation.",
-        prompt,
-        markdownPrompt,
-        timeoutMs: 42000,
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            days: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  dayNumber: { type: Type.INTEGER },
-                  tasks: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        subject: { type: Type.STRING },
-                        topicTitle: { type: Type.STRING },
-                        focusDetail: { type: Type.STRING },
-                        hours: { type: Type.NUMBER },
+      await sendKeepAliveJson(req, res, async () => {
+        const { data: parsed } = await generateReliableAI<{ days: RawDayEntry[] }>({
+          dedupeKey: `plan::${cloudCacheKey}`,
+          systemInstruction:
+            "You are an expert Indian Civil Services, APPSC, TGPSC, SSC, RRB, and IBPS mentor. Enforce strict official notification syllabus boundaries and weightage-based day allocation.",
+          prompt,
+          markdownPrompt,
+          timeoutMs: 42000,
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              days: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    dayNumber: { type: Type.INTEGER },
+                    tasks: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          subject: { type: Type.STRING },
+                          topicTitle: { type: Type.STRING },
+                          focusDetail: { type: Type.STRING },
+                          hours: { type: Type.NUMBER },
+                        },
+                        required: ["subject", "topicTitle", "focusDetail", "hours"],
                       },
-                      required: ["subject", "topicTitle", "focusDetail", "hours"],
                     },
                   },
+                  required: ["dayNumber", "tasks"],
                 },
-                required: ["dayNumber", "tasks"],
               },
             },
+            required: ["days"],
           },
-          required: ["days"],
-        },
-        parseJson: (rawText) => {
-          const obj = extractJsonObjectSafe(rawText);
-          if (!obj || !Array.isArray(obj.days) || obj.days.length === 0) return null;
-          return { days: obj.days as RawDayEntry[] };
-        },
-        parseMarkdown: parsePlanMarkdown,
-      });
+          parseJson: (rawText) => {
+            const obj = extractJsonObjectSafe(rawText);
+            if (!obj || !Array.isArray(obj.days) || obj.days.length === 0) return null;
+            return { days: obj.days as RawDayEntry[] };
+          },
+          parseMarkdown: parsePlanMarkdown,
+        });
 
-      const rawDays = Array.isArray(parsed.days) ? parsed.days : [];
-      if (rawDays.length === 0) {
-        res.status(502).json({ error: "Model returned an empty study schedule." });
-        return;
-      }
+        const rawDays = Array.isArray(parsed.days) ? parsed.days : [];
+        if (rawDays.length === 0) {
+          throw new Error("Model returned an empty study schedule.");
+        }
 
-      const schedule = rawDays.slice(0, plannedDaysCount).map((d, idx) => {
-        const dayNum = idx + 1;
-        const dateISO = addDaysISO(startDateISO, idx);
-        const rawTasks = Array.isArray(d.tasks) ? d.tasks : [];
+        const schedule = rawDays.slice(0, plannedDaysCount).map((d, idx) => {
+          const dayNum = idx + 1;
+          const dateISO = addDaysISO(startDateISO, idx);
+          const rawTasks = Array.isArray(d.tasks) ? d.tasks : [];
 
-        const tasks = rawTasks.slice(0, 4).map((t, tIdx) => {
-          const officialSpec = matchOfficialSubject(
-            examId,
-            String(t.subject || "")
+          const tasks = rawTasks.slice(0, 4).map((t, tIdx) => {
+            const officialSpec = matchOfficialSubject(
+              examId,
+              String(t.subject || "")
+            );
+            const subject = officialSpec.name;
+            const topicTitle = String(t.topicTitle || "Core Revision").trim();
+            const focusDetail = t.focusDetail ? String(t.focusDetail).trim() : undefined;
+            const hours = Number(
+              Math.max(0.5, Math.min(parsedHours, Number(t.hours) || parsedHours / 2)).toFixed(1)
+            );
+            return {
+              id: `ai-d${dayNum}-t${tIdx + 1}-${Date.now()}`,
+              subject,
+              topicTitle,
+              focusDetail,
+              noteId: matchNoteId(examId, subject, topicTitle),
+              hours,
+              weightagePercent: officialSpec.weightagePercent,
+              priorityTier: officialSpec.priorityTier,
+              priorityBadge: officialSpec.priorityBadge,
+            };
+          });
+
+          const totalHours = Number(
+            tasks.reduce((sum, task) => sum + task.hours, 0).toFixed(1)
           );
-          const subject = officialSpec.name;
-          const topicTitle = String(t.topicTitle || "Core Revision").trim();
-          const focusDetail = t.focusDetail ? String(t.focusDetail).trim() : undefined;
-          const hours = Number(
-            Math.max(0.5, Math.min(parsedHours, Number(t.hours) || parsedHours / 2)).toFixed(1)
-          );
+
           return {
-            id: `ai-d${dayNum}-t${tIdx + 1}-${Date.now()}`,
-            subject,
-            topicTitle,
-            focusDetail,
-            noteId: matchNoteId(examId, subject, topicTitle),
-            hours,
-            weightagePercent: officialSpec.weightagePercent,
-            priorityTier: officialSpec.priorityTier,
-            priorityBadge: officialSpec.priorityBadge,
+            dayNumber: dayNum,
+            dateISO,
+            status: "pending" as const,
+            tasks,
+            totalHours,
+            isRebalanced: false,
           };
         });
 
-        const totalHours = Number(
-          tasks.reduce((sum, task) => sum + task.hours, 0).toFixed(1)
-        );
-
-        return {
-          dayNumber: dayNum,
-          dateISO,
-          status: "pending" as const,
-          tasks,
-          totalHours,
-          isRebalanced: false,
-        };
+        const payload = { schedule };
+        studyPlanCache.set(cacheKey, {
+          data: payload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, cloudCacheKey, payload, "study_plan");
+        return payload;
       });
-
-      const payload = { schedule };
-      studyPlanCache.set(cacheKey, {
-        data: payload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
-      });
-      await upsertSharedCloudCache(req, cloudCacheKey, payload, "study_plan");
-      res.json(payload);
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/study-plan/generate:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -1310,92 +1348,95 @@ async function startServer() {
         `Format cleanly as Q1..Q${batchTotal} with Category:, A), B), C), D), Answer: A, Explanation: ...`,
       ].join("\n\n");
 
-      const { data: rawQuestions } = await generateReliableAI<unknown[]>({
-        dedupeKey: `batch::${batchCacheKey}`,
-        systemInstruction:
-          "You are a senior Indian competitive examination paper setter (UPSC/APPSC/TGPSC/SSC/IBPS/RRB). Produce exact-count, rigorous, trap-tested 4-option MCQs with zero easy one-liners.",
-        prompt,
-        markdownPrompt,
-        timeoutMs: 44000,
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              category: { type: Type.STRING },
-              question: { type: Type.STRING },
-              options: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
+      await sendKeepAliveJson(req, res, async () => {
+        const { data: rawQuestions } = await generateReliableAI<unknown[]>({
+          dedupeKey: `batch::${batchCacheKey}`,
+          systemInstruction:
+            "You are a senior Indian competitive examination paper setter (UPSC/APPSC/TGPSC/SSC/IBPS/RRB). Produce exact-count, rigorous, trap-tested 4-option MCQs with zero easy one-liners.",
+          prompt,
+          markdownPrompt,
+          timeoutMs: 44000,
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                category: { type: Type.STRING },
+                question: { type: Type.STRING },
+                options: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                correctIndex: { type: Type.INTEGER },
+                explanation: { type: Type.STRING },
               },
-              correctIndex: { type: Type.INTEGER },
-              explanation: { type: Type.STRING },
+              required: ["category", "question", "options", "correctIndex", "explanation"],
             },
-            required: ["category", "question", "options", "correctIndex", "explanation"],
           },
-        },
-        parseJson: (rawText) => {
-          const arr = extractJsonArraySafe(rawText);
-          return arr && arr.length > 0 ? arr : null;
-        },
-        parseMarkdown: (rawMd) =>
-          parseMcqMarkdownFallback(rawMd, finalPlan[0].section),
-      });
-
-      const normalized = rawQuestions
-        .slice(0, batchTotal)
-        .map((item, idx) => {
-          if (!item || typeof item !== "object") return null;
-          const qObj = item as Record<string, unknown>;
-          const opts = Array.isArray(qObj.options)
-            ? qObj.options.slice(0, 4).map((o) => String(o).trim())
-            : [];
-          if (opts.length !== 4 || opts.some((o) => o.length === 0)) return null;
-          const cIdx = Number(qObj.correctIndex);
-          const safeIndex =
-            Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
-          const rawCat = String(qObj.category || "").trim();
-          const assignedSection =
-            expectedSectionList[idx] ||
-            finalPlan[0]?.section ||
-            rawCat ||
-            "General Studies";
-
-          return {
-            id: `gq-${cleanBlueprintId}-b${safeBatchIndex}-${idx}-${Date.now()}`,
-            category: assignedSection,
-            question: String(qObj.question || "").trim(),
-            options: opts as [string, string, string, string],
-            correctIndex: safeIndex,
-            explanation: String(
-              qObj.explanation || "Verified against official commission syllabus."
-            ).trim(),
-          };
-        })
-        .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
-
-      if (normalized.length < Math.min(5, batchTotal)) {
-        res.status(502).json({
-          error: `Batch ${safeBatchIndex + 1} returned insufficient valid questions (${normalized.length}/${batchTotal}).`,
+          parseJson: (rawText) => {
+            const arr = extractJsonArraySafe(rawText);
+            return arr && arr.length > 0 ? arr : null;
+          },
+          parseMarkdown: (rawMd) =>
+            parseMcqMarkdownFallback(rawMd, finalPlan[0].section),
         });
-        return;
-      }
 
-      const payload = {
-        batchIndex: safeBatchIndex,
-        questions: normalized,
-      };
+        const normalized = rawQuestions
+          .slice(0, batchTotal)
+          .map((item, idx) => {
+            if (!item || typeof item !== "object") return null;
+            const qObj = item as Record<string, unknown>;
+            const opts = Array.isArray(qObj.options)
+              ? qObj.options.slice(0, 4).map((o) => String(o).trim())
+              : [];
+            if (opts.length !== 4 || opts.some((o) => o.length === 0)) return null;
+            const cIdx = Number(qObj.correctIndex);
+            const safeIndex =
+              Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
+            const rawCat = String(qObj.category || "").trim();
+            const assignedSection =
+              expectedSectionList[idx] ||
+              finalPlan[0]?.section ||
+              rawCat ||
+              "General Studies";
 
-      testSeriesCache.set(batchCacheKey, {
-        data: payload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
+            return {
+              id: `gq-${cleanBlueprintId}-b${safeBatchIndex}-${idx}-${Date.now()}`,
+              category: assignedSection,
+              question: String(qObj.question || "").trim(),
+              options: opts as [string, string, string, string],
+              correctIndex: safeIndex,
+              explanation: String(
+                qObj.explanation || "Verified against official commission syllabus."
+              ).trim(),
+            };
+          })
+          .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
+
+        if (normalized.length < Math.min(5, batchTotal)) {
+          throw new Error(
+            `Batch ${safeBatchIndex + 1} returned insufficient valid questions (${normalized.length}/${batchTotal}).`
+          );
+        }
+
+        const payload = {
+          batchIndex: safeBatchIndex,
+          questions: normalized,
+        };
+
+        testSeriesCache.set(batchCacheKey, {
+          data: payload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, batchCacheKey, payload, "test_series");
+        return payload;
       });
-      await upsertSharedCloudCache(req, batchCacheKey, payload, "test_series");
-      res.json(payload);
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/test-series/generate-batch:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -1493,107 +1534,108 @@ async function startServer() {
         `Explanation: Concise reasoning + why wrong options are traps`,
       ].join("\n");
 
-      const { data: rawQuestions } = await generateReliableAI<unknown[]>({
-        dedupeKey: `test::${cloudCacheKey}`,
-        systemInstruction:
-          "You are an Indian competitive exams question setter. Create authentic, hard, unambiguous 4-option MCQs strictly within the requested exam syllabus.",
-        prompt,
-        markdownPrompt,
-        timeoutMs: 36000,
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              category: { type: Type.STRING },
-              question: { type: Type.STRING },
-              options: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
+      await sendKeepAliveJson(req, res, async () => {
+        const { data: rawQuestions } = await generateReliableAI<unknown[]>({
+          dedupeKey: `test::${cloudCacheKey}`,
+          systemInstruction:
+            "You are an Indian competitive exams question setter. Create authentic, hard, unambiguous 4-option MCQs strictly within the requested exam syllabus.",
+          prompt,
+          markdownPrompt,
+          timeoutMs: 36000,
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                category: { type: Type.STRING },
+                question: { type: Type.STRING },
+                options: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                correctIndex: { type: Type.INTEGER },
+                explanation: { type: Type.STRING },
               },
-              correctIndex: { type: Type.INTEGER },
-              explanation: { type: Type.STRING },
+              required: ["category", "question", "options", "correctIndex", "explanation"],
             },
-            required: ["category", "question", "options", "correctIndex", "explanation"],
           },
-        },
-        parseJson: (rawText) => {
-          const arr = extractJsonArraySafe(rawText);
-          return arr && arr.length > 0 ? arr : null;
-        },
-        parseMarkdown: (rawMd) =>
-          parseMcqMarkdownFallback(rawMd, cleanSubject || examInfo.label),
+          parseJson: (rawText) => {
+            const arr = extractJsonArraySafe(rawText);
+            return arr && arr.length > 0 ? arr : null;
+          },
+          parseMarkdown: (rawMd) =>
+            parseMcqMarkdownFallback(rawMd, cleanSubject || examInfo.label),
+        });
+
+        const questions = rawQuestions
+          .slice(0, count)
+          .map((item, idx) => {
+            if (!item || typeof item !== "object") return null;
+            const qObj = item as Record<string, unknown>;
+            const opts = Array.isArray(qObj.options)
+              ? qObj.options.slice(0, 4).map((o) => String(o).trim())
+              : [];
+            if (opts.length !== 4) return null;
+            const cIdx = Number(qObj.correctIndex);
+            const safeIndex =
+              Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
+
+            return {
+              id: `gq-${testType}-${Date.now()}-${idx}`,
+              category:
+                cleanSubject ||
+                String(qObj.category || "General Studies").trim(),
+              question: String(qObj.question || "").trim(),
+              options: opts as [string, string, string, string],
+              correctIndex: safeIndex,
+              explanation: String(
+                qObj.explanation || "Verified against official exam syllabus."
+              ).trim(),
+            };
+          })
+          .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
+
+        if (questions.length === 0) {
+          throw new Error("Unable to extract valid MCQ items from response.");
+        }
+
+        const payload = {
+          pack: {
+            id: testType,
+            title:
+              testType === "current_affairs"
+                ? "Latest Current Affairs Test (2026)"
+                : testType === "sectional_mini"
+                ? `${cleanSubject || examInfo.label} Mini-Test (${questions.length} Qs)`
+                : `Full Exam-Level Mock Test (${examInfo.label})`,
+            subtitle:
+              testType === "current_affairs"
+                ? "2026 Current Affairs MCQs · Budget, RBI, ISRO, National & Global Events"
+                : `${examInfo.label} · ${cleanSubject || "Mixed Syllabus"} + Trap Analysis`,
+            durationSeconds:
+              testType === "sectional_mini"
+                ? 30 * 60
+                : testType === "full_mock"
+                ? 30 * 60
+                : 12 * 60,
+            questions,
+            sources: [],
+          },
+        };
+
+        testSeriesCache.set(testCacheKey, {
+          data: payload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, cloudCacheKey, payload, "test_series");
+        return payload;
       });
-
-      const questions = rawQuestions
-        .slice(0, count)
-        .map((item, idx) => {
-          if (!item || typeof item !== "object") return null;
-          const qObj = item as Record<string, unknown>;
-          const opts = Array.isArray(qObj.options)
-            ? qObj.options.slice(0, 4).map((o) => String(o).trim())
-            : [];
-          if (opts.length !== 4) return null;
-          const cIdx = Number(qObj.correctIndex);
-          const safeIndex =
-            Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
-
-          return {
-            id: `gq-${testType}-${Date.now()}-${idx}`,
-            category:
-              cleanSubject ||
-              String(qObj.category || "General Studies").trim(),
-            question: String(qObj.question || "").trim(),
-            options: opts as [string, string, string, string],
-            correctIndex: safeIndex,
-            explanation: String(
-              qObj.explanation || "Verified against official exam syllabus."
-            ).trim(),
-          };
-        })
-        .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
-
-      if (questions.length === 0) {
-        res
-          .status(502)
-          .json({ error: "Unable to extract valid MCQ items from response." });
-        return;
-      }
-
-      const payload = {
-        pack: {
-          id: testType,
-          title:
-            testType === "current_affairs"
-              ? "Latest Current Affairs Test (2026)"
-              : testType === "sectional_mini"
-              ? `${cleanSubject || examInfo.label} Mini-Test (${questions.length} Qs)`
-              : `Full Exam-Level Mock Test (${examInfo.label})`,
-          subtitle:
-            testType === "current_affairs"
-              ? "2026 Current Affairs MCQs · Budget, RBI, ISRO, National & Global Events"
-              : `${examInfo.label} · ${cleanSubject || "Mixed Syllabus"} + Trap Analysis`,
-          durationSeconds:
-            testType === "sectional_mini"
-              ? 30 * 60
-              : testType === "full_mock"
-              ? 30 * 60
-              : 12 * 60,
-          questions,
-          sources: [],
-        },
-      };
-
-      testSeriesCache.set(testCacheKey, {
-        data: payload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
-      });
-      await upsertSharedCloudCache(req, cloudCacheKey, payload, "test_series");
-      res.json(payload);
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/test-series/generate:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -2519,102 +2561,102 @@ async function startServer() {
         });
       };
 
-      const {
-        data: rawItems,
-        sources: groundedSources,
-        supports,
-        grounded,
-      } = await generateGroundedDailyNews<unknown[]>({
-        dedupeKey: `ca::${baseEnCacheKey}`,
-        systemInstruction: `You are an expert Indian UPSC/APPSC/TGPSC current affairs editor. Always search in English using live Google Search and output valid JSON inside \`\`\`json ... \`\`\` fences.`,
-        prompt,
-        markdownPrompt,
-        timeoutMs: 30000,
-        maxOutputTokens: 6144,
-        buildRssGroundedPrompt: buildDailyRssBackstop,
-        buildDirectRssFallback,
-        parseJson: (rawText) => {
-          const arr = extractJsonArraySafe(rawText);
-          if (!arr || arr.length === 0) return null;
-          const preview = normalizeCaItems({
-            rawItems: arr,
-            examId,
-            keyPrefix: `ca-${targetDateISO}`,
-            subject: "All Subjects",
-            defaultDateLabel: fullReadableDate,
-            lockExactDate: false,
-            maxItems: 8,
-            groundedSources: [],
-            supports: [],
-          });
-          return preview.length > 0 ? arr : null;
-        },
-        parseMarkdown: (rawMd) =>
-          parseCaMarkdown(rawMd, "All Subjects", fullReadableDate, 8),
-      });
-
-      const items = normalizeCaItems({
-        rawItems,
-        examId,
-        keyPrefix: `ca-${targetDateISO}`,
-        subject: "All Subjects",
-        defaultDateLabel: fullReadableDate,
-        lockExactDate: false,
-        maxItems: 8,
-        groundedSources,
-        supports,
-      });
-
-      if (items.length === 0) {
-        res.status(502).json({
-          error: "Could not parse valid Current Affairs items from model response.",
+      await sendKeepAliveJson(req, res, async () => {
+        const {
+          data: rawItems,
+          sources: groundedSources,
+          supports,
+          grounded,
+        } = await generateGroundedDailyNews<unknown[]>({
+          dedupeKey: `ca::${baseEnCacheKey}`,
+          systemInstruction: `You are an expert Indian UPSC/APPSC/TGPSC current affairs editor. Always search in English using live Google Search and output valid JSON inside \`\`\`json ... \`\`\` fences.`,
+          prompt,
+          markdownPrompt,
+          timeoutMs: 30000,
+          maxOutputTokens: 6144,
+          buildRssGroundedPrompt: buildDailyRssBackstop,
+          buildDirectRssFallback,
+          parseJson: (rawText) => {
+            const arr = extractJsonArraySafe(rawText);
+            if (!arr || arr.length === 0) return null;
+            const preview = normalizeCaItems({
+              rawItems: arr,
+              examId,
+              keyPrefix: `ca-${targetDateISO}`,
+              subject: "All Subjects",
+              defaultDateLabel: fullReadableDate,
+              lockExactDate: false,
+              maxItems: 8,
+              groundedSources: [],
+              supports: [],
+            });
+            return preview.length > 0 ? arr : null;
+          },
+          parseMarkdown: (rawMd) =>
+            parseCaMarkdown(rawMd, "All Subjects", fullReadableDate, 8),
         });
-        return;
-      }
 
-      const enPayload = {
-        items,
-        sources: groundedSources,
-        grounded,
-        exactDate: fullReadableDate,
-      };
-      currentAffairsCache.set(baseEnCacheKey, {
-        data: enPayload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
-      });
-      await upsertSharedCloudCache(req, baseEnCacheKey, enPayload, "current_affairs");
+        const items = normalizeCaItems({
+          rawItems,
+          examId,
+          keyPrefix: `ca-${targetDateISO}`,
+          subject: "All Subjects",
+          defaultDateLabel: fullReadableDate,
+          lockExactDate: false,
+          maxItems: 8,
+          groundedSources,
+          supports,
+        });
 
-      if (reqLang === "te_en" || reqLang === "hi") {
-        const translatedItems = await translateCaItemsServerSide(
-          items as Array<Record<string, unknown>>,
-          reqLang,
-          langCacheKey
-        );
-        const localizedPayload = {
-          ...enPayload,
-          items: translatedItems,
-        };
-        if (hasScriptForLang(translatedItems, reqLang)) {
-          currentAffairsCache.set(langCacheKey, {
-            data: localizedPayload,
-            expiresAt: Date.now() + CACHE_TTL_MS,
-          });
-          await upsertSharedCloudCache(
-            req,
-            langCacheKey,
-            localizedPayload,
-            "current_affairs"
-          );
+        if (items.length === 0) {
+          throw new Error("Could not parse valid Current Affairs items from model response.");
         }
-        res.json({ ...localizedPayload, cacheSource: "gemini" });
-        return;
-      }
 
-      res.json({ ...enPayload, cacheSource: "gemini" });
+        const enPayload = {
+          items,
+          sources: groundedSources,
+          grounded,
+          exactDate: fullReadableDate,
+        };
+        currentAffairsCache.set(baseEnCacheKey, {
+          data: enPayload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, baseEnCacheKey, enPayload, "current_affairs");
+
+        if (reqLang === "te_en" || reqLang === "hi") {
+          const translatedItems = await translateCaItemsServerSide(
+            items as Array<Record<string, unknown>>,
+            reqLang,
+            langCacheKey
+          );
+          const localizedPayload = {
+            ...enPayload,
+            items: translatedItems,
+          };
+          if (hasScriptForLang(translatedItems, reqLang)) {
+            currentAffairsCache.set(langCacheKey, {
+              data: localizedPayload,
+              expiresAt: Date.now() + CACHE_TTL_MS,
+            });
+            await upsertSharedCloudCache(
+              req,
+              langCacheKey,
+              localizedPayload,
+              "current_affairs"
+            );
+          }
+          return { ...localizedPayload, cacheSource: "gemini" };
+        }
+
+        return { ...enPayload, cacheSource: "gemini" };
+      });
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/current-affairs/fetch:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -2792,75 +2834,76 @@ async function startServer() {
         }));
       };
 
-      const {
-        data: rawItems,
-        sources: groundedSources,
-        supports,
-        grounded,
-      } = await generateGroundedDailyNews<unknown[]>({
-        dedupeKey: `ca_monthly::${cloudCacheKey}`,
-        systemInstruction: `You are an expert Indian UPSC/APPSC/TGPSC monthly current affairs magazine editor. Compile the top 8 to 10 exam-relevant developments across ${fullMonthLabel} with live web search grounding and output JSON inside \`\`\`json ... \`\`\` fences.`,
-        prompt,
-        markdownPrompt,
-        timeoutMs: 36000,
-        maxOutputTokens: 8192,
-        buildRssGroundedPrompt: buildMonthlyRssBackstop,
-        buildDirectRssFallback: buildMonthlyDirectRssFallback,
-        parseJson: (rawText) => {
-          const arr = extractJsonArraySafe(rawText);
-          if (!arr || arr.length === 0) return null;
-          const preview = normalizeCaItems({
-            rawItems: arr,
-            examId,
-            keyPrefix: `ca-m-${monthISO}`,
-            subject,
-            defaultDateLabel: shortMonthLabel,
-            lockExactDate: false,
-            maxItems: 10,
-            groundedSources: [],
-            supports: [],
-          });
-          return preview.length > 0 ? arr : null;
-        },
-        parseMarkdown: (rawMd) =>
-          parseCaMarkdown(rawMd, subject, shortMonthLabel, 10),
-      });
-
-      const items = normalizeCaItems({
-        rawItems,
-        examId,
-        keyPrefix: `ca-m-${monthISO}`,
-        subject,
-        defaultDateLabel: shortMonthLabel,
-        lockExactDate: false,
-        maxItems: 10,
-        groundedSources,
-        supports,
-      });
-
-      if (items.length === 0) {
-        res.status(502).json({
-          error: "Could not compile Monthly Current Affairs from model response.",
+      await sendKeepAliveJson(req, res, async () => {
+        const {
+          data: rawItems,
+          sources: groundedSources,
+          supports,
+          grounded,
+        } = await generateGroundedDailyNews<unknown[]>({
+          dedupeKey: `ca_monthly::${cloudCacheKey}`,
+          systemInstruction: `You are an expert Indian UPSC/APPSC/TGPSC monthly current affairs magazine editor. Compile the top 8 to 10 exam-relevant developments across ${fullMonthLabel} with live web search grounding and output JSON inside \`\`\`json ... \`\`\` fences.`,
+          prompt,
+          markdownPrompt,
+          timeoutMs: 36000,
+          maxOutputTokens: 8192,
+          buildRssGroundedPrompt: buildMonthlyRssBackstop,
+          buildDirectRssFallback: buildMonthlyDirectRssFallback,
+          parseJson: (rawText) => {
+            const arr = extractJsonArraySafe(rawText);
+            if (!arr || arr.length === 0) return null;
+            const preview = normalizeCaItems({
+              rawItems: arr,
+              examId,
+              keyPrefix: `ca-m-${monthISO}`,
+              subject,
+              defaultDateLabel: shortMonthLabel,
+              lockExactDate: false,
+              maxItems: 10,
+              groundedSources: [],
+              supports: [],
+            });
+            return preview.length > 0 ? arr : null;
+          },
+          parseMarkdown: (rawMd) =>
+            parseCaMarkdown(rawMd, subject, shortMonthLabel, 10),
         });
-        return;
-      }
 
-      const payload = {
-        items,
-        sources: groundedSources,
-        grounded,
-        monthLabel: fullMonthLabel,
-      };
-      currentAffairsCache.set(monthlyCacheKey, {
-        data: payload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
+        const items = normalizeCaItems({
+          rawItems,
+          examId,
+          keyPrefix: `ca-m-${monthISO}`,
+          subject,
+          defaultDateLabel: shortMonthLabel,
+          lockExactDate: false,
+          maxItems: 10,
+          groundedSources,
+          supports,
+        });
+
+        if (items.length === 0) {
+          throw new Error("Could not compile Monthly Current Affairs from model response.");
+        }
+
+        const payload = {
+          items,
+          sources: groundedSources,
+          grounded,
+          monthLabel: fullMonthLabel,
+        };
+        currentAffairsCache.set(monthlyCacheKey, {
+          data: payload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, cloudCacheKey, payload, "current_affairs");
+        return { ...payload, cacheSource: "gemini" };
       });
-      await upsertSharedCloudCache(req, cloudCacheKey, payload, "current_affairs");
-      res.json({ ...payload, cacheSource: "gemini" });
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/current-affairs/monthly:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -2920,80 +2963,81 @@ async function startServer() {
         `Format as Q1..Q5 with A) B) C) D), Answer: A, Explanation: ...`,
       ].join("\n");
 
-      const { data: rawQuestions } = await generateReliableAI<unknown[]>({
-        systemInstruction:
-          "You are an expert competitive exam MCQ writer. Write 5 sharp questions directly linked to the provided current affairs items.",
-        prompt,
-        markdownPrompt,
-        timeoutMs: 24000,
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              category: { type: Type.STRING },
-              question: { type: Type.STRING },
-              options: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
+      await sendKeepAliveJson(req, res, async () => {
+        const { data: rawQuestions } = await generateReliableAI<unknown[]>({
+          systemInstruction:
+            "You are an expert competitive exam MCQ writer. Write 5 sharp questions directly linked to the provided current affairs items.",
+          prompt,
+          markdownPrompt,
+          timeoutMs: 24000,
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                category: { type: Type.STRING },
+                question: { type: Type.STRING },
+                options: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                correctIndex: { type: Type.INTEGER },
+                explanation: { type: Type.STRING },
               },
-              correctIndex: { type: Type.INTEGER },
-              explanation: { type: Type.STRING },
+              required: ["category", "question", "options", "correctIndex", "explanation"],
             },
-            required: ["category", "question", "options", "correctIndex", "explanation"],
           },
-        },
-        parseJson: (rawText) => {
-          const arr = extractJsonArraySafe(rawText);
-          return arr && arr.length > 0 ? arr : null;
-        },
-        parseMarkdown: (rawMd) => parseMcqMarkdownFallback(rawMd, subject),
-      });
+          parseJson: (rawText) => {
+            const arr = extractJsonArraySafe(rawText);
+            return arr && arr.length > 0 ? arr : null;
+          },
+          parseMarkdown: (rawMd) => parseMcqMarkdownFallback(rawMd, subject),
+        });
 
-      const questions = rawQuestions
-        .slice(0, 5)
-        .map((item, idx) => {
-          if (!item || typeof item !== "object") return null;
-          const qObj = item as Record<string, unknown>;
-          const opts = Array.isArray(qObj.options)
-            ? qObj.options.slice(0, 4).map((o) => String(o).trim())
-            : [];
-          if (opts.length !== 4) return null;
-          const cIdx = Number(qObj.correctIndex);
-          const safeIndex =
-            Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
+        const questions = rawQuestions
+          .slice(0, 5)
+          .map((item, idx) => {
+            if (!item || typeof item !== "object") return null;
+            const qObj = item as Record<string, unknown>;
+            const opts = Array.isArray(qObj.options)
+              ? qObj.options.slice(0, 4).map((o) => String(o).trim())
+              : [];
+            if (opts.length !== 4) return null;
+            const cIdx = Number(qObj.correctIndex);
+            const safeIndex =
+              Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
 
-          return {
-            id: `caq-${idx}-${Date.now()}`,
-            category: String(qObj.category || subject).trim(),
-            question: String(qObj.question || "").trim(),
-            options: opts as [string, string, string, string],
-            correctIndex: safeIndex,
-            explanation: String(qObj.explanation || "").trim(),
-          };
-        })
-        .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
+            return {
+              id: `caq-${idx}-${Date.now()}`,
+              category: String(qObj.category || subject).trim(),
+              question: String(qObj.question || "").trim(),
+              options: opts as [string, string, string, string],
+              correctIndex: safeIndex,
+              explanation: String(qObj.explanation || "").trim(),
+            };
+          })
+          .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
 
-      if (questions.length === 0) {
-        res
-          .status(502)
-          .json({ error: "Failed to generate valid MCQs for these news items." });
-        return;
-      }
+        if (questions.length === 0) {
+          throw new Error("Failed to generate valid MCQs for these news items.");
+        }
 
-      res.json({
-        pack: {
-          id: "current_affairs",
-          title: `${subject} CA Quiz (5 Qs)`,
-          subtitle: `Testing your 5 latest 2026 ${subject} news items · ${examInfo.label}`,
-          durationSeconds: 5 * 60,
-          questions,
-        },
+        return {
+          pack: {
+            id: "current_affairs",
+            title: `${subject} CA Quiz (5 Qs)`,
+            subtitle: `Testing your 5 latest 2026 ${subject} news items · ${examInfo.label}`,
+            durationSeconds: 5 * 60,
+            questions,
+          },
+        };
       });
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/current-affairs/quiz:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -3701,30 +3745,34 @@ async function startServer() {
         return result.data;
       };
 
-      const generatedSection = await generateLanguageWithFallbacks(reqLang);
+      await sendKeepAliveJson(req, res, async () => {
+        const generatedSection = await generateLanguageWithFallbacks(reqLang);
 
-      const noteBody: Record<string, unknown> = {
-        topicId: safeTopicId,
-        subject: matchedSubject.name,
-        title: topicTitle.trim(),
-        referenceBook: safeRefBook,
-        [reqLang]: generatedSection,
-        sources: [],
-      };
+        const noteBody: Record<string, unknown> = {
+          topicId: safeTopicId,
+          subject: matchedSubject.name,
+          title: topicTitle.trim(),
+          referenceBook: safeRefBook,
+          [reqLang]: generatedSection,
+          sources: [],
+        };
 
-      const payload = { note: noteBody };
+        const payload = { note: noteBody };
 
-      learnNotesCache.set(cacheKey, {
-        data: payload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
+        learnNotesCache.set(cacheKey, {
+          data: payload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, cloudCacheKey, payload, "learn_note");
+
+        return { ...payload, cacheSource: "gemini" };
       });
-      await upsertSharedCloudCache(req, cloudCacheKey, payload, "learn_note");
-
-      res.json({ ...payload, cacheSource: "gemini" });
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/learn/notes:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -3805,27 +3853,31 @@ async function startServer() {
         return parsed;
       };
 
-      const { data: translated } = await generateReliableAI<unknown>({
-        dedupeKey: `${langMode}::${safeCacheKey}`,
-        systemInstruction: systemInst,
-        prompt,
-        markdownPrompt: prompt,
-        timeoutMs: 32000,
-        parseJson: parseTranslated,
-        parseMarkdown: parseTranslated,
-      });
+      await sendKeepAliveJson(req, res, async () => {
+        const { data: translated } = await generateReliableAI<unknown>({
+          dedupeKey: `${langMode}::${safeCacheKey}`,
+          systemInstruction: systemInst,
+          prompt,
+          markdownPrompt: prompt,
+          timeoutMs: 32000,
+          parseJson: parseTranslated,
+          parseMarkdown: parseTranslated,
+        });
 
-      const responsePayload = { translated };
-      learnNotesCache.set(safeCacheKey, {
-        data: responsePayload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
+        const responsePayload = { translated };
+        learnNotesCache.set(safeCacheKey, {
+          data: responsePayload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, safeCacheKey, responsePayload, "translation");
+        return responsePayload;
       });
-      await upsertSharedCloudCache(req, safeCacheKey, responsePayload, "translation");
-      res.json(responsePayload);
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/translate/section:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -3995,53 +4047,57 @@ async function startServer() {
         `{"overview": "3-line lecture overview", "keyTakeaways": ["4 to 6 structured takeaway points"], "prelimsTraps": ["3 to 4 crisp Prelims traps, memory facts, dates, or articles"], "mainsLinkage": "2-line Mains / Descriptive answer angle", "revisionFormula": "1 rapid recall mnemonic or checklist"}`,
       ].join("\n");
 
-      const { data: notesObj } = await generateReliableAI<Record<string, unknown>>({
-        dedupeKey: `vid::${cloudCacheKey}`,
-        systemInstruction:
-          "You are an expert Indian exam educator generating concise, high-yield lecture notes.",
-        prompt,
-        markdownPrompt: prompt,
-        timeoutMs: 22000,
-        parseJson: (rawText) => {
-          const obj = extractJsonObjectSafe(rawText);
-          if (!obj || (typeof obj.overview !== "string" && typeof obj.summary !== "string")) return null;
-          return obj;
-        },
+      await sendKeepAliveJson(req, res, async () => {
+        const { data: notesObj } = await generateReliableAI<Record<string, unknown>>({
+          dedupeKey: `vid::${cloudCacheKey}`,
+          systemInstruction:
+            "You are an expert Indian exam educator generating concise, high-yield lecture notes.",
+          prompt,
+          markdownPrompt: prompt,
+          timeoutMs: 22000,
+          parseJson: (rawText) => {
+            const obj = extractJsonObjectSafe(rawText);
+            if (!obj || (typeof obj.overview !== "string" && typeof obj.summary !== "string")) return null;
+            return obj;
+          },
+        });
+
+        const overview = String(notesObj.overview || notesObj.summary || "");
+        const keyTakeaways = sanitizeStringArray(notesObj.keyTakeaways ?? notesObj.keyConcepts);
+        const prelimsTraps = sanitizeStringArray(notesObj.prelimsTraps ?? notesObj.prelimsFacts);
+        const mainsLinkage = String(notesObj.mainsLinkage || notesObj.mainsFramework || "");
+        const revisionFormula = String(notesObj.revisionFormula || "");
+
+        const notes = {
+          overview,
+          keyTakeaways,
+          prelimsTraps,
+          mainsLinkage,
+        };
+
+        const payload = {
+          ...notes,
+          notes,
+          summary: overview,
+          keyConcepts: keyTakeaways,
+          prelimsFacts: prelimsTraps,
+          mainsFramework: mainsLinkage,
+          revisionFormula,
+        };
+
+        learnNotesCache.set(cloudCacheKey, {
+          data: payload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, cloudCacheKey, payload, "learn_note");
+        return payload;
       });
-
-      const overview = String(notesObj.overview || notesObj.summary || "");
-      const keyTakeaways = sanitizeStringArray(notesObj.keyTakeaways ?? notesObj.keyConcepts);
-      const prelimsTraps = sanitizeStringArray(notesObj.prelimsTraps ?? notesObj.prelimsFacts);
-      const mainsLinkage = String(notesObj.mainsLinkage || notesObj.mainsFramework || "");
-      const revisionFormula = String(notesObj.revisionFormula || "");
-
-      const notes = {
-        overview,
-        keyTakeaways,
-        prelimsTraps,
-        mainsLinkage,
-      };
-
-      const payload = {
-        ...notes,
-        notes,
-        summary: overview,
-        keyConcepts: keyTakeaways,
-        prelimsFacts: prelimsTraps,
-        mainsFramework: mainsLinkage,
-        revisionFormula,
-      };
-
-      learnNotesCache.set(cloudCacheKey, {
-        data: payload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
-      });
-      await upsertSharedCloudCache(req, cloudCacheKey, payload, "learn_note");
-      res.json(payload);
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/videos/notes:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -4116,39 +4172,43 @@ async function startServer() {
         .filter(Boolean)
         .join("\n");
 
-      const { data: notesObj } = await generateReliableAI<Record<string, unknown>>({
-        dedupeKey: `ebook::${cloudCacheKey}`,
-        systemInstruction:
-          "You are an expert Indian competitive-exam educator generating concise chapter-wise NCERT and reference book notes.",
-        prompt,
-        markdownPrompt: prompt,
-        timeoutMs: 24000,
-        parseJson: (rawText) => {
-          const obj = extractJsonObjectSafe(rawText);
-          if (!obj || typeof obj.overview !== "string") return null;
-          return obj;
-        },
-      });
+      await sendKeepAliveJson(req, res, async () => {
+        const { data: notesObj } = await generateReliableAI<Record<string, unknown>>({
+          dedupeKey: `ebook::${cloudCacheKey}`,
+          systemInstruction:
+            "You are an expert Indian competitive-exam educator generating concise chapter-wise NCERT and reference book notes.",
+          prompt,
+          markdownPrompt: prompt,
+          timeoutMs: 24000,
+          parseJson: (rawText) => {
+            const obj = extractJsonObjectSafe(rawText);
+            if (!obj || typeof obj.overview !== "string") return null;
+            return obj;
+          },
+        });
 
-      const payload = {
-        overview: String(notesObj.overview || ""),
-        chapterSummaries: sanitizeStringArray(
-          notesObj.chapterSummaries ?? notesObj.keyTakeaways
-        ),
-        prelimsTraps: sanitizeStringArray(notesObj.prelimsTraps),
-        mainsLinkage: String(notesObj.mainsLinkage || ""),
-      };
+        const payload = {
+          overview: String(notesObj.overview || ""),
+          chapterSummaries: sanitizeStringArray(
+            notesObj.chapterSummaries ?? notesObj.keyTakeaways
+          ),
+          prelimsTraps: sanitizeStringArray(notesObj.prelimsTraps),
+          mainsLinkage: String(notesObj.mainsLinkage || ""),
+        };
 
-      learnNotesCache.set(cloudCacheKey, {
-        data: payload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
+        learnNotesCache.set(cloudCacheKey, {
+          data: payload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, cloudCacheKey, payload, "learn_note");
+        return payload;
       });
-      await upsertSharedCloudCache(req, cloudCacheKey, payload, "learn_note");
-      res.json(payload);
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/ebooks/notes:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
@@ -4259,116 +4319,119 @@ async function startServer() {
         `If returning plain text, format strictly as Q1..Q${targetCount} with Category:, A), B), C), D), Answer: A, Explanation: ...`,
       ].join("\n");
 
-      const { data: rawQuestions } = await generateReliableAI<unknown[]>({
-        dedupeKey: `pyq::${cloudCacheKey}`,
-        systemInstruction:
-          "You are an authoritative Indian Government Exams PYQ Archive Editor (UPSC CSE, APPSC Group 1 & 2, TGPSC, SSC CGL/CHSL, RRB NTPC, IBPS/SBI PO). Preserve exact official question framing, multi-statement logic, official answer keys, and crisp elimination explanations.",
-        prompt,
-        markdownPrompt,
-        timeoutMs: 34000,
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            questions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  category: { type: Type.STRING },
-                  question: { type: Type.STRING },
-                  options: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
+      await sendKeepAliveJson(req, res, async () => {
+        const { data: rawQuestions } = await generateReliableAI<unknown[]>({
+          dedupeKey: `pyq::${cloudCacheKey}`,
+          systemInstruction:
+            "You are an authoritative Indian Government Exams PYQ Archive Editor (UPSC CSE, APPSC Group 1 & 2, TGPSC, SSC CGL/CHSL, RRB NTPC, IBPS/SBI PO). Preserve exact official question framing, multi-statement logic, official answer keys, and crisp elimination explanations.",
+          prompt,
+          markdownPrompt,
+          timeoutMs: 34000,
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    category: { type: Type.STRING },
+                    question: { type: Type.STRING },
+                    options: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                    correctIndex: { type: Type.INTEGER },
+                    explanation: { type: Type.STRING },
                   },
-                  correctIndex: { type: Type.INTEGER },
-                  explanation: { type: Type.STRING },
+                  required: ["category", "question", "options", "correctIndex", "explanation"],
                 },
-                required: ["category", "question", "options", "correctIndex", "explanation"],
               },
             },
+            required: ["questions"],
           },
-          required: ["questions"],
-        },
-        parseJson: (rawText) => {
-          const obj = extractJsonObjectSafe(rawText);
-          if (obj && Array.isArray(obj.questions) && obj.questions.length > 0) {
-            return obj.questions;
-          }
-          const arr = extractJsonArraySafe(rawText);
-          return arr && arr.length > 0 ? arr : null;
-        },
-        parseMarkdown: (rawMd) => parseMcqMarkdownFallback(rawMd, cleanSubject),
+          parseJson: (rawText) => {
+            const obj = extractJsonObjectSafe(rawText);
+            if (obj && Array.isArray(obj.questions) && obj.questions.length > 0) {
+              return obj.questions;
+            }
+            const arr = extractJsonArraySafe(rawText);
+            return arr && arr.length > 0 ? arr : null;
+          },
+          parseMarkdown: (rawMd) => parseMcqMarkdownFallback(rawMd, cleanSubject),
+        });
+
+        const questions = rawQuestions
+          .slice(0, targetCount)
+          .map((item, idx) => {
+            if (!item || typeof item !== "object") return null;
+            const qObj = item as Record<string, unknown>;
+            const opts = Array.isArray(qObj.options)
+              ? qObj.options
+                  .slice(0, 4)
+                  .map((o) => String(o).replace(/^[A-D1-4][.)]\s+/i, "").trim())
+              : [];
+            if (opts.length !== 4 || opts.some((o) => o.length === 0)) return null;
+            const cIdx = Number(qObj.correctIndex);
+            const safeIndex =
+              Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
+            return {
+              id: `pyq-${slug}-${idx}-${Date.now()}`,
+              category: String(
+                qObj.category || `${cleanSubject} · ${examInfo.label} ${cleanYearRange} PYQ`
+              ).trim(),
+              question: String(qObj.question || "").trim(),
+              options: opts as [string, string, string, string],
+              correctIndex: safeIndex,
+              explanation: String(
+                qObj.explanation ||
+                  `Official Key: Option (${String.fromCharCode(65 + safeIndex)}). Verified against ${examInfo.label} ${cleanYearRange} PYQ pattern.`
+              ).trim(),
+            };
+          })
+          .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
+
+        if (questions.length === 0) {
+          throw new Error("Unable to build PYQ paper set.");
+        }
+
+        const markingByExam: Record<ExamKey, { pos: number; neg: number }> = {
+          UPSC: { pos: 2, neg: 0.66 },
+          APPSC_G1: { pos: 1, neg: 0.33 },
+          APPSC_G2: { pos: 1, neg: 0.33 },
+          TGPSC: { pos: 1, neg: 0.33 },
+          SSC_CGL: { pos: 2, neg: 0.5 },
+          IBPS_PO: { pos: 1, neg: 0.25 },
+          RRB_NTPC: { pos: 1, neg: 0.33 },
+        };
+        const marking = markingByExam[validExam] || { pos: 2, neg: 0.66 };
+
+        const payload = {
+          pack: {
+            id: "full_mock",
+            title: cleanPaperTitle,
+            subtitle: `${examInfo.label} · ${cleanStage} (${cleanYearRange}) · Set ${safeSetIndex}`,
+            durationSeconds: Math.max(10 * 60, questions.length * 72),
+            positiveMarks: marking.pos,
+            negativeMarks: marking.neg,
+            questions,
+            sources: [],
+          },
+        };
+
+        testSeriesCache.set(cloudCacheKey, {
+          data: payload,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        await upsertSharedCloudCache(req, cloudCacheKey, payload, "test_series");
+        return payload;
       });
-
-      const questions = rawQuestions
-        .slice(0, targetCount)
-        .map((item, idx) => {
-          if (!item || typeof item !== "object") return null;
-          const qObj = item as Record<string, unknown>;
-          const opts = Array.isArray(qObj.options)
-            ? qObj.options
-                .slice(0, 4)
-                .map((o) => String(o).replace(/^[A-D1-4][.)]\s+/i, "").trim())
-            : [];
-          if (opts.length !== 4 || opts.some((o) => o.length === 0)) return null;
-          const cIdx = Number(qObj.correctIndex);
-          const safeIndex =
-            Number.isInteger(cIdx) && cIdx >= 0 && cIdx <= 3 ? cIdx : 0;
-          return {
-            id: `pyq-${slug}-${idx}-${Date.now()}`,
-            category: String(
-              qObj.category || `${cleanSubject} · ${examInfo.label} ${cleanYearRange} PYQ`
-            ).trim(),
-            question: String(qObj.question || "").trim(),
-            options: opts as [string, string, string, string],
-            correctIndex: safeIndex,
-            explanation: String(
-              qObj.explanation ||
-                `Official Key: Option (${String.fromCharCode(65 + safeIndex)}). Verified against ${examInfo.label} ${cleanYearRange} PYQ pattern.`
-            ).trim(),
-          };
-        })
-        .filter((q): q is NonNullable<typeof q> => q !== null && q.question.length > 0);
-
-      if (questions.length === 0) {
-        res.status(502).json({ error: "Unable to build PYQ paper set." });
-        return;
-      }
-
-      const markingByExam: Record<ExamKey, { pos: number; neg: number }> = {
-        UPSC: { pos: 2, neg: 0.66 },
-        APPSC_G1: { pos: 1, neg: 0.33 },
-        APPSC_G2: { pos: 1, neg: 0.33 },
-        TGPSC: { pos: 1, neg: 0.33 },
-        SSC_CGL: { pos: 2, neg: 0.5 },
-        IBPS_PO: { pos: 1, neg: 0.25 },
-        RRB_NTPC: { pos: 1, neg: 0.33 },
-      };
-      const marking = markingByExam[validExam] || { pos: 2, neg: 0.66 };
-
-      const payload = {
-        pack: {
-          id: "full_mock",
-          title: cleanPaperTitle,
-          subtitle: `${examInfo.label} · ${cleanStage} (${cleanYearRange}) · Set ${safeSetIndex}`,
-          durationSeconds: Math.max(10 * 60, questions.length * 72),
-          positiveMarks: marking.pos,
-          negativeMarks: marking.neg,
-          questions,
-          sources: [],
-        },
-      };
-
-      testSeriesCache.set(cloudCacheKey, {
-        data: payload,
-        expiresAt: Date.now() + CACHE_TTL_MS,
-      });
-      await upsertSharedCloudCache(req, cloudCacheKey, payload, "test_series");
-      res.json(payload);
     } catch (err: unknown) {
       const { status, message } = getErrorStatusAndMessage(err);
       console.error("Error in /api/pyq/practice:", err);
-      res.status(status).json({ error: message });
+      if (!res.headersSent) {
+        res.status(status).json({ error: message });
+      }
     }
   });
 
