@@ -1,9 +1,17 @@
 import { ExamId, NoteLanguage } from '../types';
 
-const GEMINI_REST_ENDPOINT =
-  'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_GEMINI_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview',
+  'gemini-2.5-pro',
+] as const;
+const EXPONENTIAL_RETRY_DELAYS_MS = [1500, 3000, 5000] as const;
 
-const TRANSIENT_RETRY_DELAY_MS = 1500;
+function getGeminiRestEndpoint(model: string): string {
+  return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+}
+
 const inFlightMap = new Map<string, Promise<unknown>>();
 
 export function getBrowserGeminiApiKey(): string {
@@ -102,15 +110,18 @@ function extractRestText(data: GeminiRestResponse): string {
     .trim();
 }
 
-async function callGeminiRestOnce(params: {
-  prompt: string;
-  systemInstruction?: string;
-  useJsonMode?: boolean;
-  useGoogleSearch?: boolean;
-  maxOutputTokens?: number;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}): Promise<{ text: string; raw: GeminiRestResponse }> {
+async function callGeminiRestOnce(
+  params: {
+    prompt: string;
+    systemInstruction?: string;
+    useJsonMode?: boolean;
+    useGoogleSearch?: boolean;
+    maxOutputTokens?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+  modelName: string = PRIMARY_GEMINI_MODEL
+): Promise<{ text: string; raw: GeminiRestResponse }> {
   const apiKey =
     import.meta.env.VITE_GEMINI_API_KEY ||
     import.meta.env.GEMINI_API_KEY ||
@@ -167,7 +178,7 @@ async function callGeminiRestOnce(params: {
   }, timeoutMs);
 
   try {
-    const res = await fetch(GEMINI_REST_ENDPOINT, {
+    const res = await fetch(getGeminiRestEndpoint(modelName), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -207,20 +218,36 @@ async function callGeminiRestOnce(params: {
   }
 }
 
-function isTransientHttpOrNetworkError(err: unknown): boolean {
+function isRetryableServiceError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
   const msg = toErrorMessage(err).toLowerCase();
   if (msg.includes('timed out after')) return false;
   return (
-    status === 429 ||
     status === 502 ||
     status === 503 ||
     status === 504 ||
+    msg.includes('503') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
     msg.includes('network') ||
     msg.includes('failed to fetch') ||
-    msg.includes('load failed') ||
-    msg.includes('unavailable') ||
-    msg.includes('overloaded')
+    msg.includes('load failed')
+  );
+}
+
+function shouldFailoverModel(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  const msg = toErrorMessage(err).toLowerCase();
+  return (
+    status === 404 ||
+    status === 429 ||
+    isRetryableServiceError(err) ||
+    msg.includes('not_found') ||
+    msg.includes('no longer available') ||
+    msg.includes('quota') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('timed out after')
   );
 }
 
@@ -233,20 +260,50 @@ async function callGeminiRestWithRetry(params: {
   timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<{ text: string; raw: GeminiRestResponse }> {
-  try {
-    return await callGeminiRestOnce(params);
-  } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') throw err;
-    if (isTransientHttpOrNetworkError(err) && !params.signal?.aborted) {
-      console.warn(
-        '[clientGeminiApi] Transient error, retrying after 1500ms:',
-        toErrorMessage(err)
-      );
-      await sleepAbortable(TRANSIENT_RETRY_DELAY_MS, params.signal);
-      return await callGeminiRestOnce(params);
+  let lastError: unknown = null;
+
+  for (let mIdx = 0; mIdx < FALLBACK_GEMINI_MODELS.length; mIdx += 1) {
+    const modelName = FALLBACK_GEMINI_MODELS[mIdx];
+    const maxAttempts = modelName === PRIMARY_GEMINI_MODEL ? 3 : 2;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        return await callGeminiRestOnce(params, modelName);
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        lastError = err;
+
+        if (isRetryableServiceError(err) && !params.signal?.aborted) {
+          const delayMs =
+            EXPONENTIAL_RETRY_DELAYS_MS[
+              Math.min(attempt - 1, EXPONENTIAL_RETRY_DELAYS_MS.length - 1)
+            ];
+          console.warn(
+            `[clientGeminiApi] ${modelName} attempt ${attempt}/${maxAttempts} failed (${toErrorMessage(err)}), retrying after ${delayMs}ms...`
+          );
+          await sleepAbortable(delayMs, params.signal);
+          if (attempt < maxAttempts) {
+            continue;
+          }
+          // Exhausted attempts on current model; break to try fallback model
+          break;
+        }
+
+        if (shouldFailoverModel(err)) {
+          console.warn(
+            `[clientGeminiApi] ${modelName} failed (${toErrorMessage(err)}), failing over to next fallback model...`
+          );
+          break;
+        }
+
+        throw err;
+      }
     }
-    throw err;
   }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(toErrorMessage(lastError ?? 'All Gemini models failed.'));
 }
 
 function extractJsonObjectSafe(rawText: string): Record<string, unknown> | null {
@@ -370,7 +427,7 @@ async function generateReliableClient<T>(
           prompt: options.prompt,
           systemInstruction: options.systemInstruction,
           useJsonMode: true,
-          timeoutMs: options.timeoutMs ?? 38000,
+          timeoutMs: options.timeoutMs ?? 45000,
           maxOutputTokens: options.maxOutputTokens ?? 8192,
           signal: options.signal,
         });
@@ -390,7 +447,7 @@ async function generateReliableClient<T>(
         prompt: mdPrompt,
         systemInstruction: options.systemInstruction,
         useJsonMode: false,
-        timeoutMs: options.timeoutMs ?? 42000,
+        timeoutMs: options.timeoutMs ?? 45000,
         maxOutputTokens: options.maxOutputTokens ?? 8192,
         signal: options.signal,
       });
