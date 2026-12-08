@@ -1,12 +1,11 @@
 import { ExamId, NoteLanguage } from '../types';
 
-const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const PRIMARY_GEMINI_MODEL = 'gemini-3.8-flash';
 const FALLBACK_GEMINI_MODELS = [
+  'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
-  'gemini-3-flash-preview',
-  'gemini-2.5-pro',
 ] as const;
-const EXPONENTIAL_RETRY_DELAYS_MS = [1500, 3000, 5000] as const;
+const FALLBACK_RETRY_DELAY_MS = 2000;
 
 function getGeminiRestEndpoint(model: string): string {
   return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -223,13 +222,17 @@ function isRetryableServiceError(err: unknown): boolean {
   const msg = toErrorMessage(err).toLowerCase();
   if (msg.includes('timed out after')) return false;
   return (
+    status === 429 ||
     status === 502 ||
     status === 503 ||
     status === 504 ||
+    msg.includes('429') ||
     msg.includes('503') ||
     msg.includes('unavailable') ||
     msg.includes('high demand') ||
     msg.includes('overloaded') ||
+    msg.includes('quota') ||
+    msg.includes('resource_exhausted') ||
     msg.includes('network') ||
     msg.includes('failed to fetch') ||
     msg.includes('load failed')
@@ -241,12 +244,9 @@ function shouldFailoverModel(err: unknown): boolean {
   const msg = toErrorMessage(err).toLowerCase();
   return (
     status === 404 ||
-    status === 429 ||
     isRetryableServiceError(err) ||
     msg.includes('not_found') ||
     msg.includes('no longer available') ||
-    msg.includes('quota') ||
-    msg.includes('resource_exhausted') ||
     msg.includes('timed out after')
   );
 }
@@ -264,7 +264,7 @@ async function callGeminiRestWithRetry(params: {
 
   for (let mIdx = 0; mIdx < FALLBACK_GEMINI_MODELS.length; mIdx += 1) {
     const modelName = FALLBACK_GEMINI_MODELS[mIdx];
-    const maxAttempts = modelName === PRIMARY_GEMINI_MODEL ? 3 : 2;
+    const maxAttempts = modelName === PRIMARY_GEMINI_MODEL ? 1 : 2;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
@@ -273,25 +273,22 @@ async function callGeminiRestWithRetry(params: {
         if (err instanceof Error && err.name === 'AbortError') throw err;
         lastError = err;
 
-        if (isRetryableServiceError(err) && !params.signal?.aborted) {
-          const delayMs =
-            EXPONENTIAL_RETRY_DELAYS_MS[
-              Math.min(attempt - 1, EXPONENTIAL_RETRY_DELAYS_MS.length - 1)
-            ];
+        if (
+          modelName !== PRIMARY_GEMINI_MODEL &&
+          attempt < maxAttempts &&
+          isRetryableServiceError(err) &&
+          !params.signal?.aborted
+        ) {
           console.warn(
-            `[clientGeminiApi] ${modelName} attempt ${attempt}/${maxAttempts} failed (${toErrorMessage(err)}), retrying after ${delayMs}ms...`
+            `[clientGeminiApi] ${modelName} attempt ${attempt}/${maxAttempts} failed (${toErrorMessage(err)}), retrying after ${FALLBACK_RETRY_DELAY_MS}ms...`
           );
-          await sleepAbortable(delayMs, params.signal);
-          if (attempt < maxAttempts) {
-            continue;
-          }
-          // Exhausted attempts on current model; break to try fallback model
-          break;
+          await sleepAbortable(FALLBACK_RETRY_DELAY_MS, params.signal);
+          continue;
         }
 
-        if (shouldFailoverModel(err)) {
+        if (shouldFailoverModel(err) && mIdx < FALLBACK_GEMINI_MODELS.length - 1) {
           console.warn(
-            `[clientGeminiApi] ${modelName} failed (${toErrorMessage(err)}), failing over to next fallback model...`
+            `[clientGeminiApi] ${modelName} failed (${toErrorMessage(err)}), failing over to ${FALLBACK_GEMINI_MODELS[mIdx + 1]}...`
           );
           break;
         }
