@@ -540,6 +540,66 @@ async function startServer() {
     res.json({ supabaseUrl: url, supabaseAnonKey: anonKey });
   });
 
+  // Edge/Server TTS MP3 proxy for zero-fail mobile & Safari audio playback
+  app.get("/api/tts", async (req: Request, res: Response) => {
+    const rawLang = String(req.query.lang || "en").trim().toLowerCase();
+    const lang = rawLang === "te_en" ? "te" : rawLang;
+    if (lang !== "te" && lang !== "hi" && lang !== "en") {
+      res.status(400).send("Unsupported TTS language. Use te, hi, or en.");
+      return;
+    }
+
+    const text = String(req.query.text || "").trim().slice(0, 200);
+    if (!text) {
+      res.status(400).send("Missing text query parameter.");
+      return;
+    }
+
+    const upstreamUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${lang}&q=${encodeURIComponent(
+      text
+    )}`;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15_000);
+
+    try {
+      const upstreamRes = await fetch(upstreamUrl, {
+        method: "GET",
+        signal: controller.signal,
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          Accept: "audio/mpeg, audio/*;q=0.9, */*;q=0.8",
+          Referer: "https://translate.google.com/",
+        },
+      });
+
+      if (!upstreamRes.ok) {
+        res.status(502).setHeader("Cache-Control", "no-store").send("Upstream TTS failed.");
+        return;
+      }
+
+      const audioBuffer = Buffer.from(await upstreamRes.arrayBuffer());
+      if (audioBuffer.byteLength < 128 || audioBuffer[0] === 0x3c || audioBuffer[0] === 0x7b) {
+        res.status(502).setHeader("Cache-Control", "no-store").send("Invalid audio payload.");
+        return;
+      }
+
+      res.status(200);
+      res.setHeader("Content-Type", "audio/mpeg");
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.send(audioBuffer);
+    } catch (err: unknown) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      res
+        .status(isAbort ? 504 : 502)
+        .setHeader("Cache-Control", "no-store")
+        .send(isAbort ? "TTS upstream timed out." : "TTS proxy request failed.");
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  });
+
   // 0. Razorpay Standard Checkout (Unified ₹99/month & ₹999/year Plans -> Supabase user_subscriptions)
   const SUBSCRIPTION_PLANS = {
     monthly: {

@@ -310,6 +310,38 @@ function normalizeAnonKey(raw: string): string {
     .replace(/["'\]\s]+$/, '');
 }
 
+const SUPABASE_NETWORK_TIMEOUT_MS = 15000;
+
+async function fetchWithStrictTimeout(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(
+    () => controller.abort(),
+    SUPABASE_NETWORK_TIMEOUT_MS
+  );
+  const parentSignal = init?.signal;
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      window.clearTimeout(timeoutId);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    window.clearTimeout(timeoutId);
+    parentSignal?.removeEventListener('abort', onParentAbort);
+  }
+}
+
 let cachedClient: SupabaseClient | null = null;
 let clientPromise: Promise<SupabaseClient | null> | null = null;
 
@@ -332,6 +364,9 @@ export async function getSupabaseClient(): Promise<SupabaseClient | null> {
 
     try {
       cachedClient = createClient(url, anonKey, {
+        global: {
+          fetch: fetchWithStrictTimeout,
+        },
         auth: {
           autoRefreshToken: true,
           persistSession: true,

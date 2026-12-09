@@ -1,6 +1,7 @@
 import { ExamId, NoteLanguage } from '../types';
 
 const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const STRICT_NETWORK_TIMEOUT_MS = 15000;
 
 function getGeminiRestEndpoint(model: string): string {
   return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
@@ -123,7 +124,10 @@ async function callGeminiRestSingle(
   }
 
   const controller = new AbortController();
-  const timeoutMs = params.timeoutMs ?? 45000;
+  const timeoutMs = Math.min(
+    params.timeoutMs ?? STRICT_NETWORK_TIMEOUT_MS,
+    STRICT_NETWORK_TIMEOUT_MS
+  );
   let timedOut = false;
 
   const onParentAbort = () => controller.abort();
@@ -298,7 +302,10 @@ async function generateReliableClient<T>(
       prompt: options.prompt,
       systemInstruction: options.systemInstruction,
       useJsonMode: expectJson,
-      timeoutMs: options.timeoutMs ?? 45000,
+      timeoutMs: Math.min(
+        options.timeoutMs ?? STRICT_NETWORK_TIMEOUT_MS,
+        STRICT_NETWORK_TIMEOUT_MS
+      ),
       maxOutputTokens: options.maxOutputTokens ?? 8192,
       signal: options.signal,
     });
@@ -1767,7 +1774,7 @@ async function handleStudyPlan(body: Record<string, unknown>, signal?: AbortSign
       'You are an expert Indian Civil Services, APPSC, TGPSC, SSC, RRB, and IBPS mentor. Enforce strict official notification syllabus boundaries and weightage-based day allocation.',
     prompt,
     markdownPrompt,
-    timeoutMs: 42000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     signal,
     parseJson: (rawText) => {
       const obj = extractJsonObjectSafe(rawText);
@@ -1917,7 +1924,7 @@ async function handleTestSeriesBatch(body: Record<string, unknown>, signal?: Abo
       'You are a senior Indian competitive examination paper setter (UPSC/APPSC/TGPSC/SSC/IBPS/RRB). Produce exact-count, rigorous, trap-tested 4-option MCQs with zero easy one-liners.',
     prompt,
     markdownPrompt,
-    timeoutMs: 45000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     signal,
     parseJson: (rawText) => {
       const arr = extractJsonArraySafe(rawText);
@@ -2027,7 +2034,7 @@ async function handleTestSeriesGenerate(
       'You are an Indian competitive exams question setter. Create authentic, hard, unambiguous 4-option MCQs strictly within the requested exam syllabus.',
     prompt,
     markdownPrompt,
-    timeoutMs: 38000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     signal,
     parseJson: (rawText) => {
       const arr = extractJsonArraySafe(rawText);
@@ -2222,7 +2229,7 @@ async function handleCurrentAffairsFetch(
     systemInstruction:
       'You are an authoritative Indian UPSC/APPSC/TGPSC current affairs editor. Format real public news headlines into crisp, high-yield exam notes in a single JSON array.',
     prompt,
-    timeoutMs: 45000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     maxOutputTokens: 8192,
     signal,
     parseJson: (rawText) => {
@@ -2336,7 +2343,7 @@ async function handleCurrentAffairsMonthly(
     dedupeKey: `ca_monthly::${monthISO}::${examId}::${subject}`,
     systemInstruction: `You are an expert Indian UPSC/APPSC/TGPSC monthly current affairs magazine editor. Output a single valid JSON array of 8 exam-relevant developments for ${fullMonthLabel}.`,
     prompt,
-    timeoutMs: 45000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     maxOutputTokens: 8192,
     signal,
     parseJson: (rawText) => {
@@ -2430,7 +2437,7 @@ async function handleCurrentAffairsQuiz(
       'You are an expert competitive exam MCQ writer. Write 5 sharp questions directly linked to the provided current affairs items.',
     prompt,
     markdownPrompt,
-    timeoutMs: 26000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     signal,
     parseJson: (rawText) => {
       const arr = extractJsonArraySafe(rawText);
@@ -2621,7 +2628,7 @@ async function handleLearnNotes(body: Record<string, unknown>, signal?: AbortSig
     systemInstruction,
     prompt: jsonPrompt,
     markdownPrompt,
-    timeoutMs: 60000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     signal,
     parseJson: (rawText) => {
       const parsed = extractJsonObjectSafe(rawText);
@@ -2727,7 +2734,7 @@ async function handleTranslateSection(
     systemInstruction: systemInst,
     prompt,
     markdownPrompt: prompt,
-    timeoutMs: 32000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     signal,
     parseJson: parseTranslated,
     parseMarkdown: parseTranslated,
@@ -2775,7 +2782,7 @@ async function handleVideoNotes(body: Record<string, unknown>, signal?: AbortSig
       'You are an expert Indian exam educator generating concise, high-yield lecture notes.',
     prompt,
     markdownPrompt: prompt,
-    timeoutMs: 26000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     signal,
     parseJson: (rawText) => {
       const obj = extractJsonObjectSafe(rawText);
@@ -2851,7 +2858,7 @@ async function handleEbookNotes(body: Record<string, unknown>, signal?: AbortSig
       'You are an expert Indian competitive-exam educator generating concise chapter-wise NCERT and reference book notes.',
     prompt,
     markdownPrompt: prompt,
-    timeoutMs: 28000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     signal,
     parseJson: (rawText) => {
       const obj = extractJsonObjectSafe(rawText);
@@ -2957,7 +2964,7 @@ async function handlePyqPractice(body: Record<string, unknown>, signal?: AbortSi
       'You are an authoritative Indian Government Exams PYQ Archive Editor. Preserve exact official question framing, multi-statement logic, official answer keys, and crisp elimination explanations.',
     prompt,
     markdownPrompt,
-    timeoutMs: 36000,
+    timeoutMs: STRICT_NETWORK_TIMEOUT_MS,
     signal,
     parseJson: (rawText) => {
       const obj = extractJsonObjectSafe(rawText);
