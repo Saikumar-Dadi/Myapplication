@@ -1,7 +1,7 @@
 name: Sankalp Prep 2-Round Sanity
 
 on:
-  workflow_dispatch: # Mobile nundi direct ga Run button nokkadaniki
+  workflow_dispatch:
   push:
     branches: [ main ]
 
@@ -42,14 +42,12 @@ jobs:
                   }
                 });
 
-                // 1. Home & Guest Login
                 await page.goto(URL, { waitUntil: 'networkidle' });
                 await expect(page.getByText('Sankalp Prep')).toBeVisible();
 
                 const guestBtn = page.getByRole('button', { name: /Continue as Guest/i });
                 if (await guestBtn.isVisible()) await guestBtn.click();
 
-                // 2. Study Plan Tab
                 const studyPlanTab = page.getByText('Study Plan', { exact: false }).first();
                 if (await studyPlanTab.isVisible()) {
                   await studyPlanTab.click();
@@ -57,22 +55,33 @@ jobs:
                   await expect(page.getByText(/HTTP 405|Load failed/i)).toHaveCount(0);
                 }
 
-                // 3. Daily News Tab
                 await page.getByText('Daily News', { exact: false }).first().click();
                 await page.waitForTimeout(4000);
                 await expect(page.getByText(/HTTP 405|Load failed/i)).toHaveCount(0);
 
-                // 4. Learn Tab & Mock Engine Check
                 await page.getByText('Learn', { exact: false }).first().click();
                 await page.waitForTimeout(3000);
                 await expect(page.getByText(/HTTP 405|timed out/i)).toHaveCount(0);
 
-                // Try clicking a Mock / Generate button if visible
                 const mockBtn = page.getByRole('button', { name: /Start|Generate|Resume/i }).first();
                 if (await mockBtn.isVisible()) {
                   await mockBtn.click();
                   await page.waitForTimeout(4000);
-                  await expect(page.getByText(/HTTP 405|Load failed|timed out/i)).to
+                  await expect(page.getByText(/HTTP 405|Load failed|timed out/i)).toHaveCount(0);
+                }
+
+                const progressTab = page.getByText('Progress', { exact: false }).first();
+                if (await progressTab.isVisible()) {
+                  await progressTab.click();
+                  await page.waitForTimeout(2000);
+                  await expect(page.getByText(/HTTP 405|Load failed/i)).toHaveCount(0);
+                }
+
+                expect(apiErrors, `API Errors: ${apiErrors.join(', ')}`).toHaveLength(0);
+              });
+            });
+          }
+          EOF
 
       - name: Run 2 Rounds of Sanity
         run: npx playwright test sanity.spec.mjs
