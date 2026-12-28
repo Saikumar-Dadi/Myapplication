@@ -23,12 +23,12 @@ jobs:
       - name: Create Sanity Script
         run: |
           cat << 'EOF' > sanity.spec.mjs
-          import { test, expect, devices } from '@playwright/test';
+          import { test, expect } from '@playwright/test';
 
           const URL = 'https://sankalp-prep.pages.dev';
 
           for (const mode of [
-            { name: 'Round-1-Mobile', config: { ...devices['iPhone 13'] } },
+            { name: 'Round-1-Mobile', config: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
             { name: 'Round-2-Desktop', config: { viewport: { width: 1280, height: 720 } } },
           ]) {
             test.describe(mode.name, () => {
