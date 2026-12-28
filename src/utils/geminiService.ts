@@ -5,7 +5,107 @@ import {
   writeSharedCacheToSupabase,
 } from '../lib/supabase';
 import { getCached, setCached } from './cache';
-import { dispatchClientGeminiRequest } from './clientGeminiApi';
+
+const DEFAULT_API_TIMEOUT_MS = 55_000;
+const EXTENDED_API_TIMEOUT_MS = 75_000;
+
+function resolveServerTimeoutMs(endpoint: string): number {
+  const clean = endpoint.replace(/^\/?(api\/)?/, '');
+  if (
+    clean.startsWith('test-series/') ||
+    clean.startsWith('pyq/') ||
+    clean.startsWith('learn/')
+  ) {
+    return EXTENDED_API_TIMEOUT_MS;
+  }
+  return DEFAULT_API_TIMEOUT_MS;
+}
+
+export async function postServerApi<T = unknown>(
+  endpoint: string,
+  body: Record<string, unknown>,
+  opts?: {
+    accessToken?: string | null;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }
+): Promise<T> {
+  const cleanEndpoint = endpoint.replace(/^\/?(api\/)?/, '');
+  const timeoutMs = opts?.timeoutMs ?? resolveServerTimeoutMs(cleanEndpoint);
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+
+  if (opts?.signal) {
+    if (opts.signal.aborted) {
+      clearTimeout(timer);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (opts?.accessToken) {
+      headers.Authorization = `Bearer ${opts.accessToken}`;
+    }
+
+    const res = await fetch(`/api/${cleanEndpoint}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    const rawText = await res.text();
+    const trimmed = rawText.trim();
+    let parsed: unknown = null;
+
+    if (trimmed) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}: ${trimmed.slice(0, 180)}`);
+        }
+        throw new Error(`Invalid JSON response from /api/${cleanEndpoint}.`);
+      }
+    }
+
+    if (!res.ok) {
+      const serverErr =
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof (parsed as { error?: unknown }).error === 'string'
+          ? String((parsed as { error: string }).error)
+          : `HTTP ${res.status} (${res.statusText || 'Request failed'})`;
+      throw new Error(serverErr);
+    }
+
+    return parsed as T;
+  } catch (err: unknown) {
+    if (timedOut) {
+      throw new Error(`Request timed out after ${timeoutMs}ms`);
+    }
+    if (opts?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    opts?.signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
 
 function getErrorMessage(err: unknown): string {
   if (err instanceof Error) return err.message || err.name;
@@ -98,6 +198,7 @@ export async function generateReliableAI<T>(
     endpoint,
     body,
     forceRefresh = false,
+    accessToken,
     signal,
     validatePayload,
     fallbackValue,
@@ -172,10 +273,10 @@ export async function generateReliableAI<T>(
     let capturedErrorMessage = '';
 
     try {
-      const outcome = await dispatchClientGeminiRequest(
+      const outcome = await postServerApi<unknown>(
         endpoint,
         { ...body, forceRefresh },
-        signal
+        { accessToken, signal }
       );
 
       if (outcome) {

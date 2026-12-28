@@ -1274,7 +1274,7 @@ async function startServer() {
     return [
       langInstruction,
       formatRules,
-      `EXPLANATION & TRAP ANALYSIS RULE: Every question's "explanation" MUST clearly justify the correct option (citing exact Article/Act/formula/logic) AND explicitly explain why the distracting wrong options are examiner traps.`,
+      `EXPLANATION & TRAP ANALYSIS RULE: Keep every question's "explanation" concise (2–3 crisp lines max): cite the key fact/Article/Act/formula and briefly note why the main distractor is a trap.`,
       `FORMATTING RULE: Use "\\n" newlines inside "question" before numbered statements (1., 2., 3.) or Assertion/Reason lines so statements render cleanly line-by-line.`,
     ].join("\n\n");
   };
@@ -1400,7 +1400,7 @@ async function startServer() {
         `STRICT SYLLABUS BOUNDARY: Stay 100% inside official ${examInfo.label} scope (${examInfo.syllabusFocus}). Strictly avoid: ${examInfo.forbiddenTopics}.`,
         hardnessBlock,
         `OUTPUT FORMAT: Return ONLY a valid JSON array of EXACTLY ${batchTotal} objects with this exact schema:`,
-        `{"category": "Exact section name from above", "question": "string (use \\n before numbered statements)", "options": ["optA", "optB", "optC", "optD"], "correctIndex": 0, "explanation": "Detailed solution + explicit trap analysis explaining why wrong options mislead aspirants"}`,
+        `{"category": "Exact section name from above", "question": "string (use \\n before numbered statements)", "options": ["optA", "optB", "optC", "optD"], "correctIndex": 0, "explanation": "Concise 2-3 crisp lines: key fact + why the main distractor is a trap"}`,
       ].join("\n\n");
 
       const markdownPrompt = [
@@ -1412,10 +1412,11 @@ async function startServer() {
         const { data: rawQuestions } = await generateReliableAI<unknown[]>({
           dedupeKey: `batch::${batchCacheKey}`,
           systemInstruction:
-            "You are a senior Indian competitive examination paper setter (UPSC/APPSC/TGPSC/SSC/IBPS/RRB). Produce exact-count, rigorous, trap-tested 4-option MCQs with zero easy one-liners.",
+            "You are a senior Indian competitive examination paper setter (UPSC/APPSC/TGPSC/SSC/IBPS/RRB). Produce exact-count, rigorous, trap-tested 4-option MCQs with concise 2-3 line explanations and zero easy one-liners.",
           prompt,
           markdownPrompt,
-          timeoutMs: 44000,
+          timeoutMs: batchTotal <= 10 ? 26000 : 44000,
+          maxOutputTokens: batchTotal <= 10 ? 3500 : 8192,
           responseSchema: {
             type: Type.ARRAY,
             items: {

@@ -134,6 +134,14 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
   const [generatingMode, setGeneratingMode] = useState<string | null>(null);
   const [genProgress, setGenProgress] = useState<MockGenerationProgress | null>(null);
   const [genError, setGenError] = useState<string | null>(null);
+  const [bgLoadProgress, setBgLoadProgress] = useState<MockGenerationProgress | null>(null);
+  const [bgLoadError, setBgLoadError] = useState<string | null>(null);
+  const [bgResumeCtx, setBgResumeCtx] = useState<{
+    blueprintId: MockBlueprintId;
+    setSeed: string;
+    title?: string;
+    language: NoteLanguage;
+  } | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   // Active Exam Runner state
@@ -327,60 +335,176 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
     };
   }, [language, activePack?.id, viewResult?.id, selectedExam, accessToken]);
 
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
   const cancelGeneration = () => {
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     setGeneratingMode(null);
     setGenProgress(null);
+    setBgLoadProgress(null);
+    setBgLoadError(null);
     setLoadingCatalogId(null);
+  };
+
+  const appendPackToActive = (updatedPack: QuizPack, targetLang: NoteLanguage) => {
+    setActivePack((prev) => {
+      if (!prev) return prev;
+      if (updatedPack.questions.length <= prev.questions.length) return prev;
+      return {
+        ...prev,
+        subtitle: updatedPack.subtitle,
+        questions: updatedPack.questions,
+      };
+    });
+    const nextLen = updatedPack.questions.length;
+    setAnswers((prev) =>
+      prev.length >= nextLen ? prev : [...prev, ...Array(nextLen - prev.length).fill(null)]
+    );
+    setMarkedForReview((prev) =>
+      prev.length >= nextLen ? prev : [...prev, ...Array(nextLen - prev.length).fill(false)]
+    );
+    setVisitedQuestions((prev) =>
+      prev.length >= nextLen ? prev : [...prev, ...Array(nextLen - prev.length).fill(false)]
+    );
+    if (
+      !questionsByLangRef.current[targetLang] ||
+      (questionsByLangRef.current[targetLang]?.length ?? 0) < nextLen
+    ) {
+      questionsByLangRef.current[targetLang] = updatedPack.questions;
+    }
   };
 
   const handleLaunchFullOfficialMock = async (
     forceRefresh = false,
     overrideSetSeed?: string,
-    overrideTitle?: string
+    overrideTitle?: string,
+    resumeInPlace = false,
+    overrideBlueprintId?: MockBlueprintId,
+    overrideLanguage?: NoteLanguage
   ) => {
-    const bp = OFFICIAL_MOCK_BLUEPRINTS[activeBlueprint.id];
+    const bp = OFFICIAL_MOCK_BLUEPRINTS[overrideBlueprintId || activeBlueprint.id];
     const seed = overrideSetSeed || mockSetSeed;
+    const runLang = overrideLanguage || language;
+
+    abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
     setGenError(null);
-    setGeneratingMode(`full:${bp.id}`);
-    setGenProgress({
-      completedBatches: 0,
-      totalBatches: Math.ceil(bp.totalQuestions / 25),
-      questionsReady: 0,
-      totalTarget: bp.totalQuestions,
-      label: `Initializing ${bp.title} (${bp.totalQuestions} Questions)...`,
+    setBgLoadError(null);
+    setBgResumeCtx({
+      blueprintId: bp.id,
+      setSeed: seed,
+      title: overrideTitle,
+      language: runLang,
     });
 
+    const totalBatchesEst = Math.ceil(bp.totalQuestions / 10);
+
+    if (!resumeInPlace) {
+      setGeneratingMode(`full:${bp.id}`);
+      setGenProgress({
+        completedBatches: 0,
+        totalBatches: totalBatchesEst,
+        questionsReady: 0,
+        totalTarget: bp.totalQuestions,
+        label: `Preparing Questions 1–10 (instant start)...`,
+      });
+    } else {
+      setBgLoadProgress((prev) =>
+        prev
+          ? { ...prev, label: `Resuming ${prev.questionsReady}/${bp.totalQuestions} Qs...` }
+          : {
+              completedBatches: 0,
+              totalBatches: totalBatchesEst,
+              questionsReady: 0,
+              totalTarget: bp.totalQuestions,
+              label: `Resuming mock generation...`,
+            }
+      );
+    }
+
+    let launchedTestScreen = resumeInPlace;
+
     try {
-      const pack = await generateFullOfficialMock({
+      await generateFullOfficialMock({
         blueprint: bp,
-        language,
+        language: runLang,
         setSeed: seed,
+        overrideTitle,
         forceRefresh,
         accessToken,
         signal: controller.signal,
-        onProgress: (prog) => setGenProgress(prog),
+        onProgress: (prog) => {
+          if (!launchedTestScreen) {
+            setGenProgress(prog);
+          } else if (prog.completedBatches < prog.totalBatches) {
+            setBgLoadProgress(prog);
+          }
+        },
+        onFirstBatchReady: (partialPack, prog) => {
+          if (controller.signal.aborted) return;
+          if (!resumeInPlace) {
+            launchedTestScreen = true;
+            setGeneratingMode(null);
+            setGenProgress(null);
+            setLoadingCatalogId(null);
+            launchPack(partialPack, runLang);
+          } else {
+            appendPackToActive(partialPack, runLang);
+          }
+          if (prog.completedBatches < prog.totalBatches) {
+            setBgLoadProgress(prog);
+          } else {
+            setBgLoadProgress(null);
+            setBgLoadError(null);
+          }
+        },
+        onBatchUpdate: (updatedPack, prog) => {
+          if (controller.signal.aborted) return;
+          appendPackToActive(updatedPack, runLang);
+          if (prog.completedBatches < prog.totalBatches) {
+            setBgLoadProgress(prog);
+          } else {
+            setBgLoadProgress(null);
+            setBgLoadError(null);
+          }
+        },
+        onBackgroundError: (message, prog) => {
+          if (controller.signal.aborted) return;
+          setBgLoadProgress(prog);
+          setBgLoadError(message);
+        },
       });
-      setCacheTick((n) => n + 1);
-      launchPack(
-        overrideTitle ? { ...pack, title: overrideTitle } : pack,
-        language
-      );
+      if (!controller.signal.aborted) {
+        setCacheTick((n) => n + 1);
+      }
     } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') return;
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
       const msg =
         err instanceof Error
           ? err.message
           : 'Could not complete full-length paper generation. Please retry.';
-      setGenError(msg);
+      if (launchedTestScreen) {
+        setBgLoadError(msg);
+      } else {
+        setGenError(msg);
+      }
     } finally {
-      abortControllerRef.current = null;
-      setGeneratingMode(null);
-      setGenProgress(null);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (!resumeInPlace) {
+        setGeneratingMode(null);
+        setGenProgress(null);
+      }
     }
   };
 
@@ -655,6 +779,10 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
       sources: pack.sources,
     };
 
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setBgLoadProgress(null);
+    setBgLoadError(null);
     onSaveResult(result);
     setShowSubmitConfirm(false);
     setPaletteDrawerOpen(false);
@@ -1328,8 +1456,21 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
                 {totalAnswered}/{activePack.questions.length} Answered
               </span>
             </div>
-            <div className="text-sm sm:text-base font-bold text-slate-900 truncate">
-              {activePack.title}
+            <div className="text-sm sm:text-base font-bold text-slate-900 truncate flex flex-wrap items-center gap-2">
+              <span className="truncate">{activePack.title}</span>
+              {bgLoadProgress &&
+                bgLoadProgress.completedBatches < bgLoadProgress.totalBatches &&
+                !bgLoadError && (
+                  <span
+                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-[11px] font-semibold text-indigo-800 tabular-nums shrink-0"
+                    aria-live="polite"
+                  >
+                    <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                    <span>
+                      Loaded {activePack.questions.length}/{bgLoadProgress.totalTarget} Qs
+                    </span>
+                  </span>
+                )}
             </div>
           </div>
 
@@ -1404,6 +1545,36 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
             </button>
           </div>
         </div>
+
+        {bgLoadError && bgResumeCtx && (
+          <div
+            role="status"
+            className="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2.5"
+          >
+            <div className="flex items-center gap-2 text-xs font-semibold text-amber-950 min-w-0">
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                Load failed ({activePack.questions.length}/{bgLoadProgress?.totalTarget ?? activePack.questions.length} Qs ready). {bgLoadError}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                void handleLaunchFullOfficialMock(
+                  false,
+                  bgResumeCtx.setSeed,
+                  bgResumeCtx.title,
+                  true,
+                  bgResumeCtx.blueprintId,
+                  bgResumeCtx.language
+                )
+              }
+              className="min-h-[34px] px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Resume Generation
+            </button>
+          </div>
+        )}
 
         {/* Exam Hall Main Grid: Question Stage + Desktop Question Palette Panel */}
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-4 items-start">
@@ -1829,7 +2000,7 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
             />
           </div>
           <p className="text-xs text-indigo-900/80">
-            Generating authentic exam-difficulty questions in 25-question batches so zero truncation occurs.
+            Loading in fast 10-question batches with cloud caching — the test opens immediately once Questions 1–10 are ready.
           </p>
         </section>
       )}
@@ -1842,10 +2013,10 @@ export const TestSeriesTab: React.FC<TestSeriesTabProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => void handleLaunchFullOfficialMock(true)}
+            onClick={() => void handleLaunchFullOfficialMock(false)}
             className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-semibold"
           >
-            Retry Generation
+            Resume Generation
           </button>
         </section>
       )}

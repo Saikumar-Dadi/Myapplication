@@ -198,12 +198,12 @@ export function getDefaultBlueprintForExam(examId: ExamId): ExamMockBlueprint {
 }
 
 /**
- * Splits a full-length blueprint's sections into balanced batches of <= 25 questions
- * so every batch generates cleanly without token truncation and preserves exact section counts.
+ * Splits a full-length blueprint's sections into balanced batches of <= 10 questions
+ * so every batch generates quickly on mobile networks without stalling or truncation.
  */
 export function buildBlueprintBatches(
   blueprint: ExamMockBlueprint,
-  maxBatchSize = 25
+  maxBatchSize = 10
 ): MockSectionAllocation[][] {
   const total = blueprint.totalQuestions;
   const numBatches = Math.max(1, Math.ceil(total / maxBatchSize));

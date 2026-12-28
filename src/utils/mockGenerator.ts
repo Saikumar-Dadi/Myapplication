@@ -16,12 +16,17 @@ import {
   QuizQuestion,
 } from '../types';
 import { getCached, setCached } from './cache';
-import { dispatchClientGeminiRequest } from './clientGeminiApi';
 import {
   hasTargetLanguageScript,
+  postServerApi,
   PROD_CACHE_VERSION,
   translateSectionToLanguage,
 } from './geminiService';
+
+const MOCK_BATCH_SIZE = 10;
+const BATCH_TIMEOUT_MS = 30_000;
+const MAX_BATCH_RETRIES = 2;
+const BATCH_RETRY_DELAY_MS = 2_000;
 
 export interface MockGenerationProgress {
   completedBatches: number;
@@ -35,6 +40,24 @@ interface BatchResponse {
   batchIndex: number;
   questions: QuizQuestion[];
   error?: string;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 async function fetchMockBatch(params: {
@@ -66,18 +89,44 @@ async function fetchMockBatch(params: {
     forceRefresh: Boolean(params.forceRefresh),
   };
 
-  const parsed = (await dispatchClientGeminiRequest(
-    'test-series/generate-batch',
-    payloadBody,
-    params.signal
-  )) as BatchResponse | null;
+  let lastError: unknown = null;
 
-  if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
-    throw new Error(
-      parsed?.error || `Batch ${params.batchIndex + 1} returned empty questions`
-    );
+  for (let attempt = 0; attempt <= MAX_BATCH_RETRIES; attempt++) {
+    if (params.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    try {
+      const parsed = await postServerApi<BatchResponse | null>(
+        'test-series/generate-batch',
+        payloadBody,
+        {
+          accessToken: params.accessToken,
+          signal: params.signal,
+          timeoutMs: BATCH_TIMEOUT_MS,
+        }
+      );
+
+      if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+        throw new Error(
+          parsed?.error || `Batch ${params.batchIndex + 1} returned empty questions`
+        );
+      }
+      return parsed.questions;
+    } catch (err: unknown) {
+      if (params.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      lastError = err;
+      if (attempt < MAX_BATCH_RETRIES) {
+        await abortableSleep(BATCH_RETRY_DELAY_MS, params.signal);
+      }
+    }
   }
-  return parsed.questions;
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`Batch ${params.batchIndex + 1} failed after retries. Please resume.`);
 }
 
 export function getFullMockStorageKey(
@@ -85,90 +134,297 @@ export function getFullMockStorageKey(
   language: NoteLanguage,
   setSeed: string
 ): string {
+  return `sankalp_fullmock_v27_b10_${blueprintId}_${language}_${setSeed}`;
+}
+
+function getLegacyFullMockStorageKey(
+  blueprintId: string,
+  language: NoteLanguage,
+  setSeed: string
+): string {
   return `sankalp_fullmock_v26_${blueprintId}_${language}_${setSeed}`;
+}
+
+function stitchContiguousBatches(
+  resultsByBatch: QuizQuestion[][],
+  blueprintId: string,
+  setSeed: string
+): { questions: QuizQuestion[]; contiguousBatches: number } {
+  const stitched: QuizQuestion[] = [];
+  let contiguousBatches = 0;
+
+  for (let bIdx = 0; bIdx < resultsByBatch.length; bIdx++) {
+    const batchQs = resultsByBatch[bIdx];
+    if (!batchQs || batchQs.length === 0) break;
+    contiguousBatches += 1;
+    for (let qIdx = 0; qIdx < batchQs.length; qIdx++) {
+      const q = batchQs[qIdx];
+      stitched.push({
+        ...q,
+        id: `${blueprintId}-${setSeed}-b${bIdx}-q${qIdx}`,
+      });
+    }
+  }
+
+  return { questions: stitched, contiguousBatches };
+}
+
+function buildMockPack(
+  blueprint: ExamMockBlueprint,
+  setSeed: string,
+  questions: QuizQuestion[],
+  overrideTitle?: string
+): QuizPack {
+  return {
+    id: blueprint.packId,
+    title:
+      overrideTitle ||
+      (setSeed === 'set1'
+        ? blueprint.title
+        : `${blueprint.title} (${setSeed.toUpperCase()})`),
+    subtitle: `${questions.length} / ${blueprint.totalQuestions} Questions · ${blueprint.maxMarks} Marks (${blueprint.markingLabel}) · ${blueprint.durationMinutes} Mins`,
+    durationSeconds: blueprint.durationMinutes * 60,
+    positiveMarks: blueprint.positiveMarks,
+    negativeMarks: blueprint.negativeMarks,
+    maxMarks: blueprint.maxMarks,
+    blueprintId: blueprint.id,
+    questions,
+    sources: [],
+  };
 }
 
 export async function generateFullOfficialMock(params: {
   blueprint: ExamMockBlueprint;
   language: NoteLanguage;
   setSeed?: string;
+  overrideTitle?: string;
   forceRefresh?: boolean;
   accessToken?: string | null;
   signal?: AbortSignal;
   onProgress?: (progress: MockGenerationProgress) => void;
+  onFirstBatchReady?: (partialPack: QuizPack, progress: MockGenerationProgress) => void;
+  onBatchUpdate?: (updatedPack: QuizPack, progress: MockGenerationProgress) => void;
+  onBackgroundError?: (message: string, progress: MockGenerationProgress) => void;
 }): Promise<QuizPack> {
   const {
     blueprint,
     language,
     setSeed = 'set1',
+    overrideTitle,
     forceRefresh = false,
     accessToken,
     signal,
     onProgress,
+    onFirstBatchReady,
+    onBatchUpdate,
+    onBackgroundError,
   } = params;
 
   const localKey = getFullMockStorageKey(blueprint.id, language, setSeed);
-  const cloudKey = `fullmock_v26_${blueprint.id}_${language}_${setSeed}`;
+  const legacyLocalKey = getLegacyFullMockStorageKey(blueprint.id, language, setSeed);
+  const cloudKey = `fullmock_v27_b10_${blueprint.id}_${language}_${setSeed}`;
+  const legacyCloudKey = `fullmock_v26_${blueprint.id}_${language}_${setSeed}`;
   const minAcceptedCount = Math.max(25, Math.floor(blueprint.totalQuestions * 0.85));
 
+  // 1. Check completed full mock cache first (localStorage -> Supabase, including legacy v26)
   if (!forceRefresh) {
-    const localHit = getCached<{ pack: QuizPack }>(localKey);
-    if (
-      localHit?.data?.pack &&
-      Array.isArray(localHit.data.pack.questions) &&
-      localHit.data.pack.questions.length >= minAcceptedCount
-    ) {
-      return localHit.data.pack;
+    for (const key of [localKey, legacyLocalKey]) {
+      const localHit = getCached<{ pack: QuizPack }>(key);
+      if (
+        localHit?.data?.pack &&
+        Array.isArray(localHit.data.pack.questions) &&
+        localHit.data.pack.questions.length >= minAcceptedCount
+      ) {
+        const finalPack = overrideTitle
+          ? { ...localHit.data.pack, title: overrideTitle }
+          : localHit.data.pack;
+        const doneProg: MockGenerationProgress = {
+          completedBatches: Math.ceil(blueprint.totalQuestions / MOCK_BATCH_SIZE),
+          totalBatches: Math.ceil(blueprint.totalQuestions / MOCK_BATCH_SIZE),
+          questionsReady: finalPack.questions.length,
+          totalTarget: finalPack.questions.length,
+          label: `Loaded ${finalPack.questions.length}/${finalPack.questions.length} Qs`,
+        };
+        onFirstBatchReady?.(finalPack, doneProg);
+        return finalPack;
+      }
     }
 
     try {
       const client = await getSupabaseClient();
       if (client) {
-        const cloudHit = await readSharedCacheFromSupabase<{ pack?: QuizPack }>(
-          client,
-          cloudKey
-        );
-        if (
-          cloudHit?.pack &&
-          Array.isArray(cloudHit.pack.questions) &&
-          cloudHit.pack.questions.length >= minAcceptedCount
-        ) {
-          setCached(localKey, { pack: cloudHit.pack });
-          return cloudHit.pack;
+        for (const cKey of [cloudKey, legacyCloudKey]) {
+          const cloudHit = await readSharedCacheFromSupabase<{ pack?: QuizPack }>(
+            client,
+            cKey
+          );
+          if (
+            cloudHit?.pack &&
+            Array.isArray(cloudHit.pack.questions) &&
+            cloudHit.pack.questions.length >= minAcceptedCount
+          ) {
+            setCached(localKey, { pack: cloudHit.pack });
+            const finalPack = overrideTitle
+              ? { ...cloudHit.pack, title: overrideTitle }
+              : cloudHit.pack;
+            const doneProg: MockGenerationProgress = {
+              completedBatches: Math.ceil(blueprint.totalQuestions / MOCK_BATCH_SIZE),
+              totalBatches: Math.ceil(blueprint.totalQuestions / MOCK_BATCH_SIZE),
+              questionsReady: finalPack.questions.length,
+              totalTarget: finalPack.questions.length,
+              label: `Loaded ${finalPack.questions.length}/${finalPack.questions.length} Qs`,
+            };
+            onFirstBatchReady?.(finalPack, doneProg);
+            return finalPack;
+          }
         }
       }
     } catch {
-      // Continue to batched live generation
+      // Continue to batched lookup & generation
     }
   }
 
-  const batchPlans = buildBlueprintBatches(blueprint, 25);
+  const batchPlans = buildBlueprintBatches(blueprint, MOCK_BATCH_SIZE);
   const totalBatches = batchPlans.length;
   const resultsByBatch: QuizQuestion[][] = Array.from({ length: totalBatches }, () => []);
-  let completedBatches = 0;
-  let questionsReady = 0;
 
-  onProgress?.({
-    completedBatches: 0,
-    totalBatches,
-    questionsReady: 0,
-    totalTarget: blueprint.totalQuestions,
-    label: `Preparing ${blueprint.title} (${blueprint.totalQuestions} Questions)...`,
-  });
+  const getBatchStorageKey = (bIdx: number) => `${localKey}_b${bIdx}`;
+  const getBatchCloudKey = (bIdx: number) => `${cloudKey}_b${bIdx}`;
 
-  // Process 2 batches concurrently so 100-150Q papers complete fast without hitting 429 limits
-  const CONCURRENCY = 2;
-  let nextIdx = 0;
-
-  const worker = async () => {
-    while (nextIdx < totalBatches) {
-      if (signal?.aborted) {
-        throw new DOMException('Aborted', 'AbortError');
+  // 2. Check localStorage & Supabase cache FIRST for ALL 10-question batches before calling Gemini
+  if (!forceRefresh) {
+    const missingFromLocal: number[] = [];
+    for (let bIdx = 0; bIdx < totalBatches; bIdx++) {
+      const cachedBatch = getCached<{ questions?: QuizQuestion[] }>(
+        getBatchStorageKey(bIdx)
+      );
+      if (
+        cachedBatch?.data?.questions &&
+        Array.isArray(cachedBatch.data.questions) &&
+        cachedBatch.data.questions.length > 0
+      ) {
+        resultsByBatch[bIdx] = cachedBatch.data.questions;
+      } else {
+        missingFromLocal.push(bIdx);
       }
-      const bIdx = nextIdx;
-      nextIdx += 1;
+    }
 
-      const qs = await fetchMockBatch({
+    if (missingFromLocal.length > 0) {
+      try {
+        const client = await getSupabaseClient();
+        if (client) {
+          const settled = await Promise.allSettled(
+            missingFromLocal.map(async (bIdx) => {
+              const cloudBatch = await readSharedCacheFromSupabase<{
+                questions?: QuizQuestion[];
+              }>(client, getBatchCloudKey(bIdx));
+              if (
+                cloudBatch?.questions &&
+                Array.isArray(cloudBatch.questions) &&
+                cloudBatch.questions.length > 0
+              ) {
+                return { bIdx, questions: cloudBatch.questions };
+              }
+              return null;
+            })
+          );
+          for (const res of settled) {
+            if (res.status === 'fulfilled' && res.value) {
+              resultsByBatch[res.value.bIdx] = res.value.questions;
+              setCached(getBatchStorageKey(res.value.bIdx), {
+                questions: res.value.questions,
+              });
+            }
+          }
+        }
+      } catch {
+        // Proceed seamlessly to Gemini generation for uncached batches
+      }
+    }
+  }
+
+  let firstBatchEmitted = false;
+  let lastEmittedCount = 0;
+
+  const makeProgress = (overrideLabel?: string): MockGenerationProgress => {
+    const { questions, contiguousBatches } = stitchContiguousBatches(
+      resultsByBatch,
+      blueprint.id,
+      setSeed
+    );
+    return {
+      completedBatches: contiguousBatches,
+      totalBatches,
+      questionsReady: questions.length,
+      totalTarget: blueprint.totalQuestions,
+      label:
+        overrideLabel ||
+        `Loaded ${questions.length}/${blueprint.totalQuestions} Qs`,
+    };
+  };
+
+  const emitReadyState = () => {
+    const { questions, contiguousBatches } = stitchContiguousBatches(
+      resultsByBatch,
+      blueprint.id,
+      setSeed
+    );
+    if (questions.length === 0) return;
+
+    const pack = buildMockPack(blueprint, setSeed, questions, overrideTitle);
+    const prog: MockGenerationProgress = {
+      completedBatches: contiguousBatches,
+      totalBatches,
+      questionsReady: questions.length,
+      totalTarget: blueprint.totalQuestions,
+      label: `Loaded ${questions.length}/${blueprint.totalQuestions} Qs`,
+    };
+
+    if (!firstBatchEmitted) {
+      firstBatchEmitted = true;
+      lastEmittedCount = questions.length;
+      onFirstBatchReady?.(pack, prog);
+    } else if (questions.length > lastEmittedCount) {
+      lastEmittedCount = questions.length;
+      onBatchUpdate?.(pack, prog);
+    }
+    onProgress?.(prog);
+  };
+
+  // If Batch 0 (and possibly more contiguous batches) was already cached, open the test screen immediately!
+  if (resultsByBatch[0].length > 0) {
+    emitReadyState();
+  } else {
+    onProgress?.(
+      makeProgress(
+        `Loading first ${batchPlans[0].reduce((s, p) => s + p.count, 0)} questions to start immediately...`
+      )
+    );
+  }
+
+  // 3. Sequentially fetch any remaining uncached 10-question batches & save each to Supabase immediately
+  for (let bIdx = 0; bIdx < totalBatches; bIdx++) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    if (resultsByBatch[bIdx].length > 0) {
+      continue;
+    }
+
+    const progNow = makeProgress();
+    if (!firstBatchEmitted) {
+      const target = batchPlans[bIdx].reduce((s, p) => s + p.count, 0);
+      onProgress?.({
+        ...progNow,
+        label: `Preparing Questions 1–${target} (instant start)...`,
+      });
+    } else {
+      onProgress?.(progNow);
+    }
+
+    let batchQuestions: QuizQuestion[];
+    try {
+      batchQuestions = await fetchMockBatch({
         examId: blueprint.examId,
         blueprintId: blueprint.id,
         mode: 'full_mock',
@@ -182,63 +438,73 @@ export async function generateFullOfficialMock(params: {
         accessToken,
         signal,
       });
-
-      resultsByBatch[bIdx] = qs;
-      completedBatches += 1;
-      questionsReady += qs.length;
-
-      onProgress?.({
-        completedBatches,
-        totalBatches,
-        questionsReady,
-        totalTarget: blueprint.totalQuestions,
-        label: `Batch ${completedBatches} of ${totalBatches} complete (${questionsReady}/${blueprint.totalQuestions} questions ready)`,
-      });
+    } catch (err: unknown) {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Load failed. Tap Resume Generation to continue.';
+      if (firstBatchEmitted) {
+        const { questions } = stitchContiguousBatches(
+          resultsByBatch,
+          blueprint.id,
+          setSeed
+        );
+        onBackgroundError?.(msg, makeProgress());
+        return buildMockPack(blueprint, setSeed, questions, overrideTitle);
+      }
+      throw err;
     }
-  };
 
-  await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, totalBatches) }, () => worker())
+    resultsByBatch[bIdx] = batchQuestions;
+
+    // Immediately save completed 10-question batch to localStorage & Supabase
+    setCached(getBatchStorageKey(bIdx), { questions: batchQuestions });
+    try {
+      const client = await getSupabaseClient();
+      if (client) {
+        await writeSharedCacheToSupabase(
+          client,
+          getBatchCloudKey(bIdx),
+          { questions: batchQuestions },
+          'test_series'
+        );
+      }
+    } catch {
+      // Non-fatal: localStorage holds the batch and next attempt resumes cleanly
+    }
+
+    emitReadyState();
+  }
+
+  const { questions: stitchedQuestions } = stitchContiguousBatches(
+    resultsByBatch,
+    blueprint.id,
+    setSeed
   );
-
-  const stitchedQuestions: QuizQuestion[] = [];
-  resultsByBatch.forEach((batchQs, bIdx) => {
-    batchQs.forEach((q, qIdx) => {
-      stitchedQuestions.push({
-        ...q,
-        id: `${blueprint.id}-${setSeed}-q${bIdx}-${qIdx}-${stitchedQuestions.length + 1}`,
-      });
-    });
-  });
 
   if (stitchedQuestions.length === 0) {
     throw new Error('Could not generate mock questions. Please retry.');
   }
 
-  const pack: QuizPack = {
-    id: blueprint.packId,
-    title:
-      setSeed === 'set1'
-        ? blueprint.title
-        : `${blueprint.title} (${setSeed.toUpperCase()})`,
+  const fullPack: QuizPack = {
+    ...buildMockPack(blueprint, setSeed, stitchedQuestions, overrideTitle),
     subtitle: `${stitchedQuestions.length} Questions · ${blueprint.maxMarks} Marks (${blueprint.markingLabel}) · ${blueprint.durationMinutes} Mins`,
-    durationSeconds: blueprint.durationMinutes * 60,
-    positiveMarks: blueprint.positiveMarks,
-    negativeMarks: blueprint.negativeMarks,
-    maxMarks: blueprint.maxMarks,
-    blueprintId: blueprint.id,
-    questions: stitchedQuestions,
-    sources: [],
   };
 
-  setCached(localKey, { pack });
-  void getSupabaseClient().then((client) => {
+  setCached(localKey, { pack: fullPack });
+  try {
+    const client = await getSupabaseClient();
     if (client) {
-      void writeSharedCacheToSupabase(client, cloudKey, { pack }, 'test_series');
+      await writeSharedCacheToSupabase(client, cloudKey, { pack: fullPack }, 'test_series');
     }
-  });
+  } catch {
+    // Non-fatal: every batch and full paper are already stored locally
+  }
 
-  return pack;
+  return fullPack;
 }
 
 export async function generateSectionalMiniTest(params: {
@@ -327,11 +593,14 @@ export async function generateSectionalMiniTest(params: {
   };
 
   setCached(localKey, { pack });
-  void getSupabaseClient().then((client) => {
+  try {
+    const client = await getSupabaseClient();
     if (client) {
-      void writeSharedCacheToSupabase(client, cloudKey, { pack }, 'test_series');
+      await writeSharedCacheToSupabase(client, cloudKey, { pack }, 'test_series');
     }
-  });
+  } catch {
+    // Non-fatal: localStorage already holds the completed sectional test
+  }
 
   return pack;
 }
