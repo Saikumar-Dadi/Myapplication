@@ -34,7 +34,7 @@ jobs:
             test.describe(mode.name, () => {
               test.use(mode.config);
 
-              test('Sanity: Home, Guest Login, Daily News & Mock Engine', async ({ page }) => {
+              test('Full Sanity: Home, Study Plan, Daily News, Learn/Mock & Progress', async ({ page }) => {
                 const apiErrors = [];
                 page.on('response', (res) => {
                   if (res.status() >= 400 && res.url().includes('/api/')) {
@@ -42,27 +42,34 @@ jobs:
                   }
                 });
 
+                // 1. Home & Guest Login
                 await page.goto(URL, { waitUntil: 'networkidle' });
                 await expect(page.getByText('Sankalp Prep')).toBeVisible();
 
                 const guestBtn = page.getByRole('button', { name: /Continue as Guest/i });
                 if (await guestBtn.isVisible()) await guestBtn.click();
 
-                // Daily News Check
-                await page.getByText('Daily News').click();
+                // 2. Study Plan Tab
+                const studyPlanTab = page.getByText('Study Plan', { exact: false }).first();
+                if (await studyPlanTab.isVisible()) {
+                  await studyPlanTab.click();
+                  await page.waitForTimeout(2000);
+                  await expect(page.getByText(/HTTP 405|Load failed/i)).toHaveCount(0);
+                }
+
+                // 3. Daily News Tab
+                await page.getByText('Daily News', { exact: false }).first().click();
                 await page.waitForTimeout(4000);
                 await expect(page.getByText(/HTTP 405|Load failed/i)).toHaveCount(0);
 
-                // Mock Engine Check
-                await page.getByText('Learn').click();
+                // 4. Learn Tab & Mock Engine Check
+                await page.getByText('Learn', { exact: false }).first().click();
                 await page.waitForTimeout(3000);
                 await expect(page.getByText(/HTTP 405|timed out/i)).toHaveCount(0);
 
-                expect(apiErrors, `API Errors: ${apiErrors.join(', ')}`).toHaveLength(0);
-              });
-            });
-          }
-          EOF
-
-      - name: Run 2 Rounds of Sanity
-        run: npx playwright test sanity.spec.mjs
+                // Try clicking a Mock / Generate button if visible
+                const mockBtn = page.getByRole('button', { name: /Start|Generate|Resume/i }).first();
+                if (await mockBtn.isVisible()) {
+                  await mockBtn.click();
+                  await page.waitForTimeout(4000);
+                  await expect(page.getByText(/HTTP 405|Load failed|timed out/i)).to
