@@ -73,3 +73,6 @@ jobs:
                   await mockBtn.click();
                   await page.waitForTimeout(4000);
                   await expect(page.getByText(/HTTP 405|Load failed|timed out/i)).to
+
+      - name: Run 2 Rounds of Sanity
+        run: npx playwright test sanity.spec.mjs
