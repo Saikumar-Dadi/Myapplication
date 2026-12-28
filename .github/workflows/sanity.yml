@@ -1,0 +1,68 @@
+name: Sankalp Prep 2-Round Sanity
+
+on:
+  workflow_dispatch: # Mobile nundi direct ga Run button nokkadaniki
+  push:
+    branches: [ main ]
+
+jobs:
+  sanity-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Playwright & Chromium
+        run: |
+          npm init -y
+          npm install -D @playwright/test
+          npx playwright install --with-deps chromium
+
+      - name: Create Sanity Script
+        run: |
+          cat << 'EOF' > sanity.spec.mjs
+          import { test, expect, devices } from '@playwright/test';
+
+          const URL = 'https://sankalp-prep.pages.dev';
+
+          for (const mode of [
+            { name: 'Round-1-Mobile', config: { ...devices['iPhone 13'] } },
+            { name: 'Round-2-Desktop', config: { viewport: { width: 1280, height: 720 } } },
+          ]) {
+            test.describe(mode.name, () => {
+              test.use(mode.config);
+
+              test('Sanity: Home, Guest Login, Daily News & Mock Engine', async ({ page }) => {
+                const apiErrors = [];
+                page.on('response', (res) => {
+                  if (res.status() >= 400 && res.url().includes('/api/')) {
+                    apiErrors.push(`${res.status()} -> ${res.url()}`);
+                  }
+                });
+
+                await page.goto(URL, { waitUntil: 'networkidle' });
+                await expect(page.getByText('Sankalp Prep')).toBeVisible();
+
+                const guestBtn = page.getByRole('button', { name: /Continue as Guest/i });
+                if (await guestBtn.isVisible()) await guestBtn.click();
+
+                // Daily News Check
+                await page.getByText('Daily News').click();
+                await page.waitForTimeout(4000);
+                await expect(page.getByText(/HTTP 405|Load failed/i)).toHaveCount(0);
+
+                // Mock Engine Check
+                await page.getByText('Learn').click();
+                await page.waitForTimeout(3000);
+                await expect(page.getByText(/HTTP 405|timed out/i)).toHaveCount(0);
+
+                expect(apiErrors, `API Errors: ${apiErrors.join(', ')}`).toHaveLength(0);
+              });
+            });
+          }
+          EOF
+
+      - name: Run 2 Rounds of Sanity
+        run: npx playwright test sanity.spec.mjs
