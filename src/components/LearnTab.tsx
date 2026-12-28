@@ -54,6 +54,7 @@ import {
   setCached,
 } from '../utils/cache';
 import {
+  buildChapterNoteId,
   buildChapterNotesCacheKey,
   getSupabaseClient,
   readChapterNoteFromCloud,
@@ -104,6 +105,15 @@ const CUSTOM_TOPICS_STORAGE_KEY = `sankalp_custom_topics_${LEARN_CACHE_VERSION}`
 const SYLLABUS_PAGE_SIZE = 24;
 
 function getDeepNoteStorageKey(
+  exam: ExamId,
+  subject: string,
+  chapterId: string,
+  lang: NoteLanguage
+): string {
+  return `sankalp_chapter_notes_${buildChapterNoteId(exam, chapterId, lang)}`;
+}
+
+function getPrevDeepNoteStorageKey(
   subject: string,
   chapterId: string,
   lang: NoteLanguage
@@ -161,7 +171,14 @@ export const LearnTab: React.FC<LearnTabProps> = ({
 
   // Per-language deep textbook note state (_v25_full_textbook_mastery)
   const [deepNotesMap, setDeepNotesMap] = useState<
-    Record<string, { note: DeepStudyNote; timestamp: number }>
+    Record<
+      string,
+      {
+        note: DeepStudyNote;
+        timestamp: number;
+        source?: 'local' | 'library' | 'generated';
+      }
+    >
   >({});
   const [noteErrorMap, setNoteErrorMap] = useState<
     Record<string, { message: string; reason?: string } | null>
@@ -448,6 +465,12 @@ export const LearnTab: React.FC<LearnTabProps> = ({
         EXAM_CONFIGS[exam].officialSubjects[0].name;
       const memKey = `${exam}::${topic.id}::${targetLang}`;
       const storageKey = getDeepNoteStorageKey(
+        exam,
+        officialSubjectName,
+        topic.id,
+        targetLang
+      );
+      const prevStorageKey = getPrevDeepNoteStorageKey(
         officialSubjectName,
         topic.id,
         targetLang
@@ -473,12 +496,15 @@ export const LearnTab: React.FC<LearnTabProps> = ({
       };
 
       if (!forceRefresh) {
+        // 1. Instant replay from localStorage mirror (0ms on mobile LTE)
         const primaryHit = getCached<unknown>(storageKey);
-        const legacyHit = !primaryHit ? getCached<unknown>(legacyStorageKey) : null;
-        const cachedHit = primaryHit || legacyHit;
+        const prevHit = !primaryHit ? getCached<unknown>(prevStorageKey) : null;
+        const legacyHit =
+          !primaryHit && !prevHit ? getCached<unknown>(legacyStorageKey) : null;
+        const cachedHit = primaryHit || prevHit || legacyHit;
         const cachedNote = extractDeepNote(cachedHit?.data);
         if (cachedHit && cachedNote && hasValidLanguageNote(cachedNote)) {
-          if (legacyHit && !primaryHit) {
+          if (!primaryHit) {
             setCached(storageKey, cachedNote);
           }
           setNoteErrorMap((prev) => ({ ...prev, [memKey]: null }));
@@ -487,11 +513,13 @@ export const LearnTab: React.FC<LearnTabProps> = ({
             [memKey]: {
               note: cachedNote,
               timestamp: cachedHit.timestamp,
+              source: 'local',
             },
           }));
           return;
         }
 
+        // 2. Check Supabase `chapter_notes` table by `${exam}-${topicSlug}-${lang}` before calling Gemini
         try {
           const client = await getSupabaseClient();
           if (client) {
@@ -499,7 +527,8 @@ export const LearnTab: React.FC<LearnTabProps> = ({
               client,
               officialSubjectName,
               topic.id,
-              targetLang
+              targetLang,
+              exam
             );
             const cloudNote = extractDeepNote(cloudRaw);
             if (cloudNote && hasValidLanguageNote(cloudNote)) {
@@ -510,6 +539,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
                 [memKey]: {
                   note: cloudNote,
                   timestamp: ts,
+                  source: 'library',
                 },
               }));
               return;
@@ -530,6 +560,7 @@ export const LearnTab: React.FC<LearnTabProps> = ({
       setNoteErrorMap((prev) => ({ ...prev, [memKey]: null }));
 
       try {
+        // 3. Only call Gemini if missing from cache or user explicitly clicked Regenerate Full Notes
         const result = await generateReliableAI<{ note: DeepStudyNote | null }>({
           cacheKey: storageKey,
           readCloudCache: (client) =>
@@ -537,7 +568,8 @@ export const LearnTab: React.FC<LearnTabProps> = ({
               client,
               officialSubjectName,
               topic.id,
-              targetLang
+              targetLang,
+              exam
             ),
           writeCloudCache: (client, valid) =>
             valid.note
@@ -546,7 +578,8 @@ export const LearnTab: React.FC<LearnTabProps> = ({
                   officialSubjectName,
                   topic.id,
                   targetLang,
-                  valid.note
+                  valid.note,
+                  exam
                 )
               : Promise.resolve(),
           contentType: 'learn_note',
@@ -590,22 +623,35 @@ export const LearnTab: React.FC<LearnTabProps> = ({
 
         const resolvedNote = result.data.note;
         setCached(storageKey, resolvedNote);
-        void getSupabaseClient().then((client) => {
+
+        // Immediately upsert generated/regenerated JSON into Supabase `chapter_notes`
+        try {
+          const client = await getSupabaseClient();
           if (client) {
-            void writeChapterNoteToCloud(
+            await writeChapterNoteToCloud(
               client,
               officialSubjectName,
               topic.id,
               targetLang,
-              resolvedNote
+              resolvedNote,
+              exam
             );
           }
-        });
+        } catch {
+          // Non-fatal: localStorage backup already saved the chapter
+        }
+
         setDeepNotesMap((prev) => ({
           ...prev,
           [memKey]: {
             note: resolvedNote,
             timestamp: result.timestamp,
+            source:
+              result.source === 'supabase'
+                ? 'library'
+                : result.source === 'local'
+                ? 'local'
+                : 'generated',
           },
         }));
       } catch (err: unknown) {
@@ -633,7 +679,10 @@ export const LearnTab: React.FC<LearnTabProps> = ({
     const officialSubjectName =
       getOfficialSubjectForTopic(activeTopic, selectedExam) ||
       EXAM_CONFIGS[selectedExam].officialSubjects[0].name;
-    removeCached(getDeepNoteStorageKey(officialSubjectName, activeTopic.id, language));
+    removeCached(
+      getDeepNoteStorageKey(selectedExam, officialSubjectName, activeTopic.id, language)
+    );
+    removeCached(getPrevDeepNoteStorageKey(officialSubjectName, activeTopic.id, language));
     removeCached(getLegacyDeepNoteStorageKey(selectedExam, activeTopic.id, language));
     stopSpeech();
     void fetchDeepTopicNote(selectedExam, activeTopic, language, true);
@@ -948,6 +997,21 @@ export const LearnTab: React.FC<LearnTabProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             {renderLanguageToggle()}
+            {!isLoadingNote && activeEntry?.source && (
+              <span
+                className="min-h-[34px] px-3 py-1 rounded-xl border border-emerald-200 bg-emerald-50 text-[11px] font-semibold text-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap"
+                title="Stored in shared library and local cache for instant loads"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {activeEntry.source === 'library'
+                    ? 'Loaded from Library'
+                    : activeEntry.source === 'generated'
+                    ? 'Saved to Library'
+                    : 'Saved'}
+                </span>
+              </span>
+            )}
             <button
               type="button"
               disabled={isLoadingNote}
@@ -2013,8 +2077,11 @@ export const LearnTab: React.FC<LearnTabProps> = ({
                           officialSubjects[0].name;
                         const hasCachedDeep = Boolean(
                           getCached<unknown>(
-                            getDeepNoteStorageKey(topicSubject, topic.id, language)
+                            getDeepNoteStorageKey(selectedExam, topicSubject, topic.id, language)
                           ) ||
+                            getCached<unknown>(
+                              getPrevDeepNoteStorageKey(topicSubject, topic.id, language)
+                            ) ||
                             getCached<unknown>(
                               getLegacyDeepNoteStorageKey(selectedExam, topic.id, language)
                             )

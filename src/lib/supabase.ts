@@ -1209,14 +1209,75 @@ export async function writeDailyNewsToCloud(
   );
 }
 
+export function buildChapterNoteId(
+  exam: string,
+  topicSlug: string,
+  language: NoteLanguage
+): string {
+  const shortLang = language === 'te_en' ? 'te' : language === 'hi' ? 'hi' : 'en';
+  const cleanExam = exam
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'upsc';
+  const cleanTopic = topicSlug
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 96) || 'topic';
+  return `${cleanExam}-${cleanTopic}-${shortLang}`;
+}
+
+function extractChapterRowPayload<T>(data: unknown): T | null {
+  if (!data || typeof data !== 'object') return null;
+  const row = data as Record<string, unknown>;
+  const nested = row.content ?? row.notes ?? row.data ?? row.payload;
+  if (nested && typeof nested === 'object') {
+    return nested as T;
+  }
+  if (
+    row.staticFoundation ||
+    row.en ||
+    row.te_en ||
+    row.hi
+  ) {
+    return row as T;
+  }
+  return null;
+}
+
 export async function readChapterNoteFromCloud<T>(
   client: SupabaseClient,
   subject: string,
   chapter: string,
-  language: NoteLanguage
+  language: NoteLanguage,
+  exam?: string
 ): Promise<T | null> {
   const key = buildChapterNotesCacheKey(subject, chapter, language);
+  const noteId = exam ? buildChapterNoteId(exam, chapter, language) : null;
 
+  // 1. Primary shared library table: chapter_notes keyed by `${exam}-${topicSlug}-${lang}`
+  if (noteId && !unavailableCacheTables.has('chapter_notes')) {
+    try {
+      const { data, error } = await client
+        .from('chapter_notes')
+        .select('*')
+        .eq('id', noteId)
+        .maybeSingle();
+
+      if (!error && data) {
+        const payload = extractChapterRowPayload<T>(data);
+        if (payload) return payload;
+      } else if (isMissingTableOrSchemaError(error)) {
+        unavailableCacheTables.add('chapter_notes');
+      }
+    } catch {
+      // Fall back gracefully to chapter_notes_cache / cached_content / localStorage
+    }
+  }
+
+  // 2. Fallback: legacy chapter_notes_cache table
   if (!unavailableCacheTables.has('chapter_notes_cache')) {
     try {
       const { data, error } = await client
@@ -1226,11 +1287,8 @@ export async function readChapterNoteFromCloud<T>(
         .maybeSingle();
 
       if (!error && data) {
-        const row = data as Record<string, unknown>;
-        const payload = row.content ?? row.data ?? row.payload;
-        if (payload && typeof payload === 'object') {
-          return payload as T;
-        }
+        const payload = extractChapterRowPayload<T>(data);
+        if (payload) return payload;
       } else if (isMissingTableOrSchemaError(error)) {
         unavailableCacheTables.add('chapter_notes_cache');
       } else if (isColumnMismatchError(error)) {
@@ -1244,11 +1302,8 @@ export async function readChapterNoteFromCloud<T>(
         if (isMissingTableOrSchemaError(byCols.error)) {
           unavailableCacheTables.add('chapter_notes_cache');
         } else if (!byCols.error && byCols.data) {
-          const row = byCols.data as Record<string, unknown>;
-          const payload = row.content ?? row.data ?? row.payload;
-          if (payload && typeof payload === 'object') {
-            return payload as T;
-          }
+          const payload = extractChapterRowPayload<T>(byCols.data);
+          if (payload) return payload;
         }
       }
     } catch {
@@ -1264,10 +1319,59 @@ export async function writeChapterNoteToCloud(
   subject: string,
   chapter: string,
   language: NoteLanguage,
-  payload: unknown
+  payload: unknown,
+  exam?: string
 ): Promise<void> {
   const key = buildChapterNotesCacheKey(subject, chapter, language);
+  const shortLang = language === 'te_en' ? 'te' : language === 'hi' ? 'hi' : 'en';
+  const noteId = exam ? buildChapterNoteId(exam, chapter, language) : null;
 
+  // 1. Primary shared library table: chapter_notes keyed by `${exam}-${topicSlug}-${lang}`
+  if (noteId && !unavailableCacheTables.has('chapter_notes')) {
+    try {
+      const { error } = await client.from('chapter_notes').upsert(
+        {
+          id: noteId,
+          exam,
+          topic_slug: chapter,
+          subject,
+          chapter,
+          language: shortLang,
+          content: payload,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+      if (error) {
+        if (isMissingTableOrSchemaError(error)) {
+          unavailableCacheTables.add('chapter_notes');
+        } else if (isColumnMismatchError(error)) {
+          const retryContent = await client.from('chapter_notes').upsert(
+            { id: noteId, content: payload },
+            { onConflict: 'id' }
+          );
+          if (isMissingTableOrSchemaError(retryContent.error)) {
+            unavailableCacheTables.add('chapter_notes');
+          } else if (retryContent.error) {
+            const retryData = await client.from('chapter_notes').upsert(
+              { id: noteId, data: payload },
+              { onConflict: 'id' }
+            );
+            if (retryData.error) {
+              await client.from('chapter_notes').upsert(
+                { id: noteId, notes: payload },
+                { onConflict: 'id' }
+              );
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal fallback to legacy cache tables
+    }
+  }
+
+  // 2. Mirror into legacy chapter_notes_cache
   if (!unavailableCacheTables.has('chapter_notes_cache')) {
     try {
       const { error } = await client.from('chapter_notes_cache').upsert(
