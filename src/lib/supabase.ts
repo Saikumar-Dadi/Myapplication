@@ -1110,13 +1110,87 @@ export async function writeSharedCacheToSupabase(
   }
 }
 
+export function buildDailyNewsId(
+  dateISO: string,
+  language: NoteLanguage
+): string {
+  const shortLang = language === 'te_en' ? 'te' : language === 'hi' ? 'hi' : 'en';
+  return `${dateISO.trim()}-${shortLang}`;
+}
+
+function extractDailyNewsRowPayload<T>(
+  row: Record<string, unknown>
+): T | null {
+  const rawPayload = row.content ?? row.data ?? row.payload;
+  if (typeof rawPayload === 'string' && rawPayload.trim()) {
+    try {
+      const parsed = JSON.parse(rawPayload);
+      if (parsed && typeof parsed === 'object') {
+        return parsed as T;
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (rawPayload && typeof rawPayload === 'object') {
+    return rawPayload as T;
+  }
+  if (Array.isArray(row.items) && row.items.length > 0) {
+    return {
+      items: row.items,
+      sources: Array.isArray(row.sources) ? row.sources : [],
+    } as T;
+  }
+  return null;
+}
+
 export async function readDailyNewsFromCloud<T>(
   client: SupabaseClient,
   dateISO: string,
   language: NoteLanguage
 ): Promise<T | null> {
+  const dailyId = buildDailyNewsId(dateISO, language);
+  const shortLang = language === 'te_en' ? 'te' : language === 'hi' ? 'hi' : 'en';
   const key = buildDailyNewsCacheKey(dateISO, language);
 
+  // 1. Primary table: `daily_news` keyed by `${date}-${lang}` (e.g. 2026-12-31-te)
+  if (!unavailableCacheTables.has('daily_news')) {
+    try {
+      const { data, error } = await client
+        .from('daily_news')
+        .select('*')
+        .eq('id', dailyId)
+        .maybeSingle();
+
+      if (!error && data) {
+        const extracted = extractDailyNewsRowPayload<T>(
+          data as Record<string, unknown>
+        );
+        if (extracted !== null) return extracted;
+      } else if (isMissingTableOrSchemaError(error)) {
+        unavailableCacheTables.add('daily_news');
+      } else if (isColumnMismatchError(error)) {
+        const byCols = await client
+          .from('daily_news')
+          .select('*')
+          .eq('date_iso', dateISO)
+          .eq('language', shortLang)
+          .maybeSingle();
+        if (isMissingTableOrSchemaError(byCols.error)) {
+          unavailableCacheTables.add('daily_news');
+        } else if (!byCols.error && byCols.data) {
+          const extracted = extractDailyNewsRowPayload<T>(
+            byCols.data as Record<string, unknown>
+          );
+          if (extracted !== null) return extracted;
+        }
+      }
+    } catch {
+      // Fall back gracefully to daily_news_cache / cached_content / localStorage
+    }
+  }
+
+  // 2. Legacy table: `daily_news_cache`
   if (!unavailableCacheTables.has('daily_news_cache')) {
     try {
       const { data, error } = await client
@@ -1126,11 +1200,10 @@ export async function readDailyNewsFromCloud<T>(
         .maybeSingle();
 
       if (!error && data) {
-        const row = data as Record<string, unknown>;
-        const payload = row.content ?? row.data ?? row.payload;
-        if (payload && typeof payload === 'object') {
-          return payload as T;
-        }
+        const extracted = extractDailyNewsRowPayload<T>(
+          data as Record<string, unknown>
+        );
+        if (extracted !== null) return extracted;
       } else if (isMissingTableOrSchemaError(error)) {
         unavailableCacheTables.add('daily_news_cache');
       } else if (isColumnMismatchError(error)) {
@@ -1143,11 +1216,10 @@ export async function readDailyNewsFromCloud<T>(
         if (isMissingTableOrSchemaError(byCols.error)) {
           unavailableCacheTables.add('daily_news_cache');
         } else if (!byCols.error && byCols.data) {
-          const row = byCols.data as Record<string, unknown>;
-          const payload = row.content ?? row.data ?? row.payload;
-          if (payload && typeof payload === 'object') {
-            return payload as T;
-          }
+          const extracted = extractDailyNewsRowPayload<T>(
+            byCols.data as Record<string, unknown>
+          );
+          if (extracted !== null) return extracted;
         }
       }
     } catch {
@@ -1155,6 +1227,7 @@ export async function readDailyNewsFromCloud<T>(
     }
   }
 
+  // 3. Shared cache fallback
   return readSharedCacheFromSupabase<T>(client, `daily_news_${key}`);
 }
 
@@ -1164,8 +1237,47 @@ export async function writeDailyNewsToCloud(
   language: NoteLanguage,
   payload: unknown
 ): Promise<void> {
+  const dailyId = buildDailyNewsId(dateISO, language);
+  const shortLang = language === 'te_en' ? 'te' : language === 'hi' ? 'hi' : 'en';
   const key = buildDailyNewsCacheKey(dateISO, language);
 
+  // 1. Primary upsert into `daily_news` keyed by `${date}-${lang}`
+  if (!unavailableCacheTables.has('daily_news')) {
+    try {
+      const { error } = await client.from('daily_news').upsert(
+        {
+          id: dailyId,
+          date_iso: dateISO,
+          language: shortLang,
+          content: payload,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+      if (error) {
+        if (isMissingTableOrSchemaError(error)) {
+          unavailableCacheTables.add('daily_news');
+        } else if (isColumnMismatchError(error)) {
+          const retryContent = await client.from('daily_news').upsert(
+            { id: dailyId, content: payload },
+            { onConflict: 'id' }
+          );
+          if (isMissingTableOrSchemaError(retryContent.error)) {
+            unavailableCacheTables.add('daily_news');
+          } else if (retryContent.error) {
+            await client.from('daily_news').upsert(
+              { id: dailyId, data: payload },
+              { onConflict: 'id' }
+            );
+          }
+        }
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  // 2. Mirror into `daily_news_cache` for backwards compatibility
   if (!unavailableCacheTables.has('daily_news_cache')) {
     try {
       const { error } = await client.from('daily_news_cache').upsert(
@@ -1201,6 +1313,7 @@ export async function writeDailyNewsToCloud(
     }
   }
 
+  // 3. Mirror into shared `cached_content`
   await writeSharedCacheToSupabase(
     client,
     `daily_news_${key}`,

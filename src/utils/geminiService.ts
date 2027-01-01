@@ -78,7 +78,9 @@ export async function postServerApi<T = unknown>(
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}: ${trimmed.slice(0, 180)}`);
         }
-        throw new Error(`Invalid JSON response from /api/${cleanEndpoint}.`);
+        throw new Error(
+          `JSON Parse Error from /api/${cleanEndpoint} (HTTP ${res.status}): ${trimmed.slice(0, 120)}`
+        );
       }
     }
 
@@ -87,15 +89,18 @@ export async function postServerApi<T = unknown>(
         parsed &&
         typeof parsed === 'object' &&
         typeof (parsed as { error?: unknown }).error === 'string'
-          ? String((parsed as { error: string }).error)
-          : `HTTP ${res.status} (${res.statusText || 'Request failed'})`;
-      throw new Error(serverErr);
+          ? String((parsed as { error: string }).error).trim()
+          : res.statusText || 'Request failed';
+      const formattedErr = /^HTTP\s+\d{3}\b/i.test(serverErr)
+        ? serverErr
+        : `HTTP ${res.status}: ${serverErr}`;
+      throw new Error(formattedErr);
     }
 
     return parsed as T;
   } catch (err: unknown) {
     if (timedOut) {
-      throw new Error(`Request timed out after ${timeoutMs}ms`);
+      throw new Error(`Timeout: Request timed out after ${timeoutMs}ms`);
     }
     if (opts?.signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
@@ -169,6 +174,7 @@ export interface ReliableClientAIOptions<T> {
   forceRefresh?: boolean;
   accessToken?: string | null;
   signal?: AbortSignal;
+  timeoutMs?: number;
   validatePayload: (raw: unknown) => T | null;
   fallbackValue: () => T;
 }
@@ -200,6 +206,7 @@ export async function generateReliableAI<T>(
     forceRefresh = false,
     accessToken,
     signal,
+    timeoutMs,
     validatePayload,
     fallbackValue,
   } = opts;
@@ -276,7 +283,7 @@ export async function generateReliableAI<T>(
       const outcome = await postServerApi<unknown>(
         endpoint,
         { ...body, forceRefresh },
-        { accessToken, signal }
+        { accessToken, signal, timeoutMs }
       );
 
       if (outcome) {

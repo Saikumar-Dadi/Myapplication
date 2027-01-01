@@ -456,6 +456,9 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
   );
   const [feedErrors, setFeedErrors] = useState<Record<string, string | null>>({});
   const [feedErrorReasons, setFeedErrorReasons] = useState<Record<string, string | null>>({});
+  const [feedFallbacks, setFeedFallbacks] = useState<
+    Record<string, { targetLang: 'te_en' | 'hi'; reason: string } | null>
+  >({});
   const [isLoadingFeed, setIsLoadingFeed] = useState<boolean>(false);
   const [isTranslatingFeed, setIsTranslatingFeed] = useState<boolean>(false);
 
@@ -650,33 +653,122 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
       setIsLoadingFeed(true);
       setFeedErrors((prev) => ({ ...prev, [memKey]: null }));
       setFeedErrorReasons((prev) => ({ ...prev, [memKey]: null }));
+      setFeedFallbacks((prev) => ({ ...prev, [memKey]: null }));
+
+      const tryFallbackToCachedEnglish = async (
+        exactError: string
+      ): Promise<boolean> => {
+        if (language === 'en') return false;
+        const diagnostic = sanitizeUserErrorMessage(exactError);
+        const enStorageKey = getCaStorageKey(dateISO, exam, 'en');
+        const enLegacyKey = `ca_daily_${dateISO}_${exam}_en_${DAILY_CA_CACHE_VERSION}`;
+
+        let enPayload: {
+          items: CurrentAffairsItem[];
+          sources: GroundingSource[];
+          timestamp: number;
+        } | null = null;
+
+        const enLocal =
+          getCached<{ items?: CurrentAffairsItem[]; sources?: GroundingSource[] }>(
+            enStorageKey
+          ) ||
+          getCached<{ items?: CurrentAffairsItem[]; sources?: GroundingSource[] }>(
+            enLegacyKey
+          );
+        if (enLocal && Array.isArray(enLocal.data?.items) && enLocal.data.items.length > 0) {
+          enPayload = {
+            items: enLocal.data.items,
+            sources: Array.isArray(enLocal.data.sources) ? enLocal.data.sources : [],
+            timestamp: enLocal.timestamp,
+          };
+        }
+
+        if (!enPayload) {
+          try {
+            const client = await getSupabaseClient();
+            if (client) {
+              const cloudEn = await readDailyNewsFromCloud<{
+                items?: CurrentAffairsItem[];
+                sources?: GroundingSource[];
+              }>(client, dateISO, 'en');
+              if (cloudEn && Array.isArray(cloudEn.items) && cloudEn.items.length > 0) {
+                const ts = setCached(enStorageKey, {
+                  items: cloudEn.items,
+                  sources: Array.isArray(cloudEn.sources) ? cloudEn.sources : [],
+                });
+                enPayload = {
+                  items: cloudEn.items,
+                  sources: Array.isArray(cloudEn.sources) ? cloudEn.sources : [],
+                  timestamp: ts,
+                };
+              }
+            }
+          } catch {
+            // Non-fatal: fall through to diagnostic error card
+          }
+        }
+
+        if (!enPayload) return false;
+
+        setFeedCache((prev) => ({
+          ...prev,
+          [memKey]: {
+            items: enPayload!.items,
+            sources: enPayload!.sources,
+            timestamp: enPayload!.timestamp,
+            isFallback: true,
+            tePureV17Translated: false,
+          },
+        }));
+        setFeedFallbacks((prev) => ({
+          ...prev,
+          [memKey]: { targetLang: language, reason: diagnostic },
+        }));
+        setFeedErrors((prev) => ({ ...prev, [memKey]: null }));
+        setFeedErrorReasons((prev) => ({ ...prev, [memKey]: null }));
+        return true;
+      };
 
       try {
         const result = await generateReliableAI<{
           items: CurrentAffairsItem[];
           sources: GroundingSource[];
           unavailable?: boolean;
+          fallbackLanguage?: string;
+          translationError?: string;
         }>({
           cacheKey: langStorageKey,
           readCloudCache: (client) => readDailyNewsFromCloud(client, dateISO, language),
-          writeCloudCache: (client, valid) =>
-            writeDailyNewsToCloud(client, dateISO, language, valid),
+          writeCloudCache: async (client, valid) => {
+            if (
+              language === 'en' ||
+              (!valid.fallbackLanguage && !itemsNeedTranslation(valid.items, language))
+            ) {
+              await writeDailyNewsToCloud(client, dateISO, language, valid);
+            }
+          },
           contentType: 'current_affairs',
           endpoint: 'current-affairs/fetch',
           body: { examId: exam, subject: 'All Subjects', dateISO, language },
           forceRefresh,
           accessToken,
           signal: controller.signal,
+          timeoutMs: language === 'en' ? 30_000 : 58_000,
           validatePayload: (raw) => {
             if (!raw || typeof raw !== 'object') return null;
             const obj = raw as {
               items?: CurrentAffairsItem[];
               sources?: GroundingSource[];
+              fallbackLanguage?: string;
+              translationError?: string;
             };
             if (Array.isArray(obj.items) && obj.items.length > 0) {
               return {
                 items: obj.items,
                 sources: Array.isArray(obj.sources) ? obj.sources : [],
+                ...(obj.fallbackLanguage ? { fallbackLanguage: obj.fallbackLanguage } : {}),
+                ...(obj.translationError ? { translationError: obj.translationError } : {}),
               };
             }
             return null;
@@ -685,20 +777,55 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         });
 
         if (result.data.unavailable || result.data.items.length === 0) {
-          if (result.errorMessage) {
-            console.error('[CurrentAffairsTab] Daily CA fetch failed:', result.errorMessage);
+          const exactErr =
+            result.errorMessage ||
+            `HTTP 502: Empty Daily News response for ${dateISO} (${language}).`;
+          console.error('[CurrentAffairsTab] Daily CA fetch failed:', exactErr);
+          const fellBack = await tryFallbackToCachedEnglish(exactErr);
+          if (!fellBack) {
+            setFeedErrors((prev) => ({
+              ...prev,
+              [memKey]: `Unable to load ${formatFullDate(
+                dateISO
+              )} updates (${language === 'te_en' ? 'Telugu' : language === 'hi' ? 'Hindi' : 'English'}).`,
+            }));
+            setFeedErrorReasons((prev) => ({
+              ...prev,
+              [memKey]: sanitizeUserErrorMessage(exactErr),
+            }));
           }
-          setFeedErrors((prev) => ({
+        } else if (
+          language !== 'en' &&
+          (result.data.fallbackLanguage === 'en' ||
+            result.data.translationError ||
+            itemsNeedTranslation(result.data.items, language))
+        ) {
+          const targetLabel = language === 'te_en' ? 'Telugu' : 'Hindi';
+          const exactErr =
+            result.data.translationError ||
+            `JSON Parse Error: ${targetLabel} translation returned English text.`;
+          console.error('[CurrentAffairsTab] Daily CA localization fallback:', exactErr);
+          const enPayload = {
+            items: result.data.items,
+            sources: result.data.sources,
+          };
+          setCached(getCaStorageKey(dateISO, exam, 'en'), enPayload);
+          setFeedCache((prev) => ({
             ...prev,
-            [memKey]: `Unable to load ${formatFullDate(
-              dateISO
-            )} updates right now. Tap Retry to reload from The Hindu & Indian Express feeds.`,
+            [memKey]: {
+              items: enPayload.items,
+              sources: enPayload.sources,
+              timestamp: result.timestamp,
+              isFallback: true,
+              tePureV17Translated: false,
+            },
           }));
-          setFeedErrorReasons((prev) => ({
+          setFeedFallbacks((prev) => ({
             ...prev,
-            [memKey]: result.errorMessage
-              ? sanitizeUserErrorMessage(result.errorMessage)
-              : null,
+            [memKey]: {
+              targetLang: language,
+              reason: sanitizeUserErrorMessage(exactErr),
+            },
           }));
         } else {
           const finalPayload = {
@@ -708,11 +835,15 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
               language === 'te_en' && !itemsNeedTranslation(result.data.items, 'te_en'),
           };
           setCached(langStorageKey, finalPayload);
-          void getSupabaseClient().then((client) => {
+          try {
+            const client = await getSupabaseClient();
             if (client) {
-              void writeDailyNewsToCloud(client, dateISO, language, finalPayload);
+              await writeDailyNewsToCloud(client, dateISO, language, finalPayload);
             }
-          });
+          } catch {
+            // Non-fatal: local cache still holds the digest
+          }
+          setFeedFallbacks((prev) => ({ ...prev, [memKey]: null }));
           setFeedCache((prev) => ({
             ...prev,
             [memKey]: {
@@ -728,16 +859,19 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
         if (err instanceof Error && err.name === 'AbortError') return;
         const errMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
         console.error('[CurrentAffairsTab] Daily CA error:', errMsg);
-        setFeedErrors((prev) => ({
-          ...prev,
-          [memKey]: `Could not load ${formatFullDate(
-            dateISO
-          )} updates right now. Tap Retry to try again.`,
-        }));
-        setFeedErrorReasons((prev) => ({
-          ...prev,
-          [memKey]: sanitizeUserErrorMessage(errMsg),
-        }));
+        const fellBack = await tryFallbackToCachedEnglish(errMsg);
+        if (!fellBack) {
+          setFeedErrors((prev) => ({
+            ...prev,
+            [memKey]: `Unable to load ${formatFullDate(
+              dateISO
+            )} updates (${language === 'te_en' ? 'Telugu' : language === 'hi' ? 'Hindi' : 'English'}).`,
+          }));
+          setFeedErrorReasons((prev) => ({
+            ...prev,
+            [memKey]: sanitizeUserErrorMessage(errMsg),
+          }));
+        }
       } finally {
         if (abortRef.current === controller) {
           setIsLoadingFeed(false);
@@ -747,6 +881,77 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
     },
     [accessToken, language]
   );
+
+  const handleRetryTranslateDaily = useCallback(async () => {
+    if (caMode !== 'daily' || language === 'en') return;
+    const memKey = `daily::${selectedDateISO}::${language}`;
+    const existing = feedCache[memKey];
+    if (!existing || existing.items.length === 0) {
+      await fetchDailyNews(selectedExam, selectedDateISO, true);
+      return;
+    }
+
+    setIsTranslatingFeed(true);
+    try {
+      const translatedItems = await translateCaItemsBatch({
+        items: existing.items,
+        targetLanguage: language,
+        cacheKeyPrefix: `daily_${selectedDateISO}_${selectedExam}`,
+        sectionName: `Daily Current Affairs (${selectedDateISO})`,
+        accessToken,
+      });
+
+      if (itemsNeedTranslation(translatedItems, language)) {
+        const targetLabel = language === 'te_en' ? 'Telugu' : 'Hindi';
+        setFeedFallbacks((prev) => ({
+          ...prev,
+          [memKey]: {
+            targetLang: language,
+            reason: `Translation to ${targetLabel} did not return ${targetLabel} script. Tap Retry or try again shortly.`,
+          },
+        }));
+        return;
+      }
+
+      const finalPayload = {
+        items: translatedItems,
+        sources: existing.sources,
+        tePureV17Translated: language === 'te_en',
+      };
+      const ts = setCached(getCaStorageKey(selectedDateISO, selectedExam, language), finalPayload);
+      try {
+        const client = await getSupabaseClient();
+        if (client) {
+          await writeDailyNewsToCloud(client, selectedDateISO, language, finalPayload);
+        }
+      } catch {
+        // Non-fatal
+      }
+      setFeedFallbacks((prev) => ({ ...prev, [memKey]: null }));
+      setFeedCache((prev) => ({
+        ...prev,
+        [memKey]: {
+          items: finalPayload.items,
+          sources: finalPayload.sources,
+          timestamp: ts,
+          isFallback: false,
+          tePureV17Translated: finalPayload.tePureV17Translated,
+        },
+      }));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err ?? 'Translation failed.');
+      console.error('[CurrentAffairsTab] Daily CA translate retry failed:', msg);
+      setFeedFallbacks((prev) => ({
+        ...prev,
+        [memKey]: {
+          targetLang: language,
+          reason: sanitizeUserErrorMessage(msg),
+        },
+      }));
+    } finally {
+      setIsTranslatingFeed(false);
+    }
+  }, [accessToken, caMode, feedCache, fetchDailyNews, language, selectedDateISO, selectedExam]);
 
   const fetchMonthlyCompilation = useCallback(
     async (
@@ -2044,6 +2249,7 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
       {(isLoadingFeed && !currentFeed) ||
       ((language === 'te_en' || language === 'hi') &&
         isTranslatingFeed &&
+        !currentFeed?.isFallback &&
         visibleFeedItems.length > 0 &&
         itemsNeedTranslation(visibleFeedItems, language)) ? (
         <div className="space-y-4">
@@ -2066,6 +2272,36 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             isLoadingFeed ? 'opacity-60 pointer-events-none' : 'opacity-100'
           }`}
         >
+          {caMode === 'daily' && feedFallbacks[cacheKey] && (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="text-sm font-bold text-amber-900">
+                  Showing cached English digest for {formatFullDate(selectedDateISO)}
+                </div>
+                <p className="text-xs text-amber-800 font-mono break-words">
+                  {feedFallbacks[cacheKey]?.reason}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isTranslatingFeed}
+                onClick={() => void handleRetryTranslateDaily()}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+              >
+                {isTranslatingFeed ? (
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Languages className="w-4 h-4" aria-hidden="true" />
+                )}
+                <span>
+                  {feedFallbacks[cacheKey]?.targetLang === 'hi'
+                    ? 'Translate to Hindi'
+                    : 'Translate to Telugu'}
+                </span>
+              </button>
+            </div>
+          )}
+
           {visibleFeedItems.length === 0 ? (
             <section className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-3">
               <div className="text-sm font-bold text-slate-900">
@@ -2081,32 +2317,51 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             </section>
           ) : (
             visibleFeedItems.map((item, idx) => {
+            const useEnglishFallback = Boolean(currentFeed.isFallback);
             const coreEvents =
-              language === 'te_en'
+              useEnglishFallback
+                ? item.coreEventEn
+                : language === 'te_en' &&
+                  Array.isArray(item.coreEventTeEn) &&
+                  item.coreEventTeEn.length > 0
                 ? item.coreEventTeEn
-                : language === 'hi' && Array.isArray(item.coreEventHi) && item.coreEventHi.length > 0
+                : language === 'hi' &&
+                  Array.isArray(item.coreEventHi) &&
+                  item.coreEventHi.length > 0
                 ? item.coreEventHi
                 : item.coreEventEn;
             const prelimsFacts =
-              language === 'te_en'
+              useEnglishFallback
+                ? item.prelimsFactSheetEn
+                : language === 'te_en' &&
+                  Array.isArray(item.prelimsFactSheetTeEn) &&
+                  item.prelimsFactSheetTeEn.length > 0
                 ? item.prelimsFactSheetTeEn
-                : language === 'hi' && Array.isArray(item.prelimsFactSheetHi) && item.prelimsFactSheetHi.length > 0
+                : language === 'hi' &&
+                  Array.isArray(item.prelimsFactSheetHi) &&
+                  item.prelimsFactSheetHi.length > 0
                 ? item.prelimsFactSheetHi
                 : item.prelimsFactSheetEn;
             const prelimsTraps =
-              language === 'te_en'
+              useEnglishFallback
+                ? item.prelimsTrapsEn || []
+                : language === 'te_en'
                 ? item.prelimsTrapsTeEn || item.prelimsTrapsEn || []
                 : language === 'hi'
                 ? item.prelimsTrapsHi || item.prelimsTrapsEn || []
                 : item.prelimsTrapsEn || [];
             const examTakeaway =
-              language === 'te_en'
+              useEnglishFallback
+                ? item.examTakeawayEn
+                : language === 'te_en' && item.examTakeawayTeEn
                 ? item.examTakeawayTeEn
                 : language === 'hi' && item.examTakeawayHi
                 ? item.examTakeawayHi
                 : item.examTakeawayEn;
             const mainsPoints =
-              language === 'te_en'
+              useEnglishFallback
+                ? item.mainsPointsEn || []
+                : language === 'te_en'
                 ? item.mainsPointsTeEn || item.mainsPointsEn || []
                 : language === 'hi'
                 ? item.mainsPointsHi || item.mainsPointsEn || []
@@ -2131,18 +2386,20 @@ export const CurrentAffairsTab: React.FC<CurrentAffairsTabProps> = ({
             const open3 = Boolean(expandedBlocks[k3]);
             const open4 = Boolean(expandedBlocks[k4]);
 
-            const displayHeadline =
-              language === 'te_en'
-                ? item.headlineTeEn || item.headline
-                : language === 'hi'
-                ? item.headlineHi || item.headline
-                : item.headline;
-            const displayStaticLink =
-              language === 'te_en'
-                ? item.staticSyllabusLinkTeEn || item.staticSyllabusLink
-                : language === 'hi'
-                ? item.staticSyllabusLinkHi || item.staticSyllabusLink
-                : item.staticSyllabusLink;
+            const displayHeadline = useEnglishFallback
+              ? item.headline
+              : language === 'te_en'
+              ? item.headlineTeEn || item.headline
+              : language === 'hi'
+              ? item.headlineHi || item.headline
+              : item.headline;
+            const displayStaticLink = useEnglishFallback
+              ? item.staticSyllabusLink
+              : language === 'te_en'
+              ? item.staticSyllabusLinkTeEn || item.staticSyllabusLink
+              : language === 'hi'
+              ? item.staticSyllabusLinkHi || item.staticSyllabusLink
+              : item.staticSyllabusLink;
 
             return (
               <article

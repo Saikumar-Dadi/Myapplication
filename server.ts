@@ -2260,7 +2260,7 @@ async function startServer() {
           `Translate every item in the JSON array below into authoritative UPSC/NCERT/Drishti IAS standard Hindi (देवनागरी लिपि), keeping Constitutional Articles, Acts, Ministries, and English exam keywords in brackets where helpful.`,
           `CRITICAL RULES:`,
           `- Preserve exact array length (${payloadToTranslate.length}), exact "idx", and exact JSON keys ("idx", "headline", "staticSyllabusLink", "coreEvent", "prelimsFactSheet", "prelimsTraps", "examTakeaway", "mainsPoints").`,
-          `- Translate "headline" and "staticSyllabusLink" into natural Hindi as well (do NOT leave headlines in English).`,
+          `- Translate "headline" and "staticSyllabusLink" into natural Hindi as well (do NOT leave headlines in English). Keep each summary crisp (2-3 short sentences max).`,
           `- Output ONLY a valid JSON array inside \`\`\`json ... \`\`\` fences.`,
           ``,
           JSON.stringify(payloadToTranslate),
@@ -2269,7 +2269,7 @@ async function startServer() {
           `Translate and rewrite every item in the JSON array below into natural, authoritative Telugu Akademi & Eenadu editorial standard Telugu (తెలుగు లిపి) suitable for UPSC, APPSC Group-1/2, and TGPSC aspirants.`,
           `CRITICAL RULES:`,
           `- Preserve exact array length (${payloadToTranslate.length}), exact "idx", and exact JSON keys ("idx", "headline", "staticSyllabusLink", "coreEvent", "prelimsFactSheet", "prelimsTraps", "examTakeaway", "mainsPoints").`,
-          `- Translate "headline" and "staticSyllabusLink" into crisp, authentic Telugu too (do NOT leave headlines in English).`,
+          `- Translate "headline" and "staticSyllabusLink" into crisp, authentic Telugu too (do NOT leave headlines in English). Keep each summary crisp (2-3 short sentences max).`,
           `- Keep English technical/exam terms in brackets ONLY once where needed so sentences flow naturally in Telugu.`,
           `- Output ONLY a valid JSON array inside \`\`\`json ... \`\`\` fences.`,
           ``,
@@ -2295,7 +2295,7 @@ async function startServer() {
         systemInstruction: sysInst,
         prompt,
         markdownPrompt: prompt,
-        timeoutMs: 28000,
+        timeoutMs: 25000,
         parseJson: parseTranslatedArray,
         parseMarkdown: parseTranslatedArray,
       });
@@ -2706,8 +2706,15 @@ async function startServer() {
               localizedPayload,
               "current_affairs"
             );
+            return { ...localizedPayload, cacheSource: "gemini" };
           }
-          return { ...localizedPayload, cacheSource: "gemini" };
+          const targetLabel = reqLang === "te_en" ? "Telugu" : "Hindi";
+          return {
+            ...enPayload,
+            fallbackLanguage: "en",
+            translationError: `HTTP 502: ${targetLabel} translation could not be completed (missing ${targetLabel} script). Showing English digest.`,
+            cacheSource: "gemini",
+          };
         }
 
         return { ...enPayload, cacheSource: "gemini" };

@@ -1,12 +1,46 @@
-export const FRIENDLY_AI_BUSY_MESSAGE =
-  'Please try again in a moment.';
+export const FRIENDLY_AI_BUSY_MESSAGE = 'Unknown error (empty response).';
 
-export const FRIENDLY_QUOTA_WAIT_MESSAGE =
-  'Please try again in a moment.';
+export const FRIENDLY_QUOTA_WAIT_MESSAGE = '429 Rate Limit: Quota exceeded.';
+
+function redactSecrets(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{16,}/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:key|api_key|token)=)[^&\s"']+/gi, '$1[REDACTED]');
+}
+
+function tryFormatJsonError(trimmed: string): string | null {
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: string | { code?: number; status?: string; message?: string };
+      message?: string;
+      status?: number | string;
+    };
+    if (parsed && typeof parsed === 'object') {
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        return parsed.error.trim();
+      }
+      if (parsed.error && typeof parsed.error === 'object') {
+        const code = parsed.error.code;
+        const status = parsed.error.status;
+        const msg = parsed.error.message || parsed.message || '';
+        const prefix = code ? `HTTP ${code}${status ? ` (${status})` : ''}` : status || 'API Error';
+        return msg ? `${prefix}: ${msg}` : prefix;
+      }
+      if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        return parsed.status ? `HTTP ${parsed.status}: ${parsed.message.trim()}` : parsed.message.trim();
+      }
+    }
+  } catch {
+    // Not valid JSON; fall through to raw string formatting
+  }
+  return null;
+}
 
 /**
- * Ensures raw JSON strings (e.g. `{"error":{"code":503...}}`) or internal stack messages
- * are never displayed directly to learners in alert banners.
+ * Formats error strings cleanly for on-screen diagnostics (preserving HTTP status codes,
+ * 429 Rate Limit, Timeout, and JSON Parse Error details) while redacting any API keys/tokens.
  */
 export function sanitizeUserErrorMessage(rawError: unknown): string {
   const raw =
@@ -15,46 +49,37 @@ export function sanitizeUserErrorMessage(rawError: unknown): string {
       : typeof rawError === 'string'
       ? rawError
       : '';
-  const trimmed = raw.trim();
-  if (!trimmed) return FRIENDLY_AI_BUSY_MESSAGE;
+  const cleaned = redactSecrets(raw.replace(/\s+/g, ' ').trim());
+  if (!cleaned) return FRIENDLY_AI_BUSY_MESSAGE;
 
-  const lower = trimmed.toLowerCase();
+  const formattedJson = tryFormatJsonError(cleaned);
+  const candidate = redactSecrets((formattedJson || cleaned).trim());
+  const lower = candidate.toLowerCase();
 
-  // Catch raw JSON payloads, status codes, network/model/parse errors
-  const looksTechnical =
-    trimmed.startsWith('{') ||
-    trimmed.startsWith('[') ||
-    lower.includes('{"error"') ||
-    lower.includes('"status"') ||
-    lower.includes('"code":') ||
-    lower.includes('503') ||
-    lower.includes('429') ||
-    lower.includes('502') ||
-    lower.includes('500') ||
-    lower.includes('unavailable') ||
-    lower.includes('high demand') ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('quota') ||
-    lower.includes('rate limit') ||
-    lower.includes('server busy') ||
-    lower.includes('failed to fetch') ||
-    lower.includes('load failed') ||
-    lower.includes('networkerror') ||
-    lower.includes('expected pattern') ||
-    lower.includes('unexpected token') ||
-    lower.includes('not valid json') ||
-    lower.includes('syntaxerror') ||
-    lower.includes('timed out') ||
-    lower.includes('timeout') ||
-    lower.includes('504') ||
-    lower.includes('gateway') ||
-    lower.includes('could not parse') ||
-    lower.includes('gemini') ||
-    lower.includes('model returned');
-
-  if (looksTechnical) {
-    return FRIENDLY_AI_BUSY_MESSAGE;
+  if (
+    (lower.includes('429') || lower.includes('resource_exhausted') || lower.includes('quota')) &&
+    !lower.includes('rate limit')
+  ) {
+    return `429 Rate Limit: ${candidate}`.slice(0, 260);
+  }
+  if (
+    (lower.includes('timed out') || lower.includes('timeout') || lower.includes('504')) &&
+    !lower.startsWith('timeout')
+  ) {
+    return `Timeout: ${candidate}`.slice(0, 260);
+  }
+  if (
+    (lower.includes('unexpected token') ||
+      lower.includes('not valid json') ||
+      lower.includes('invalid json') ||
+      lower.includes('could not parse') ||
+      lower.includes('could not extract') ||
+      lower.includes('syntaxerror')) &&
+    !lower.includes('json parse error')
+  ) {
+    return `JSON Parse Error: ${candidate}`.slice(0, 260);
   }
 
-  return trimmed;
+  return candidate.slice(0, 260);
 }
+

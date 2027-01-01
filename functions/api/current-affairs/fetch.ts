@@ -87,6 +87,22 @@ async function fetchRssHeadlines(): Promise<RssHeadline[]> {
   return results.slice(0, 10);
 }
 
+function redactError(raw: string): string {
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/([?&](?:key|api_key|token)=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 260);
+}
+
+function hasTargetScript(text: string, lang: 'en' | 'te_en' | 'hi'): boolean {
+  if (lang === 'en') return text.trim().length > 0;
+  const regex = lang === 'hi' ? /[\u0900-\u097F]/g : /[\u0C00-\u0C7F]/g;
+  const matches = text.match(regex);
+  return Boolean(matches && matches.length >= 12);
+}
+
 function extractJsonArraySafe(rawText: string): unknown[] | null {
   const trimmed = rawText.trim();
   if (!trimmed) return null;
@@ -103,13 +119,26 @@ function extractJsonArraySafe(rawText: string): unknown[] | null {
     }
   } catch {
     const start = candidate.indexOf('[');
-    const end = candidate.lastIndexOf(']');
-    if (start !== -1 && end > start) {
-      try {
-        const parsed = JSON.parse(candidate.slice(start, end + 1));
-        if (Array.isArray(parsed)) return parsed;
-      } catch {
-        return null;
+    if (start !== -1) {
+      const end = candidate.lastIndexOf(']');
+      if (end > start) {
+        try {
+          const parsed = JSON.parse(candidate.slice(start, end + 1));
+          if (Array.isArray(parsed)) return parsed;
+        } catch {
+          // Fall through to truncated-array salvage
+        }
+      }
+      // Salvage complete objects from a truncated JSON array
+      let lastObjEnd = candidate.lastIndexOf('}');
+      for (let attempts = 0; attempts < 8 && lastObjEnd > start; attempts++) {
+        const repaired = `${candidate.slice(start, lastObjEnd + 1)}]`;
+        try {
+          const parsed = JSON.parse(repaired);
+          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        } catch {
+          lastObjEnd = candidate.lastIndexOf('}', lastObjEnd - 1);
+        }
       }
     }
   }
@@ -200,60 +229,140 @@ function normalizeItems(
   return mapped.filter((x): x is Record<string, unknown> => x !== null);
 }
 
-async function callGemini(apiKey: string, prompt: string): Promise<string> {
-  let lastError = 'Gemini request failed.';
-  for (const model of MODEL_CANDIDATES) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 28000);
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
+async function callGeminiOnce(
+  apiKey: string,
+  model: string,
+  prompt: string,
+  timeoutMs: number,
+  maxOutputTokens: number
+): Promise<{ text: string; status?: number }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [
+              {
+                text: 'You are an expert Indian UPSC/APPSC/TGPSC current affairs editor. Output ONLY a valid JSON array with concise 2-3 sentence summaries.',
+              },
+            ],
           },
-          signal: controller.signal,
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [
-                {
-                  text: 'You are an expert Indian UPSC/APPSC/TGPSC current affairs editor. Output ONLY a valid JSON array.',
-                },
-              ],
-            },
-            contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            generationConfig: {
-              maxOutputTokens: 6144,
-              responseMimeType: 'application/json',
-            },
-          }),
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: {
+            maxOutputTokens,
+            responseMimeType: 'application/json',
+          },
+        }),
+      }
+    );
+    const bodyText = await res.text();
+    if (!res.ok) {
+      const errLabel =
+        res.status === 429
+          ? `HTTP 429 Rate Limit (${model}): ${redactError(bodyText)}`
+          : `HTTP ${res.status} (${model}): ${redactError(bodyText)}`;
+      const err = new Error(errLabel) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
+    }
+    let data: {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    try {
+      data = JSON.parse(bodyText) as typeof data;
+    } catch {
+      const err = new Error(
+        `JSON Parse Error from ${model}: invalid envelope response`
+      ) as Error & { status?: number };
+      err.status = 502;
+      throw err;
+    }
+    const text =
+      data.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text || '')
+        .join('')
+        .trim() || '';
+    if (!text) {
+      const err = new Error(`Empty response from ${model}`) as Error & {
+        status?: number;
+      };
+      err.status = 502;
+      throw err;
+    }
+    return { text };
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      const timeoutErr = new Error(
+        `Timeout: Gemini (${model}) timed out after ${timeoutMs}ms`
+      ) as Error & { status?: number };
+      timeoutErr.status = 504;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callGeminiWithRetry(
+  apiKey: string,
+  prompt: string,
+  language: 'en' | 'te_en' | 'hi'
+): Promise<{ text: string; status: number }> {
+  const timeoutMs = language === 'en' ? 22000 : 25000;
+  const maxOutputTokens = language === 'en' ? 4096 : 5120;
+  let lastError = 'Gemini request failed.';
+  let lastStatus = 502;
+
+  for (let mIdx = 0; mIdx < MODEL_CANDIDATES.length; mIdx++) {
+    const model = MODEL_CANDIDATES[mIdx];
+    const maxAttempts = mIdx === 0 ? 2 : 1; // 1 automatic retry on primary model
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await callGeminiOnce(
+          apiKey,
+          model,
+          prompt,
+          timeoutMs,
+          maxOutputTokens
+        );
+        return { text: res.text, status: 200 };
+      } catch (err: unknown) {
+        const status =
+          typeof err === 'object' &&
+          err !== null &&
+          typeof (err as { status?: unknown }).status === 'number'
+            ? (err as { status: number }).status
+            : 502;
+        lastStatus = status;
+        lastError =
+          err instanceof Error ? redactError(err.message) : redactError(String(err));
+        const isRetryable = [404, 429, 500, 502, 503, 504].includes(status);
+        if (attempt < maxAttempts && status !== 404 && isRetryable) {
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          continue;
         }
-      );
-      const bodyText = await res.text();
-      if (!res.ok) {
-        lastError = `HTTP ${res.status} from ${model}: ${bodyText.slice(0, 160)}`;
-        if ([404, 429, 502, 503, 504].includes(res.status)) continue;
+        if (!isRetryable) {
+          const finalErr = new Error(lastError) as Error & { status?: number };
+          finalErr.status = lastStatus;
+          throw finalErr;
+        }
         break;
       }
-      const data = JSON.parse(bodyText) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const text =
-        data.candidates?.[0]?.content?.parts
-          ?.map((p) => p.text || '')
-          .join('')
-          .trim() || '';
-      if (text) return text;
-      lastError = `Empty response from ${model}`;
-    } catch (err: unknown) {
-      lastError = err instanceof Error ? err.message : String(err);
-    } finally {
-      clearTimeout(timer);
     }
   }
-  throw new Error(lastError);
+  const finalErr = new Error(lastError) as Error & { status?: number };
+  finalErr.status = lastStatus;
+  throw finalErr;
 }
 
 export async function onRequestOptions(): Promise<Response> {
@@ -329,28 +438,38 @@ export async function onRequestPost(
           .join('\n')
       : `Synthesize top verified Indian national policy, economy, science, environment, and IR developments for ${readableDate}.`;
 
-  const langExtra =
+  const schemaLine =
     language === 'te_en'
-      ? 'Populate headlineTeEn, staticSyllabusLinkTeEn, coreEventTeEn, prelimsFactSheetTeEn, prelimsTrapsTeEn, examTakeawayTeEn, and mainsPointsTeEn in crisp authoritative Telugu script (తెలుగు లిపి).'
+      ? 'Return ONLY a valid JSON array (5-6 items) where each object has ONLY: {"headline","headlineTeEn","date","subject","sourceName","sourceUrl","staticSyllabusLink","staticSyllabusLinkTeEn","coreEventTeEn":[],"prelimsFactSheetTeEn":[],"prelimsTrapsTeEn":[],"examTakeawayTeEn":"","mainsPointsTeEn":[]}. Write all *TeEn fields in crisp natural Telugu script (తెలుగు లిపి) with 2-3 short sentences max per summary.'
       : language === 'hi'
-      ? 'Populate headlineHi, staticSyllabusLinkHi, coreEventHi, prelimsFactSheetHi, prelimsTrapsHi, examTakeawayHi, and mainsPointsHi in crisp authoritative Hindi (देवनागरी लिपि).'
-      : 'Keep all English fields crisp, factual, and exam-focused.';
+      ? 'Return ONLY a valid JSON array (5-6 items) where each object has ONLY: {"headline","headlineHi","date","subject","sourceName","sourceUrl","staticSyllabusLink","staticSyllabusLinkHi","coreEventHi":[],"prelimsFactSheetHi":[],"prelimsTrapsHi":[],"examTakeawayHi":"","mainsPointsHi":[]}. Write all *Hi fields in crisp natural Hindi (देवनागरी लिपि) with 2-3 short sentences max per summary.'
+      : 'Return ONLY a valid JSON array (6 items) where each object has ONLY: {"headline","date","subject","sourceName","sourceUrl","staticSyllabusLink","coreEventEn":[],"prelimsFactSheetEn":[],"prelimsTrapsEn":[],"examTakeawayEn":"","mainsPointsEn":[]}. Keep each summary crisp (2-3 short sentences max).';
 
   const prompt = [
-    `Prepare 6 to 8 exam-grade Daily Current Affairs briefs for ${examId} aspirants for ${readableDate}.`,
+    `Prepare exam-grade Daily Current Affairs briefs for ${examId} aspirants for ${readableDate}.`,
     `Real RSS Headlines from The Hindu & The Indian Express:\n${headlineBlock}`,
-    langExtra,
     'Use ONLY these subjects: "Polity & Governance", "Economy & Banking", "Environment & Ecology", "Science & Tech", "International Relations", "AP/TS State Affairs".',
-    'Return ONLY a valid JSON array where each object has: {"headline","headlineTeEn","headlineHi","date","subject","sourceName","sourceUrl","staticSyllabusLink","coreEventEn":[],"prelimsFactSheetEn":[],"prelimsTrapsEn":[],"examTakeawayEn":"","mainsPointsEn":[],"coreEventTeEn":[],"prelimsFactSheetTeEn":[],"prelimsTrapsTeEn":[],"examTakeawayTeEn":"","mainsPointsTeEn":[],"coreEventHi":[],"prelimsFactSheetHi":[],"prelimsTrapsHi":[],"examTakeawayHi":"","mainsPointsHi":[]}.',
+    schemaLine,
   ].join('\n\n');
 
   try {
-    const rawText = await callGemini(apiKey, prompt);
+    const { text: rawText } = await callGeminiWithRetry(apiKey, prompt, language);
     const parsed = extractJsonArraySafe(rawText);
-    const items = parsed ? normalizeItems(parsed, readableDate, headlines) : [];
+    if (!parsed || parsed.length === 0) {
+      throw new Error(
+        `JSON Parse Error: could not parse ${language === 'te_en' ? 'Telugu' : language === 'hi' ? 'Hindi' : 'English'} JSON array from model response.`
+      );
+    }
 
+    const items = normalizeItems(parsed, readableDate, headlines);
     if (items.length === 0) {
-      throw new Error('Could not extract valid Current Affairs briefs.');
+      throw new Error('JSON Parse Error: model returned empty Current Affairs items.');
+    }
+
+    if (language !== 'en' && !hasTargetScript(JSON.stringify(items), language)) {
+      throw new Error(
+        `JSON Parse Error: model output missing ${language === 'te_en' ? 'Telugu' : 'Hindi'} script.`
+      );
     }
 
     return new Response(
@@ -363,7 +482,10 @@ export async function onRequestPost(
       { status: 200, headers: JSON_HEADERS }
     );
   } catch (err: unknown) {
-    if (headlines.length > 0) {
+    // Only use raw English RSS fallback when English was requested.
+    // For Telugu/Hindi, return the exact error status & message so the client
+    // falls back to the cached English digest with a "Translate to Telugu/Hindi" button.
+    if (language === 'en' && headlines.length > 0) {
       const rssFallbackItems = normalizeItems(
         headlines.slice(0, 6).map((h) => ({
           headline: h.title,
@@ -392,10 +514,24 @@ export async function onRequestPost(
       );
     }
 
-    const message = err instanceof Error ? err.message : 'Daily News fetch failed.';
-    return new Response(JSON.stringify({ error: message }), {
-      status: 502,
-      headers: JSON_HEADERS,
-    });
+    const status =
+      typeof err === 'object' &&
+      err !== null &&
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 502;
+    const message = redactError(
+      err instanceof Error ? err.message : 'Daily News fetch failed.'
+    );
+    return new Response(
+      JSON.stringify({
+        error: message,
+        fallbackAvailable: headlines.length > 0,
+      }),
+      {
+        status,
+        headers: JSON_HEADERS,
+      }
+    );
   }
 }
